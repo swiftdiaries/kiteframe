@@ -159,6 +159,193 @@ fn accepted_task_fixture() -> kiteframe::AcceptedUserTask {
     }
 }
 
+fn connector_registration_payload() -> Value {
+    json!({
+        "connectorId": "review-ingress",
+        "idempotencyKey": "register-review-ingress-v1",
+        "configuration": {
+            "schemaVersion": 1,
+            "limits": {
+                "maxNormalizedEventBytes": 65536,
+                "maxRejectedMetadataBytes": 4096,
+                "maxContextRequestBytes": 16384,
+                "maxArtifactMetadataBytes": 16384,
+                "maxContextBundleBytes": 65536
+            },
+            "roles": [
+                {
+                    "kind": "channel",
+                    "roleId": "review-change-channel",
+                    "eventDefinitions": [{
+                        "eventType": "review.pull_request.changed.v1",
+                        "dataSchema": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["repository", "pullRequest"],
+                            "properties": {
+                                "repository": {"type": "string"},
+                                "pullRequest": {"type": "integer"}
+                            }
+                        },
+                        "maxNormalizedBytes": 16384
+                    }]
+                },
+                {
+                    "kind": "context",
+                    "roleId": "review-context",
+                    "contextDefinitions": [{
+                        "evidenceType": "review.thread.v1",
+                        "subjectSchema": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["repository", "pullRequest"],
+                            "properties": {
+                                "repository": {"type": "string"},
+                                "pullRequest": {"type": "integer"}
+                            }
+                        },
+                        "artifactSchema": {
+                            "type": "object",
+                            "additionalProperties": false,
+                            "required": ["text"],
+                            "properties": {"text": {"type": "string"}}
+                        }
+                    }]
+                }
+            ],
+            "bindings": [{
+                "bindingId": "review-change",
+                "channelRoleId": "review-change-channel",
+                "eventType": "review.pull_request.changed.v1",
+                "correlationPaths": ["/repository", "/pullRequest"],
+                "taskStart": "disabled"
+            }]
+        }
+    })
+}
+
+#[test]
+fn connector_registration_is_closed_principal_free_and_adapter_equivalent() {
+    let payload = connector_registration_payload();
+    let ApplicationCommand::RegisterConnector(v1) =
+        V1Adapter::decode_extension("_kiteframe/connector/register", payload.clone())
+            .expect("v1 decodes connector registration")
+    else {
+        panic!("expected connector registration command");
+    };
+    assert_eq!(v1.connector_id.as_str(), "review-ingress");
+    assert_eq!(v1.configuration.roles.len(), 2);
+    assert_eq!(v1.configuration.bindings.len(), 1);
+
+    let mut wire_principal = payload.clone();
+    wire_principal["principal"] = json!("spoofed-principal");
+    assert!(matches!(
+        V1Adapter::decode_extension("_kiteframe/connector/register", wire_principal),
+        Err(ProtocolError::InvalidPayload(_))
+    ));
+
+    let mut open_schema = payload.clone();
+    open_schema["configuration"]["roles"][0]["eventDefinitions"][0]["dataSchema"]["unknownKeyword"] =
+        json!(true);
+    assert!(matches!(
+        V1Adapter::decode_extension("_kiteframe/connector/register", open_schema),
+        Err(ProtocolError::InvalidPayload(_))
+    ));
+
+    let mut zero_version = payload.clone();
+    zero_version["configuration"]["roles"][0]["eventDefinitions"][0]["eventType"] =
+        json!("review.pull_request.changed.v0");
+    zero_version["configuration"]["bindings"][0]["eventType"] =
+        json!("review.pull_request.changed.v0");
+    assert!(matches!(
+        V1Adapter::decode_extension("_kiteframe/connector/register", zero_version),
+        Err(ProtocolError::InvalidPayload(_))
+    ));
+
+    let mut action = payload.clone();
+    action["configuration"]["roles"][0] = json!({
+        "kind": "action",
+        "roleId": "deferred-actions"
+    });
+    let action_error = V1Adapter::decode_extension("_kiteframe/connector/register", action)
+        .expect_err("Action roles are deferred from Slice 4");
+    assert!(matches!(
+        action_error,
+        ProtocolError::StableApplication {
+            code: "connector_action_role_unavailable",
+            ..
+        }
+    ));
+    assert_eq!(
+        V1Adapter::encode_error(&action_error).data,
+        Some(json!({"kiteframe_code": "connector_action_role_unavailable"}))
+    );
+    assert_eq!(
+        V1Adapter
+            .encode_extension_result(
+                "_kiteframe/connector/register",
+                ApplicationResult::ConnectorRegistered(
+                    kiteframe::RegisteredConnectorConfiguration {
+                        connector_id: kiteframe::ConnectorId::new("review-ingress").unwrap(),
+                        version: 3,
+                        configuration_digest: "e3b0c44298fc1c149afbf4c8996fb924".to_owned(),
+                    }
+                ),
+            )
+            .unwrap(),
+        json!({
+            "connectorId": "review-ingress",
+            "version": 3,
+            "configurationDigest": "e3b0c44298fc1c149afbf4c8996fb924"
+        })
+    );
+
+    #[cfg(feature = "acp-v2")]
+    {
+        use kiteframe::V2Adapter;
+
+        let ApplicationCommand::RegisterConnector(v2) = V2Adapter::new(true)
+            .decode_extension("_kiteframe/connector/register", payload.clone())
+            .expect("v2 decodes connector registration")
+        else {
+            panic!("expected connector registration command");
+        };
+        assert_eq!(v2, v1);
+        assert!(matches!(
+            V2Adapter::new(false).decode_extension("_kiteframe/connector/register", payload),
+            Err(ProtocolError::V2Disabled)
+        ));
+        let action_error = V2Adapter::new(true)
+            .decode_extension(
+                "_kiteframe/connector/register",
+                json!({
+                    "connectorId": "review-ingress",
+                    "idempotencyKey": "register-action",
+                    "configuration": {
+                        "schemaVersion": 1,
+                        "limits": {
+                            "maxNormalizedEventBytes": 65536,
+                            "maxRejectedMetadataBytes": 4096,
+                            "maxContextRequestBytes": 16384,
+                            "maxArtifactMetadataBytes": 16384,
+                            "maxContextBundleBytes": 65536
+                        },
+                        "roles": [{"kind": "action", "roleId": "deferred-actions"}],
+                        "bindings": []
+                    }
+                }),
+            )
+            .expect_err("Action roles are deferred from Slice 4");
+        assert!(matches!(
+            action_error,
+            ProtocolError::StableApplication {
+                code: "connector_action_role_unavailable",
+                ..
+            }
+        ));
+    }
+}
+
 fn permission_context() -> PermissionResponseContext {
     PermissionResponseContext::new(
         SessionId::new(Uuid::parse_str("019ff3d8-9d86-7de0-9070-0f0185d5f413").unwrap()),

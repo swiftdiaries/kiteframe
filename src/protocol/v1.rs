@@ -13,7 +13,8 @@ use crate::{
 use super::{
     AgentEventCursor, ApplicationCommand, ApplicationResult, EventCursor, GetAgentExecution,
     GetRun, GetUserTask, NewSession, PermissionResponseContext, ProtocolAdapter, ProtocolError,
-    PublishDefinition, ResumeSession, UpdateSessionPolicy, encode_application_result,
+    PublishDefinition, ResumeSession, UpdateSessionPolicy, decode_connector_registration,
+    encode_application_result,
 };
 
 /// Stable ACP v1 adapter. Standard ACP messages use SDK DTOs; private wire DTOs
@@ -112,6 +113,7 @@ impl ProtocolAdapter for V1Adapter {
             "_kiteframe/run/recovery/retry" => decode(params).map(RetryRecoveryDto::into_command),
             "_kiteframe/session/policy/update" => decode(params).map(UpdatePolicyDto::into_command),
             "_kiteframe/run/event" => decode(params).map(EventCursorDto::into_command),
+            "_kiteframe/connector/register" => decode_connector_registration(params),
             _ => Err(ProtocolError::UnsupportedMethod(method.to_owned())),
         }
     }

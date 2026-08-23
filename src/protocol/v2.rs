@@ -12,7 +12,7 @@ use super::{
     AgentEventCursor, ApplicationCommand, ApplicationResult, CloseSession, EventCursor,
     GetAgentExecution, GetRun, GetUserTask, NewSession, PermissionResponseContext, ProtocolAdapter,
     ProtocolError, PublishDefinition, ResumeSession, UpdateSessionPolicy,
-    encode_application_result,
+    decode_connector_registration, encode_application_result,
 };
 
 /// Draft ACP v2 adapter. Constructing the adapter is compile-time gated, and
@@ -146,6 +146,7 @@ impl ProtocolAdapter for V2Adapter {
             "_kiteframe/run/recovery/retry" => decode(params).map(RetryRecoveryDto::into_command),
             "_kiteframe/session/policy/update" => decode(params).map(UpdatePolicyDto::into_command),
             "_kiteframe/run/event" => decode(params).map(EventCursorDto::into_command),
+            "_kiteframe/connector/register" => decode_connector_registration(params),
             _ => Err(ProtocolError::UnsupportedMethod(method.to_owned())),
         }
     }

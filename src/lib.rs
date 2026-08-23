@@ -8,6 +8,7 @@ pub mod engine;
 pub mod goal;
 pub mod harness;
 pub mod hash;
+pub mod ingress;
 pub mod mcp;
 pub mod model;
 pub mod policy;
@@ -57,6 +58,11 @@ pub use harness::{
     PostgresHarnessEventSink,
 };
 pub use hash::{HashError, canonical_json, canonical_sha256};
+pub use ingress::{
+    ChannelRole, ConnectorBinding, ConnectorConfiguration, ConnectorId, ConnectorLimits,
+    ConnectorRole, ContextDefinition, ContextRole, EventDefinition, IngressError,
+    RegisterConnectorConfiguration, RegisteredConnectorConfiguration, TaskStart,
+};
 pub use mcp::{
     AuthenticatedMcpPeer, CatalogRefresh, McpError, McpLimits, McpManager, McpServerConfig,
     RemoteTool, RmcpPeer, closed_schema,

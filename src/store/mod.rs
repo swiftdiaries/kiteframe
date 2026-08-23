@@ -1,4 +1,5 @@
 mod agent;
+mod connector;
 mod harness;
 mod models;
 mod postgres;

@@ -7,12 +7,27 @@ use crate::dsl::DefinitionKind;
 use crate::{
     AgentExecutionView, AgentTaskEvent, AnswerQuestion, CancelRun, CancelUserTask, IdempotencyKey,
     McpServerConfig, PauseUserTask, PermissionChoice, PermissionRequestId, PolicyRevision,
-    PrincipalId, PublishedDefinition, ResolvePermission, ResumeUserTask, RetryRecovery, RunEvent,
+    PrincipalId, PublishedDefinition, RegisterConnectorConfiguration,
+    RegisteredConnectorConfiguration, ResolvePermission, ResumeUserTask, RetryRecovery, RunEvent,
     RunId, RunView, SessionId, SessionPolicy, SessionView, StartAgent, StartRun, SubmitUserTask,
     UserTaskId,
 };
 
 pub const AGENT_RUNTIME_UNAVAILABLE: &str = "agent_runtime_unavailable";
+
+pub(crate) fn decode_connector_registration(
+    params: Value,
+) -> Result<ApplicationCommand, ProtocolError> {
+    crate::ingress::parse_registration(params)
+        .map(ApplicationCommand::RegisterConnector)
+        .map_err(|error| match error.stable_code() {
+            Some(code) => ProtocolError::StableApplication {
+                code,
+                message: error.to_string(),
+            },
+            None => ProtocolError::InvalidPayload(error.to_string()),
+        })
+}
 
 #[derive(Clone, Debug)]
 pub struct ApplicationContext {
@@ -160,6 +175,7 @@ pub enum ApplicationCommand {
     RetryRecovery(RetryRecovery),
     UpdatePolicy(UpdateSessionPolicy),
     ReplayEvents(EventCursor),
+    RegisterConnector(RegisterConnectorConfiguration),
 }
 
 #[derive(Clone, Debug)]
@@ -177,6 +193,7 @@ pub enum ApplicationResult {
     Session(ApplicationSession),
     Sessions(Vec<ApplicationSession>),
     Closed,
+    ConnectorRegistered(RegisteredConnectorConfiguration),
 }
 
 pub trait ProtocolAdapter: Send + Sync {
@@ -307,6 +324,16 @@ impl ProtocolError {
             message: "durable task request failed".to_owned(),
         }
     }
+
+    pub(crate) fn from_connector_store(error: crate::StoreError) -> Self {
+        match error {
+            crate::StoreError::IdempotencyConflict => Self::StableApplication {
+                code: "idempotency_conflict",
+                message: "connector registration conflicts with the idempotent request".to_owned(),
+            },
+            error => error.into(),
+        }
+    }
 }
 
 impl From<crate::StoreError> for ProtocolError {
@@ -394,7 +421,8 @@ pub(crate) fn command_session(command: &ApplicationCommand) -> Option<&SessionId
         | ApplicationCommand::Publish(_)
         | ApplicationCommand::UpdatePolicy(_)
         | ApplicationCommand::Get(_)
-        | ApplicationCommand::ReplayEvents(_) => None,
+        | ApplicationCommand::ReplayEvents(_)
+        | ApplicationCommand::RegisterConnector(_) => None,
     }
 }
 
@@ -481,6 +509,11 @@ fn encode_application_result_with_kind(
                 "extension result".to_owned(),
             ));
         }
+        ApplicationResult::ConnectorRegistered(registration) => json!({
+            "connectorId": registration.connector_id.as_str(),
+            "version": registration.version,
+            "configurationDigest": registration.configuration_digest,
+        }),
     })
 }
 

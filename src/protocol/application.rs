@@ -148,6 +148,14 @@ impl Application {
                     .await?;
                 return Ok(ApplicationResult::Closed);
             }
+            ApplicationCommand::RegisterConnector(request) => {
+                return self
+                    .store
+                    .register_connector_configuration(&context.connection_principal, request)
+                    .await
+                    .map(ApplicationResult::ConnectorRegistered)
+                    .map_err(ProtocolError::from_connector_store);
+            }
             _ => {}
         }
 
@@ -345,7 +353,8 @@ impl Application {
             ApplicationCommand::NewSession(_)
             | ApplicationCommand::ResumeSession(_)
             | ApplicationCommand::ListSessions
-            | ApplicationCommand::CloseSession(_) => {
+            | ApplicationCommand::CloseSession(_)
+            | ApplicationCommand::RegisterConnector(_) => {
                 unreachable!("session lifecycle commands are handled before session binding")
             }
         }

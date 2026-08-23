@@ -406,7 +406,7 @@ durable goal.
   Codex and DeepSeek provider commands remained entirely absent, so their live
   gates produced only the documented all-absent skips rather than executions.
 - PostgreSQL schema evidence: the current embedded SQLx migration set contains
-  19 migrations (`0001` through `0019`). The configured PostgreSQL matrices
+  20 migrations (`0001` through `0020`). The configured PostgreSQL matrices
   were run against disposable PostgreSQL 16 instances; each such database was
   removed after its verification gate.
 - Codex live result: `SKIP codex live: KITEFRAME_CODEX_ACP_COMMAND_JSON is absent`.
