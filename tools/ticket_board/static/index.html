@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light">
+    <meta name="description" content="A local execution board for dependency-aware agent tickets.">
+    <title>Slice 4 execution board</title>
+    <link rel="stylesheet" href="/styles.css">
+  </head>
+  <body>
+    <a class="skip-link" href="#ticket-lanes">Skip to tickets</a>
+    <main>
+      <header class="masthead">
+        <div class="masthead-copy">
+          <p class="eyebrow">Kiteframe / execution control</p>
+          <h1 id="feature-title">Execution interlock</h1>
+          <p id="feature-summary" class="summary">Loading the ticket graph…</p>
+        </div>
+        <dl class="telemetry" aria-label="Execution summary">
+          <div><dt>Frontier</dt><dd id="frontier-count">—</dd></div>
+          <div><dt>Resolved</dt><dd id="resolved-count">—</dd></div>
+          <div><dt>Progress</dt><dd id="progress-count">—</dd></div>
+        </dl>
+      </header>
+
+      <section class="frontier-panel" aria-labelledby="frontier-heading">
+        <div class="section-heading">
+          <div>
+            <p class="eyebrow">Launch rail</p>
+            <h2 id="frontier-heading">Ready to start now</h2>
+          </div>
+          <p id="frontier-help">Open tickets appear here when every blocker is resolved.</p>
+        </div>
+        <div id="frontier-list" class="frontier-list" aria-live="polite"></div>
+      </section>
+
+      <nav class="filters" aria-label="Filter tickets">
+        <span>Show</span>
+        <div id="triage-filters" class="filter-group"></div>
+      </nav>
+
+      <section id="ticket-lanes" class="ticket-lanes" aria-label="Dependency lanes"></section>
+    </main>
+
+    <dialog id="ticket-dialog" aria-labelledby="dialog-title">
+      <div class="dialog-shell">
+        <header class="dialog-header">
+          <div>
+            <p id="dialog-kicker" class="eyebrow"></p>
+            <h2 id="dialog-title"></h2>
+          </div>
+          <button id="dialog-close" class="icon-button" type="button" aria-label="Close ticket">×</button>
+        </header>
+        <div id="dialog-content" class="dialog-content"></div>
+      </div>
+    </dialog>
+
+    <div id="toast" class="toast" role="status" aria-live="polite"></div>
+    <script src="/app.js" defer></script>
+  </body>
+</html>

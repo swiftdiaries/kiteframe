@@ -1,4 +1,7 @@
 .superpowers/
 .worktrees/
+.scratch/
+__pycache__/
+*.py[cod]
 .env
 target/
