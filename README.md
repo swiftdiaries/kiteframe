@@ -117,20 +117,19 @@ later context and connector slices provide authorized GitHub evidence.
 
 Cordis auto-composability, dynamic package lifecycle, marketplaces, hot reload,
 and runtime-generated authority are deferred from V1. GitHub connectors, IDE
-delivery, guarded worker leases, Slice 4 context/event infrastructure, Slice 5
-work delivery, Slice 6 connector control plane, Slice 7 editor path, and Slice
-8 `babysit_pr` E2E completion are not implemented by Slice 3. The example is a
-reviewed language/runtime fixture, not a claim that the product vertical is
-operational.
+delivery, guarded worker leases, Slice 5 work delivery, Slice 6 connector
+control plane, Slice 7 editor path, and Slice 8 `babysit_pr` E2E completion are
+not implemented. Slice 4 provides provider-neutral semantic event and context
+ingress only; it does not provide a GitHub connector or product vertical.
 
-## Planned V1 slices
+## Current and planned V1 slices
 
-The remaining slices are product intent, not currently available integration
-surfaces:
+Slice 4 is available as a provider-neutral integration boundary. The remaining
+slices are product intent, not currently available integration surfaces:
 
 | Slice | Intended outcome |
 |---|---|
-| 4. Context and event ingress | Provenance-bearing context, semantic events, bindings, deduplication, correlation, and durable waits. |
+| 4. Context and event ingress | Complete: provenance-bearing context, semantic events, bindings, deduplication, correlation, durable waits, and bounded ContextBundles. |
 | 5. Guarded local work delivery | Work items, approvals, IDE worker offers, leases, fencing, and uncertain-outcome recovery. |
 | 6. Governed connector control plane | Connector identity, secret references, data classification, profiles, and budget enforcement. |
 | 7. GitHub, coding harnesses, and editor path | GitHub connectors, Codex- and DeepSeek-Harness-verified ACP, and VS Code with a thin Cursor adapter. |

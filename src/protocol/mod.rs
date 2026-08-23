@@ -16,7 +16,10 @@ pub use types::{
     GetUserTask, NegotiatedProtocol, NewSession, PermissionResponseContext, ProtocolAdapter,
     ProtocolError, ProtocolNegotiation, PublishDefinition, ResumeSession, UpdateSessionPolicy,
 };
-pub(crate) use types::{command_session, decode_connector_registration, encode_application_result};
+pub(crate) use types::{
+    command_session, decode_connector_event, decode_connector_registration,
+    decode_context_plugin_unavailable, decode_context_resolution, encode_application_result,
+};
 pub use v1::V1Adapter;
 #[cfg(feature = "acp-v2")]
 pub use v2::V2Adapter;

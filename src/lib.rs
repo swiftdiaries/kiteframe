@@ -2,9 +2,12 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub mod agent;
 pub mod config;
+pub mod context_bundle;
 pub mod domain;
 pub mod dsl;
 pub mod engine;
+pub mod event_ingress;
+pub mod event_wait;
 pub mod goal;
 pub mod harness;
 pub mod hash;
@@ -33,6 +36,10 @@ pub use agent::{
 #[doc(hidden)]
 pub use agent::{AgentRuntime, RuntimeHandle, RuntimeStart};
 pub use config::{ConfigError, HarnessConfig, HarnessMode};
+pub use context_bundle::{
+    ContextArtifactContent, ContextBundle, ContextBundleArtifact, ContextBundleError,
+    ContextBundleLimits, ContextBundleRequest, ContextTruncation, MAX_CONTEXT_BUNDLE_INPUT_BYTES,
+};
 pub use domain::{
     Capability, CatalogEpochId, FrameId, IdempotencyKey, PermissionRequestId, PolicyRevision,
     PrincipalId, RunId, Secret, SessionId, UserTaskId,
@@ -48,6 +55,16 @@ pub use engine::{
     HarnessDispatcherTestBarrier, HarnessDispatcherTestBarrierPoint, HarnessDispatcherTestFault,
     HarnessDispatcherTestFaultPoint,
 };
+pub use event_ingress::{
+    AcceptedSemanticEvent, ConnectorEventReceipt, EventIngressError, ReceiveConnectorEvent,
+    RejectedSemanticEvent,
+};
+pub use event_wait::{EventWaitDispatcher, EventWaitRecoveryReport};
+#[cfg(feature = "test-support")]
+pub use event_wait::{
+    EventWaitDispatcherTestBarrier, EventWaitDispatcherTestBarrierPoint,
+    EventWaitDispatcherTestFault, EventWaitDispatcherTestFaultPoint,
+};
 pub use goal::{
     CriterionAssertion, EvidenceId, EvidenceRecord, EvidenceSourceIdentity, GoalBlocker,
     GoalContract, GoalContractError, GoalPhase, SuccessCriterion, goal_edge_allowed,
@@ -60,8 +77,10 @@ pub use harness::{
 pub use hash::{HashError, canonical_json, canonical_sha256};
 pub use ingress::{
     ChannelRole, ConnectorBinding, ConnectorConfiguration, ConnectorId, ConnectorLimits,
-    ConnectorRole, ContextDefinition, ContextRole, EventDefinition, IngressError,
-    RegisterConnectorConfiguration, RegisteredConnectorConfiguration, TaskStart,
+    ConnectorRole, ContextArtifactSubmission, ContextDefinition, ContextPluginUnavailable,
+    ContextPluginWait, ContextRetrySchedule, ContextRole, EventDefinition, IngressError,
+    RegisterConnectorConfiguration, RegisteredConnectorConfiguration, ResolveContext,
+    ResolvedContextArtifact, TaskStart,
 };
 pub use mcp::{
     AuthenticatedMcpPeer, CatalogRefresh, McpError, McpLimits, McpManager, McpServerConfig,

@@ -286,7 +286,7 @@ impl AcpHarnessPlugin {
                 "ACP session/new returned an empty session id",
             ));
         }
-        let prompt = match canonical_prompt(&request.invocation.payload) {
+        let prompt = match canonical_prompt(&request) {
             Ok(prompt) => prompt,
             Err(error) => {
                 let _ = client.shutdown().await;
@@ -912,9 +912,12 @@ async fn respond_error_before_deadline(
         .map_err(|_| AcpError::Limit("ACP error response exceeded active deadline".to_owned()))?
 }
 
-fn canonical_prompt(invocation: &crate::InvokeHarness) -> Result<String, HarnessFailure> {
-    let contract = canonical_json(invocation)
-        .map_err(|error| HarnessFailure::new("harness_failed", error.to_string()))?;
+fn canonical_prompt(request: &HarnessRequestEnvelope) -> Result<String, HarnessFailure> {
+    let contract = canonical_json(&json!({
+        "invocation": &request.invocation.payload,
+        "contextBundle": &request.context_bundle,
+    }))
+    .map_err(|error| HarnessFailure::new("harness_failed", error.to_string()))?;
     let contract = String::from_utf8(contract)
         .map_err(|error| HarnessFailure::new("harness_failed", error.to_string()))?;
     Ok(format!("{DURABLE_GOAL_DIRECTIVE}\n\n{contract}"))

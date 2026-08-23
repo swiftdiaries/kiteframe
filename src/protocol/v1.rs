@@ -13,7 +13,8 @@ use crate::{
 use super::{
     AgentEventCursor, ApplicationCommand, ApplicationResult, EventCursor, GetAgentExecution,
     GetRun, GetUserTask, NewSession, PermissionResponseContext, ProtocolAdapter, ProtocolError,
-    PublishDefinition, ResumeSession, UpdateSessionPolicy, decode_connector_registration,
+    PublishDefinition, ResumeSession, UpdateSessionPolicy, decode_connector_event,
+    decode_connector_registration, decode_context_plugin_unavailable, decode_context_resolution,
     encode_application_result,
 };
 
@@ -114,6 +115,9 @@ impl ProtocolAdapter for V1Adapter {
             "_kiteframe/session/policy/update" => decode(params).map(UpdatePolicyDto::into_command),
             "_kiteframe/run/event" => decode(params).map(EventCursorDto::into_command),
             "_kiteframe/connector/register" => decode_connector_registration(params),
+            "_kiteframe/connector/event" => decode_connector_event(params),
+            "_kiteframe/context/resolve" => decode_context_resolution(params),
+            "_kiteframe/context/plugin-unavailable" => decode_context_plugin_unavailable(params),
             _ => Err(ProtocolError::UnsupportedMethod(method.to_owned())),
         }
     }

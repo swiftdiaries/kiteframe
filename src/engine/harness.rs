@@ -445,6 +445,11 @@ impl AgentCommandDispatcher {
             .await?;
         let mut processed = 0;
         for listed in listed {
+            if dispatch_route(&listed.payload) == DispatchRoute::EventWait {
+                // Kernel-owned semantic event delivery claims this command only
+                // after it has durably matched a cursor-bounded wait.
+                continue;
+            }
             let session_id = SessionId::new(
                 sqlx::query_scalar("SELECT session_id FROM user_tasks WHERE id = $1")
                     .bind(listed.task_id.as_uuid())
@@ -510,6 +515,10 @@ impl AgentCommandDispatcher {
     ) -> Result<(), HarnessDispatcherError> {
         match dispatch_route(&claimed.payload) {
             DispatchRoute::Harness => self.dispatch_harness(execution, claimed).await,
+            DispatchRoute::EventWait => Err(StoreError::AgentTransitionInvalid(
+                "unreserved event wait reached harness dispatcher".to_owned(),
+            )
+            .into()),
             DispatchRoute::Unavailable => {
                 let failure = failure_request(
                     execution,
@@ -1592,6 +1601,7 @@ fn failed_terminal_from_payload(
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DispatchRoute {
     Harness,
+    EventWait,
     Unavailable,
     InternalAuthority,
 }
@@ -1599,9 +1609,10 @@ enum DispatchRoute {
 fn dispatch_route(payload: &KernelCommandPayload) -> DispatchRoute {
     match payload {
         KernelCommandPayload::InvokeHarness(_) => DispatchRoute::Harness,
-        KernelCommandPayload::RequestContext(_)
-        | KernelCommandPayload::WaitForEvent(_)
-        | KernelCommandPayload::RequestApproval(_) => DispatchRoute::Unavailable,
+        KernelCommandPayload::WaitForEvent(_) => DispatchRoute::EventWait,
+        KernelCommandPayload::RequestContext(_) | KernelCommandPayload::RequestApproval(_) => {
+            DispatchRoute::Unavailable
+        }
         KernelCommandPayload::CompleteGoal(_)
         | KernelCommandPayload::BlockGoal(_)
         | KernelCommandPayload::FailTask(_) => DispatchRoute::InternalAuthority,
@@ -1707,19 +1718,19 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn context_and_event_commands_are_defensively_classified_as_unavailable() {
-        for payload in [
-            KernelCommandPayload::RequestContext(RequestContext {
-                evidence_type: "github.context".to_owned(),
-                subject: json!({}),
-            }),
-            KernelCommandPayload::WaitForEvent(WaitForEvent {
+    fn context_commands_remain_unavailable_while_event_waits_use_the_kernel_path() {
+        let payload = KernelCommandPayload::RequestContext(RequestContext {
+            evidence_type: "github.context".to_owned(),
+            subject: json!({}),
+        });
+        assert_eq!(dispatch_route(&payload), DispatchRoute::Unavailable);
+        assert_eq!(
+            dispatch_route(&KernelCommandPayload::WaitForEvent(WaitForEvent {
                 event_type: "github.changed.v1".to_owned(),
-                correlation: json!({}),
-            }),
-        ] {
-            assert_eq!(dispatch_route(&payload), DispatchRoute::Unavailable);
-        }
+                correlation: json!([]),
+            })),
+            DispatchRoute::EventWait
+        );
     }
 
     #[test]

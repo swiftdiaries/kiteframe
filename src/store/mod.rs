@@ -1,5 +1,8 @@
 mod agent;
 mod connector;
+mod context_bundle;
+mod event_ingress;
+mod event_wait;
 mod harness;
 mod models;
 mod postgres;

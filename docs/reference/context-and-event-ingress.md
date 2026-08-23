@@ -70,3 +70,22 @@ synthetic SLO fixture. The fixtures may differ in registered definitions and
 normalized fields, but authentication, schema validation, durable acceptance,
 deduplication, correlation, cursor assignment, and expected-revision task
 advancement are identical.
+
+## Slice 5 through Slice 8 handoff
+
+Slice 4 is complete. Later slices consume its immutable boundaries rather than
+renaming or bypassing them:
+
+- Slice 5 work delivery consumes kernel-owned task revisions and semantic
+  evidence; it does not let a worker, lease, or approval complete a goal.
+- Slice 6 connector governance pins connector configuration versions and keeps
+  secrets outside semantic events, context artifacts, and `ContextBundle`s.
+- Slice 7 provider integrations and editors consume the portable harness
+  envelope and bounded `ContextBundle`; provider-specific optimizations remain
+  profile-negotiated and cannot introduce `.kite` provider vocabulary.
+- Slice 8 end-to-end product behavior composes these kernel-owned receipts and
+  explicit goal authority; it does not turn a provider callback or harness
+  completion into goal completion.
+
+These are dependency handoffs, not detailed delivery plans. They preserve
+version pinning, bounded context, kernel authority, and provider neutrality.

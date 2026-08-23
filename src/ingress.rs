@@ -4,7 +4,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::{ClosedSchema, IdempotencyKey, canonical_sha256};
+use crate::{
+    AgentCommandId, ClosedSchema, IdempotencyKey, SessionId, UserTaskId, canonical_sha256,
+};
 
 const MAX_CONNECTOR_IDENTIFIER_LENGTH: usize = 128;
 const MAX_ROLE_COUNT: usize = 32;
@@ -12,6 +14,50 @@ const MAX_DEFINITIONS_PER_ROLE: usize = 64;
 const MAX_BINDINGS: usize = 128;
 const MAX_CORRELATION_PATHS: usize = 16;
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_STORAGE_REFERENCE_LENGTH: usize = 512;
+const SHA256_DIGEST_LENGTH: usize = 64;
+const MAX_PLUGIN_RETRY_SECONDS: u32 = 300;
+const MAX_CONTEXT_PLUGIN_ATTEMPTS: u8 = 3;
+
+/// A server-owned retry schedule for a temporarily unavailable Context role.
+///
+/// The delay is deterministic from the durable command identity and attempt,
+/// so a connector retry or process restart cannot choose a different schedule.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ContextRetrySchedule {
+    pub attempt: u8,
+    pub retry_after_seconds: u32,
+}
+
+impl ContextRetrySchedule {
+    pub fn for_command(command_id: &AgentCommandId, attempt: u8) -> Result<Self, IngressError> {
+        if !(1..=MAX_CONTEXT_PLUGIN_ATTEMPTS).contains(&attempt) {
+            return Err(IngressError::Invalid(format!(
+                "context retry attempt must be between 1 and {MAX_CONTEXT_PLUGIN_ATTEMPTS}"
+            )));
+        }
+        let digest = canonical_sha256(&ContextRetryJitterInput {
+            command_id,
+            attempt,
+        })
+        .map_err(|error| IngressError::Canonicalization(error.to_string()))?;
+        let jitter = u32::from_str_radix(&digest[..2], 16)
+            .map_err(|error| IngressError::Canonicalization(error.to_string()))?
+            % 16;
+        let base_delay = 15 * (1_u32 << u32::from(attempt - 1));
+        Ok(Self {
+            attempt,
+            retry_after_seconds: (base_delay + jitter).min(MAX_PLUGIN_RETRY_SECONDS),
+        })
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ContextRetryJitterInput<'a> {
+    command_id: &'a AgentCommandId,
+    attempt: u8,
+}
 
 #[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
 #[serde(transparent)]
@@ -44,6 +90,216 @@ impl RegisterConnectorConfiguration {
             configuration: &self.configuration,
         })
         .map_err(|error| IngressError::Canonicalization(error.to_string()))
+    }
+}
+
+/// A Context-role connector's immutable artifact receipt. The referenced bytes
+/// stay in connector-managed storage and must never accompany this request.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResolveContext {
+    pub connector_id: ConnectorId,
+    pub configuration_version: u64,
+    pub context_role_id: String,
+    pub session_id: SessionId,
+    pub task_id: UserTaskId,
+    pub command_id: AgentCommandId,
+    pub expected_command_revision: u64,
+    pub idempotency_key: IdempotencyKey,
+    pub artifact: ContextArtifactSubmission,
+}
+
+impl ResolveContext {
+    pub fn validate(&self) -> Result<(), IngressError> {
+        if self.configuration_version == 0 {
+            return Err(IngressError::Invalid(
+                "configurationVersion must be positive".to_owned(),
+            ));
+        }
+        validate_identifier("context role id", &self.context_role_id)?;
+        validate_classification(&self.artifact.classification)?;
+        validate_expiry(&self.artifact.expires_at)?;
+        for (name, digest) in [
+            ("sourceDigest", &self.artifact.source_digest),
+            ("derivedDigest", &self.artifact.derived_digest),
+            ("completeDigest", &self.artifact.complete_digest),
+        ] {
+            validate_digest(name, digest)?;
+        }
+        self.artifact.validate_no_sensitive_metadata()
+    }
+
+    /// This covers the command identity and normalized, provider-neutral
+    /// receipt. The transport idempotency key is deliberately not part of the
+    /// digest so exact receipt replay stays stable across a transport retry.
+    pub fn request_digest(&self) -> Result<String, IngressError> {
+        canonical_sha256(&ContextResolutionDigestInput {
+            connector_id: &self.connector_id,
+            configuration_version: self.configuration_version,
+            context_role_id: &self.context_role_id,
+            session_id: &self.session_id,
+            task_id: &self.task_id,
+            command_id: &self.command_id,
+            expected_command_revision: self.expected_command_revision,
+            artifact: &self.artifact,
+        })
+        .map_err(|error| IngressError::Canonicalization(error.to_string()))
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResolvedContextArtifact {
+    pub artifact_id: uuid::Uuid,
+    pub connector_id: ConnectorId,
+    pub configuration_version: u64,
+    pub context_role_id: String,
+    pub task_id: UserTaskId,
+    pub command_id: AgentCommandId,
+    pub request_digest: String,
+    pub artifact_digest: String,
+}
+
+/// A bounded retry receipt when a registered Context role is temporarily
+/// unavailable. It is not a task transition and does not contain artifacts.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContextPluginUnavailable {
+    pub connector_id: ConnectorId,
+    pub configuration_version: u64,
+    pub context_role_id: String,
+    pub session_id: SessionId,
+    pub task_id: UserTaskId,
+    pub command_id: AgentCommandId,
+    pub expected_command_revision: u64,
+    pub idempotency_key: IdempotencyKey,
+    pub retry_after_seconds: u32,
+}
+
+impl ContextPluginUnavailable {
+    pub fn validate(&self) -> Result<(), IngressError> {
+        if self.configuration_version == 0 {
+            return Err(IngressError::Invalid(
+                "configurationVersion must be positive".to_owned(),
+            ));
+        }
+        validate_identifier("context role id", &self.context_role_id)?;
+        if !(1..=MAX_PLUGIN_RETRY_SECONDS).contains(&self.retry_after_seconds) {
+            return Err(IngressError::Invalid(format!(
+                "retryAfterSeconds must be between 1 and {MAX_PLUGIN_RETRY_SECONDS}"
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn request_digest(&self) -> Result<String, IngressError> {
+        canonical_sha256(&ContextPluginUnavailableDigestInput {
+            connector_id: &self.connector_id,
+            configuration_version: self.configuration_version,
+            context_role_id: &self.context_role_id,
+            session_id: &self.session_id,
+            task_id: &self.task_id,
+            command_id: &self.command_id,
+            expected_command_revision: self.expected_command_revision,
+            idempotency_key: &self.idempotency_key,
+        })
+        .map_err(|error| IngressError::Canonicalization(error.to_string()))
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ContextPluginUnavailableDigestInput<'a> {
+    connector_id: &'a ConnectorId,
+    configuration_version: u64,
+    context_role_id: &'a str,
+    session_id: &'a SessionId,
+    task_id: &'a UserTaskId,
+    command_id: &'a AgentCommandId,
+    expected_command_revision: u64,
+    idempotency_key: &'a IdempotencyKey,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContextPluginWait {
+    pub wait_id: uuid::Uuid,
+    pub connector_id: ConnectorId,
+    pub configuration_version: u64,
+    pub context_role_id: String,
+    pub task_id: UserTaskId,
+    pub command_id: AgentCommandId,
+    pub request_digest: String,
+    pub attempt: u8,
+    pub retry_after_seconds: u32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ContextResolutionDigestInput<'a> {
+    connector_id: &'a ConnectorId,
+    configuration_version: u64,
+    context_role_id: &'a str,
+    session_id: &'a SessionId,
+    task_id: &'a UserTaskId,
+    command_id: &'a AgentCommandId,
+    expected_command_revision: u64,
+    artifact: &'a ContextArtifactSubmission,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ContextArtifactSubmission {
+    pub metadata: Value,
+    pub classification: String,
+    pub storage_reference: OpaqueStorageReference,
+    pub expires_at: String,
+    pub source_digest: String,
+    pub derived_digest: String,
+    pub complete_digest: String,
+}
+
+impl ContextArtifactSubmission {
+    pub fn digest(&self) -> Result<String, IngressError> {
+        canonical_sha256(self).map_err(|error| IngressError::Canonicalization(error.to_string()))
+    }
+
+    pub fn metadata_bytes(&self) -> Result<u64, IngressError> {
+        u64::try_from(
+            crate::canonical_json(&self.metadata)
+                .map_err(|error| IngressError::Canonicalization(error.to_string()))?
+                .len(),
+        )
+        .map_err(|_| IngressError::Invalid("artifact metadata is too large".to_owned()))
+    }
+
+    pub fn validate_no_sensitive_metadata(&self) -> Result<(), IngressError> {
+        forbid_sensitive_metadata_keys(&self.metadata)
+    }
+}
+
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
+#[serde(transparent)]
+pub struct OpaqueStorageReference(String);
+
+impl OpaqueStorageReference {
+    pub fn new(value: impl Into<String>) -> Result<Self, IngressError> {
+        let value = value.into();
+        let valid = (1..=MAX_STORAGE_REFERENCE_LENGTH).contains(&value.len())
+            && value.bytes().all(|byte| {
+                byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b'/')
+            })
+            && !value.starts_with('/')
+            && !value.ends_with('/')
+            && !value.contains("//")
+            && !value.split('/').any(|part| matches!(part, "." | ".."));
+        valid.then_some(Self(value)).ok_or_else(|| {
+            IngressError::Invalid(
+                "storageReference must be an opaque relative identifier without credentials or an endpoint"
+                    .to_owned(),
+            )
+        })
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
     }
 }
 
@@ -261,6 +517,96 @@ pub fn parse_registration(params: Value) -> Result<RegisterConnectorConfiguratio
         idempotency_key: wire.idempotency_key,
         configuration,
     })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ResolveContextWire {
+    connector_id: String,
+    configuration_version: u64,
+    context_role_id: String,
+    session_id: SessionId,
+    task_id: UserTaskId,
+    command_id: AgentCommandId,
+    expected_command_revision: u64,
+    idempotency_key: IdempotencyKey,
+    artifact: ContextArtifactSubmissionWire,
+    #[serde(default, rename = "_meta")]
+    _meta: Option<serde_json::Map<String, Value>>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ContextArtifactSubmissionWire {
+    metadata: Value,
+    classification: String,
+    storage_reference: String,
+    expires_at: String,
+    source_digest: String,
+    derived_digest: String,
+    complete_digest: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ContextPluginUnavailableWire {
+    connector_id: String,
+    configuration_version: u64,
+    context_role_id: String,
+    session_id: SessionId,
+    task_id: UserTaskId,
+    command_id: AgentCommandId,
+    expected_command_revision: u64,
+    idempotency_key: IdempotencyKey,
+    retry_after_seconds: u32,
+    #[serde(default, rename = "_meta")]
+    _meta: Option<serde_json::Map<String, Value>>,
+}
+
+pub fn parse_context_resolution(params: Value) -> Result<ResolveContext, IngressError> {
+    let wire: ResolveContextWire =
+        serde_json::from_value(params).map_err(|error| IngressError::Invalid(error.to_string()))?;
+    let request = ResolveContext {
+        connector_id: ConnectorId::new(wire.connector_id)?,
+        configuration_version: wire.configuration_version,
+        context_role_id: wire.context_role_id,
+        session_id: wire.session_id,
+        task_id: wire.task_id,
+        command_id: wire.command_id,
+        expected_command_revision: wire.expected_command_revision,
+        idempotency_key: wire.idempotency_key,
+        artifact: ContextArtifactSubmission {
+            metadata: wire.artifact.metadata,
+            classification: wire.artifact.classification,
+            storage_reference: OpaqueStorageReference::new(wire.artifact.storage_reference)?,
+            expires_at: wire.artifact.expires_at,
+            source_digest: wire.artifact.source_digest,
+            derived_digest: wire.artifact.derived_digest,
+            complete_digest: wire.artifact.complete_digest,
+        },
+    };
+    request.validate()?;
+    Ok(request)
+}
+
+pub fn parse_context_plugin_unavailable(
+    params: Value,
+) -> Result<ContextPluginUnavailable, IngressError> {
+    let wire: ContextPluginUnavailableWire =
+        serde_json::from_value(params).map_err(|error| IngressError::Invalid(error.to_string()))?;
+    let request = ContextPluginUnavailable {
+        connector_id: ConnectorId::new(wire.connector_id)?,
+        configuration_version: wire.configuration_version,
+        context_role_id: wire.context_role_id,
+        session_id: wire.session_id,
+        task_id: wire.task_id,
+        command_id: wire.command_id,
+        expected_command_revision: wire.expected_command_revision,
+        idempotency_key: wire.idempotency_key,
+        retry_after_seconds: wire.retry_after_seconds,
+    };
+    request.validate()?;
+    Ok(request)
 }
 
 fn parse_configuration(
@@ -624,6 +970,117 @@ fn validate_semantic_type(kind: &str, value: &str) -> Result<(), IngressError> {
         return Err(IngressError::Invalid(format!(
             "{kind} must be a lowercase dotted semantic name ending in .v<positive integer>"
         )));
+    }
+    Ok(())
+}
+
+fn validate_classification(value: &str) -> Result<(), IngressError> {
+    validate_identifier("artifact classification", value)
+}
+
+fn validate_expiry(value: &str) -> Result<(), IngressError> {
+    let bytes = value.as_bytes();
+    let fractional_start = if bytes.len() == 20 && bytes.last() == Some(&b'Z') {
+        None
+    } else if (21..=35).contains(&bytes.len())
+        && bytes.get(19) == Some(&b'.')
+        && bytes.last() == Some(&b'Z')
+    {
+        Some(19)
+    } else {
+        return Err(IngressError::Invalid(
+            "expiresAt must be an RFC 3339 UTC timestamp".to_owned(),
+        ));
+    };
+    let valid = bytes.get(4) == Some(&b'-')
+        && bytes.get(7) == Some(&b'-')
+        && bytes.get(10) == Some(&b'T')
+        && bytes.get(13) == Some(&b':')
+        && bytes.get(16) == Some(&b':')
+        && bytes[0..4].iter().all(u8::is_ascii_digit)
+        && bytes[5..7].iter().all(u8::is_ascii_digit)
+        && bytes[8..10].iter().all(u8::is_ascii_digit)
+        && bytes[11..13].iter().all(u8::is_ascii_digit)
+        && bytes[14..16].iter().all(u8::is_ascii_digit)
+        && bytes[17..19].iter().all(u8::is_ascii_digit)
+        && fractional_start.is_none_or(|start| {
+            bytes.get(start) == Some(&b'.')
+                && bytes[start + 1..bytes.len() - 1]
+                    .iter()
+                    .all(u8::is_ascii_digit)
+        })
+        && valid_utc_date_time(bytes);
+    valid.then_some(()).ok_or_else(|| {
+        IngressError::Invalid("expiresAt must be an RFC 3339 UTC timestamp".to_owned())
+    })
+}
+
+fn valid_utc_date_time(value: &[u8]) -> bool {
+    let (Some(year), Some(month), Some(day), Some(hour), Some(minute), Some(second)) = (
+        decimal(value, 0, 4),
+        decimal(value, 5, 7),
+        decimal(value, 8, 10),
+        decimal(value, 11, 13),
+        decimal(value, 14, 16),
+        decimal(value, 17, 19),
+    ) else {
+        return false;
+    };
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if year % 400 == 0 || (year % 4 == 0 && year % 100 != 0) => 29,
+        2 => 28,
+        _ => return false,
+    };
+    (1..=days).contains(&day) && hour < 24 && minute < 60 && second < 60
+}
+
+fn decimal(value: &[u8], start: usize, end: usize) -> Option<u32> {
+    value
+        .get(start..end)?
+        .iter()
+        .try_fold(0_u32, |number, byte| {
+            if byte.is_ascii_digit() {
+                number.checked_mul(10)?.checked_add(u32::from(*byte - b'0'))
+            } else {
+                None
+            }
+        })
+}
+
+fn validate_digest(name: &str, value: &str) -> Result<(), IngressError> {
+    let valid = value.len() == SHA256_DIGEST_LENGTH
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+    valid
+        .then_some(())
+        .ok_or_else(|| IngressError::Invalid(format!("{name} must be a lowercase SHA-256 digest")))
+}
+
+fn forbid_sensitive_metadata_keys(value: &Value) -> Result<(), IngressError> {
+    match value {
+        Value::Array(values) => {
+            for value in values {
+                forbid_sensitive_metadata_keys(value)?;
+            }
+        }
+        Value::Object(values) => {
+            for (key, value) in values {
+                let normalized = key.to_ascii_lowercase();
+                if ["authorization", "credential", "password", "secret", "token"]
+                    .iter()
+                    .any(|needle| normalized.contains(needle))
+                {
+                    return Err(IngressError::Invalid(
+                        "artifact metadata cannot contain credentials or secrets".to_owned(),
+                    ));
+                }
+                forbid_sensitive_metadata_keys(value)?;
+            }
+        }
+        _ => {}
     }
     Ok(())
 }

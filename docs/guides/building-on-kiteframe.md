@@ -53,6 +53,10 @@ _kiteframe/task/pause
 _kiteframe/task/resume
 _kiteframe/task/cancel
 _kiteframe/task/events
+_kiteframe/connector/register
+_kiteframe/connector/event
+_kiteframe/context/resolve
+_kiteframe/context/plugin-unavailable
 ```
 
 These are private Kiteframe application methods, not a stable plugin or
@@ -97,7 +101,7 @@ coverage.
 | 1. Authoring and durable intent | Complete | Immutable agent definitions and accepted task/goal intent. |
 | 2. Authoritative lifecycle | Complete | Rust-owned transitions, commands, evidence, recovery, and bounded direct-loop execution. |
 | 3. Replaceable harness and plugins | Complete | Built-in Responses plus Codex ACP and DeepSeek Harness ACP profiles behind one versioned `HarnessPlugin` contract and portable ACP core. |
-| 4. Context and events | In progress | Authenticated connector registration, semantic-event ingress, immutable context artifacts, correlation, and durable waits. |
+| 4. Context and events | Complete | Authenticated connector registration, semantic-event ingress, immutable context artifacts, correlation, durable waits, and bounded harness context. |
 | 5. Guarded work delivery | Planned | Work items, approvals, leases, fencing, and uncertain-outcome reconciliation. |
 | 6. Connector control plane | Planned | Profiles, classification, secrets, connector policy, and budgets. |
 | 7. GitHub, coding harnesses, and editors | Planned | GitHub evidence, Codex- and DeepSeek-Harness-compatible ACP, VS Code, and a thin Cursor adapter. |

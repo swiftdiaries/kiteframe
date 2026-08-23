@@ -5,12 +5,14 @@ use thiserror::Error;
 
 use crate::dsl::DefinitionKind;
 use crate::{
-    AgentExecutionView, AgentTaskEvent, AnswerQuestion, CancelRun, CancelUserTask, IdempotencyKey,
-    McpServerConfig, PauseUserTask, PermissionChoice, PermissionRequestId, PolicyRevision,
-    PrincipalId, PublishedDefinition, RegisterConnectorConfiguration,
-    RegisteredConnectorConfiguration, ResolvePermission, ResumeUserTask, RetryRecovery, RunEvent,
-    RunId, RunView, SessionId, SessionPolicy, SessionView, StartAgent, StartRun, SubmitUserTask,
-    UserTaskId,
+    AcceptedSemanticEvent, AgentExecutionView, AgentTaskEvent, AnswerQuestion, CancelRun,
+    CancelUserTask, ConnectorEventReceipt, ContextPluginUnavailable, ContextPluginWait,
+    IdempotencyKey, McpServerConfig, PauseUserTask, PermissionChoice, PermissionRequestId,
+    PolicyRevision, PrincipalId, PublishedDefinition, ReceiveConnectorEvent,
+    RegisterConnectorConfiguration, RegisteredConnectorConfiguration, RejectedSemanticEvent,
+    ResolveContext, ResolvePermission, ResolvedContextArtifact, ResumeUserTask, RetryRecovery,
+    RunEvent, RunId, RunView, SessionId, SessionPolicy, SessionView, StartAgent, StartRun,
+    SubmitUserTask, UserTaskId,
 };
 
 pub const AGENT_RUNTIME_UNAVAILABLE: &str = "agent_runtime_unavailable";
@@ -27,6 +29,28 @@ pub(crate) fn decode_connector_registration(
             },
             None => ProtocolError::InvalidPayload(error.to_string()),
         })
+}
+
+pub(crate) fn decode_connector_event(params: Value) -> Result<ApplicationCommand, ProtocolError> {
+    crate::event_ingress::parse_connector_event(params)
+        .map(ApplicationCommand::ReceiveConnectorEvent)
+        .map_err(|error| ProtocolError::InvalidPayload(error.to_string()))
+}
+
+pub(crate) fn decode_context_resolution(
+    params: Value,
+) -> Result<ApplicationCommand, ProtocolError> {
+    crate::ingress::parse_context_resolution(params)
+        .map(ApplicationCommand::ResolveContext)
+        .map_err(|error| ProtocolError::InvalidPayload(error.to_string()))
+}
+
+pub(crate) fn decode_context_plugin_unavailable(
+    params: Value,
+) -> Result<ApplicationCommand, ProtocolError> {
+    crate::ingress::parse_context_plugin_unavailable(params)
+        .map(ApplicationCommand::ContextPluginUnavailable)
+        .map_err(|error| ProtocolError::InvalidPayload(error.to_string()))
 }
 
 #[derive(Clone, Debug)]
@@ -176,6 +200,9 @@ pub enum ApplicationCommand {
     UpdatePolicy(UpdateSessionPolicy),
     ReplayEvents(EventCursor),
     RegisterConnector(RegisterConnectorConfiguration),
+    ReceiveConnectorEvent(ReceiveConnectorEvent),
+    ResolveContext(ResolveContext),
+    ContextPluginUnavailable(ContextPluginUnavailable),
 }
 
 #[derive(Clone, Debug)]
@@ -194,6 +221,9 @@ pub enum ApplicationResult {
     Sessions(Vec<ApplicationSession>),
     Closed,
     ConnectorRegistered(RegisteredConnectorConfiguration),
+    ConnectorEvent(ConnectorEventReceipt),
+    ContextArtifact(ResolvedContextArtifact),
+    ContextPluginWait(ContextPluginWait),
 }
 
 pub trait ProtocolAdapter: Send + Sync {
@@ -422,7 +452,10 @@ pub(crate) fn command_session(command: &ApplicationCommand) -> Option<&SessionId
         | ApplicationCommand::UpdatePolicy(_)
         | ApplicationCommand::Get(_)
         | ApplicationCommand::ReplayEvents(_)
-        | ApplicationCommand::RegisterConnector(_) => None,
+        | ApplicationCommand::RegisterConnector(_)
+        | ApplicationCommand::ReceiveConnectorEvent(_)
+        | ApplicationCommand::ResolveContext(_)
+        | ApplicationCommand::ContextPluginUnavailable(_) => None,
     }
 }
 
@@ -513,6 +546,60 @@ fn encode_application_result_with_kind(
             "connectorId": registration.connector_id.as_str(),
             "version": registration.version,
             "configurationDigest": registration.configuration_digest,
+        }),
+        ApplicationResult::ConnectorEvent(receipt) => match receipt {
+            ConnectorEventReceipt::Accepted(AcceptedSemanticEvent {
+                connector_id,
+                configuration_version,
+                binding_id,
+                provider_delivery_id,
+                cursor,
+                event_digest,
+            }) => json!({
+                "status": "accepted",
+                "connectorId": connector_id.as_str(),
+                "configurationVersion": configuration_version,
+                "bindingId": binding_id,
+                "providerDeliveryId": provider_delivery_id,
+                "cursor": cursor,
+                "eventDigest": event_digest,
+            }),
+            ConnectorEventReceipt::Rejected(RejectedSemanticEvent {
+                connector_id,
+                configuration_version,
+                binding_id,
+                provider_delivery_id,
+                rejection_code,
+            }) => json!({
+                "status": "rejected",
+                "connectorId": connector_id.as_str(),
+                "configurationVersion": configuration_version,
+                "bindingId": binding_id,
+                "providerDeliveryId": provider_delivery_id,
+                "code": rejection_code,
+            }),
+        },
+        ApplicationResult::ContextArtifact(artifact) => json!({
+            "artifactId": artifact.artifact_id,
+            "connectorId": artifact.connector_id.as_str(),
+            "configurationVersion": artifact.configuration_version,
+            "contextRoleId": artifact.context_role_id,
+            "taskId": artifact.task_id.as_uuid(),
+            "commandId": artifact.command_id.as_uuid(),
+            "requestDigest": artifact.request_digest,
+            "artifactDigest": artifact.artifact_digest,
+        }),
+        ApplicationResult::ContextPluginWait(wait) => json!({
+            "status": "waiting_for_plugin",
+            "waitId": wait.wait_id,
+            "connectorId": wait.connector_id.as_str(),
+            "configurationVersion": wait.configuration_version,
+            "contextRoleId": wait.context_role_id,
+            "taskId": wait.task_id.as_uuid(),
+            "commandId": wait.command_id.as_uuid(),
+            "requestDigest": wait.request_digest,
+            "attempt": wait.attempt,
+            "retryAfterSeconds": wait.retry_after_seconds,
         }),
     })
 }

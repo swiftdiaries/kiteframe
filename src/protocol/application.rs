@@ -3,8 +3,8 @@ use std::sync::Arc;
 use sqlx::Row;
 
 use crate::{
-    AgentKernel, CreateSession, Engine, McpManager, McpServerConfig, PostgresStore, SessionId,
-    TaskOwnerAuthorizer,
+    AgentKernel, CreateSession, Engine, EventWaitDispatcher, McpManager, McpServerConfig,
+    PostgresStore, SessionId, TaskOwnerAuthorizer,
 };
 
 use super::{
@@ -154,6 +154,29 @@ impl Application {
                     .register_connector_configuration(&context.connection_principal, request)
                     .await
                     .map(ApplicationResult::ConnectorRegistered)
+                    .map_err(ProtocolError::from_connector_store);
+            }
+            ApplicationCommand::ReceiveConnectorEvent(request) => {
+                return EventWaitDispatcher::new(self.agent_kernel.clone())
+                    .receive(&context.connection_principal, request)
+                    .await
+                    .map(ApplicationResult::ConnectorEvent)
+                    .map_err(ProtocolError::from_connector_store);
+            }
+            ApplicationCommand::ResolveContext(request) => {
+                return self
+                    .store
+                    .resolve_context(&context.connection_principal, request)
+                    .await
+                    .map(ApplicationResult::ContextArtifact)
+                    .map_err(ProtocolError::from_connector_store);
+            }
+            ApplicationCommand::ContextPluginUnavailable(request) => {
+                return self
+                    .store
+                    .record_context_plugin_unavailable(&context.connection_principal, request)
+                    .await
+                    .map(ApplicationResult::ContextPluginWait)
                     .map_err(ProtocolError::from_connector_store);
             }
             _ => {}
@@ -354,7 +377,10 @@ impl Application {
             | ApplicationCommand::ResumeSession(_)
             | ApplicationCommand::ListSessions
             | ApplicationCommand::CloseSession(_)
-            | ApplicationCommand::RegisterConnector(_) => {
+            | ApplicationCommand::RegisterConnector(_)
+            | ApplicationCommand::ReceiveConnectorEvent(_)
+            | ApplicationCommand::ResolveContext(_)
+            | ApplicationCommand::ContextPluginUnavailable(_) => {
                 unreachable!("session lifecycle commands are handled before session binding")
             }
         }

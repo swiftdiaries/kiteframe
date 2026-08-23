@@ -1,9 +1,13 @@
 use serde_json::{Value, json};
 use sqlx::{Postgres, Row, Transaction, postgres::PgRow};
 
+use crate::ingress::{
+    ContextPluginUnavailable, ContextPluginWait, ContextRetrySchedule, ResolveContext,
+    ResolvedContextArtifact,
+};
 use crate::{
-    ConnectorRole, IngressError, PrincipalId, RegisterConnectorConfiguration,
-    RegisteredConnectorConfiguration, canonical_sha256,
+    ClosedSchema, ConnectorRole, IngressError, PrincipalId, RegisterConnectorConfiguration,
+    RegisteredConnectorConfiguration, RequestContext, canonical_sha256,
 };
 
 use super::{PostgresStore, StoreError};
@@ -115,6 +119,466 @@ impl PostgresStore {
             configuration_digest,
         })
     }
+
+    /// Persist a connector-owned context artifact receipt without interpreting
+    /// it as a task transition. Ticket 7 owns materialization and delivery.
+    pub async fn resolve_context(
+        &self,
+        principal: &PrincipalId,
+        request: &ResolveContext,
+    ) -> Result<ResolvedContextArtifact, StoreError> {
+        request.validate().map_err(ingress_store_error)?;
+        let request_digest = request.request_digest().map_err(ingress_store_error)?;
+        let artifact_digest = request.artifact.digest().map_err(ingress_store_error)?;
+        let metadata_digest = canonical_digest(&request.artifact.metadata)?;
+        let artifact_metadata_bytes = request
+            .artifact
+            .metadata_bytes()
+            .map_err(ingress_store_error)?;
+
+        let mut tx = self.pool().begin().await?;
+        lock_connector(&mut tx, request.connector_id.as_str()).await?;
+        let limits = load_context_limits(
+            &mut tx,
+            principal,
+            &request.connector_id,
+            request.configuration_version,
+        )
+        .await?;
+        if let Some(row) = sqlx::query(
+            "SELECT id, connector_id, configuration_version, context_role_id, task_id, command_id, \
+                    resolution_request_digest, artifact_digest \
+             FROM context_artifacts WHERE task_id = $1 AND command_id = $2 FOR UPDATE",
+        )
+        .bind(request.task_id.as_uuid())
+        .bind(request.command_id.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await?
+        {
+            if row.get::<String, _>("resolution_request_digest") != request_digest {
+                return Err(StoreError::IdempotencyConflict);
+            }
+            let artifact = resolved_artifact_from_row(&row, &request_digest)?;
+            tx.commit().await?;
+            return Ok(artifact);
+        }
+        let command = load_pending_context_command(
+            &mut tx,
+            &request.session_id,
+            &request.task_id,
+            &request.command_id,
+            request.expected_command_revision,
+        )
+        .await?;
+        if request_context_bytes(&command.request)? > limits.max_context_request_bytes {
+            return Err(StoreError::AgentTransitionInvalid(
+                "context request exceeds the registered connector limit".to_owned(),
+            ));
+        }
+        if artifact_metadata_bytes > limits.max_artifact_metadata_bytes {
+            return Err(StoreError::AgentTransitionInvalid(
+                "artifact metadata exceeds the registered connector limit".to_owned(),
+            ));
+        }
+        let definition = load_context_definition(
+            &mut tx,
+            &request.connector_id,
+            request.configuration_version,
+            &request.context_role_id,
+            &command.request.evidence_type,
+        )
+        .await?;
+        definition
+            .subject_schema
+            .validate(&command.request.subject)
+            .map_err(|error| StoreError::AgentTransitionInvalid(error.to_string()))?;
+        definition
+            .artifact_schema
+            .validate(&request.artifact.metadata)
+            .map_err(|error| StoreError::AgentTransitionInvalid(error.to_string()))?;
+
+        let artifact_id = uuid::Uuid::now_v7();
+        let artifact_schema = definition.artifact_schema.normalized_json();
+        let artifact_schema_digest = canonical_digest(&artifact_schema)?;
+        sqlx::query(
+            "INSERT INTO context_artifacts \
+             (id, task_id, command_id, connector_id, configuration_version, context_role_id, \
+              evidence_type, context_definition_digest, request_context_digest, \
+              resolution_request_digest, artifact_digest, owner_principal, classification, \
+              artifact_schema, artifact_schema_digest, metadata, metadata_digest, expires_at, \
+              source_digest, derived_digest, complete_digest, storage_reference) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, \
+                     $17, $18::timestamptz, $19, $20, $21, $22)",
+        )
+        .bind(artifact_id)
+        .bind(request.task_id.as_uuid())
+        .bind(request.command_id.as_uuid())
+        .bind(request.connector_id.as_str())
+        .bind(i64::try_from(request.configuration_version).map_err(|_| {
+            StoreError::InvalidData("connector configuration version is malformed".to_owned())
+        })?)
+        .bind(&request.context_role_id)
+        .bind(&command.request.evidence_type)
+        .bind(&definition.definition_digest)
+        .bind(&command.request_digest)
+        .bind(&request_digest)
+        .bind(&artifact_digest)
+        .bind(&command.owner_principal)
+        .bind(&request.artifact.classification)
+        .bind(&artifact_schema)
+        .bind(&artifact_schema_digest)
+        .bind(&request.artifact.metadata)
+        .bind(&metadata_digest)
+        .bind(&request.artifact.expires_at)
+        .bind(&request.artifact.source_digest)
+        .bind(&request.artifact.derived_digest)
+        .bind(&request.artifact.complete_digest)
+        .bind(request.artifact.storage_reference.as_str())
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(ResolvedContextArtifact {
+            artifact_id,
+            connector_id: request.connector_id.clone(),
+            configuration_version: request.configuration_version,
+            context_role_id: request.context_role_id.clone(),
+            task_id: request.task_id.clone(),
+            command_id: request.command_id.clone(),
+            request_digest,
+            artifact_digest,
+        })
+    }
+
+    /// Record a bounded, connector-authenticated retry receipt without failing,
+    /// blocking, or advancing the associated task.
+    pub async fn record_context_plugin_unavailable(
+        &self,
+        principal: &PrincipalId,
+        request: &ContextPluginUnavailable,
+    ) -> Result<ContextPluginWait, StoreError> {
+        request.validate().map_err(ingress_store_error)?;
+        let request_digest = request.request_digest().map_err(ingress_store_error)?;
+        let mut tx = self.pool().begin().await?;
+        lock_connector(&mut tx, request.connector_id.as_str()).await?;
+        let limits = load_context_limits(
+            &mut tx,
+            principal,
+            &request.connector_id,
+            request.configuration_version,
+        )
+        .await?;
+        if sqlx::query(
+            "SELECT id FROM context_artifacts WHERE task_id = $1 AND command_id = $2 FOR UPDATE",
+        )
+        .bind(request.task_id.as_uuid())
+        .bind(request.command_id.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await?
+        .is_some()
+        {
+            return Err(StoreError::IdempotencyConflict);
+        }
+        let command = load_pending_context_command(
+            &mut tx,
+            &request.session_id,
+            &request.task_id,
+            &request.command_id,
+            request.expected_command_revision,
+        )
+        .await?;
+        if request_context_bytes(&command.request)? > limits.max_context_request_bytes {
+            return Err(StoreError::AgentTransitionInvalid(
+                "context request exceeds the registered connector limit".to_owned(),
+            ));
+        }
+        let definition = load_context_definition(
+            &mut tx,
+            &request.connector_id,
+            request.configuration_version,
+            &request.context_role_id,
+            &command.request.evidence_type,
+        )
+        .await?;
+        definition
+            .subject_schema
+            .validate(&command.request.subject)
+            .map_err(|error| StoreError::AgentTransitionInvalid(error.to_string()))?;
+
+        let rows = sqlx::query(
+            "SELECT id, resolution_request_digest, attempt, retry_after_seconds \
+             FROM context_plugin_waits WHERE task_id = $1 AND command_id = $2 \
+             ORDER BY attempt DESC FOR UPDATE",
+        )
+        .bind(request.task_id.as_uuid())
+        .bind(request.command_id.as_uuid())
+        .fetch_all(&mut *tx)
+        .await?;
+        if let Some(row) = rows
+            .iter()
+            .find(|row| row.get::<String, _>("resolution_request_digest") == request_digest)
+        {
+            let receipt = context_plugin_wait_from_row(row, request, &request_digest)?;
+            tx.commit().await?;
+            return Ok(receipt);
+        }
+        let attempt = rows
+            .first()
+            .map(|row| nonnegative_u64(row.get("attempt"), "context retry attempt is malformed"))
+            .transpose()?
+            .unwrap_or(0)
+            .checked_add(1)
+            .ok_or_else(|| {
+                StoreError::InvalidData("context retry attempt overflowed".to_owned())
+            })?;
+        if attempt > 3 {
+            return Err(StoreError::AgentTransitionInvalid(
+                "context plugin retry limit is exhausted".to_owned(),
+            ));
+        }
+        let schedule = ContextRetrySchedule::for_command(
+            &request.command_id,
+            u8::try_from(attempt).map_err(|_| {
+                StoreError::InvalidData("context retry attempt is malformed".to_owned())
+            })?,
+        )
+        .map_err(ingress_store_error)?;
+        let wait_id = uuid::Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO context_plugin_waits \
+             (id, task_id, command_id, connector_id, configuration_version, context_role_id, \
+              evidence_type, resolution_request_digest, attempt, retry_after_seconds, state) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 'waiting_for_plugin')",
+        )
+        .bind(wait_id)
+        .bind(request.task_id.as_uuid())
+        .bind(request.command_id.as_uuid())
+        .bind(request.connector_id.as_str())
+        .bind(i64::try_from(request.configuration_version).map_err(|_| {
+            StoreError::InvalidData("connector configuration version is malformed".to_owned())
+        })?)
+        .bind(&request.context_role_id)
+        .bind(&command.request.evidence_type)
+        .bind(&request_digest)
+        .bind(i64::try_from(attempt).map_err(|_| {
+            StoreError::InvalidData("context retry attempt is malformed".to_owned())
+        })?)
+        .bind(
+            i32::try_from(schedule.retry_after_seconds).map_err(|_| {
+                StoreError::InvalidData("context retry delay is malformed".to_owned())
+            })?,
+        )
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(ContextPluginWait {
+            wait_id,
+            connector_id: request.connector_id.clone(),
+            configuration_version: request.configuration_version,
+            context_role_id: request.context_role_id.clone(),
+            task_id: request.task_id.clone(),
+            command_id: request.command_id.clone(),
+            request_digest,
+            attempt: schedule.attempt,
+            retry_after_seconds: schedule.retry_after_seconds,
+        })
+    }
+}
+
+struct ContextLimits {
+    max_context_request_bytes: u64,
+    max_artifact_metadata_bytes: u64,
+}
+
+struct PendingContextCommand {
+    request: RequestContext,
+    request_digest: String,
+    owner_principal: String,
+}
+
+struct ContextDefinitionRecord {
+    definition_digest: String,
+    subject_schema: ClosedSchema,
+    artifact_schema: ClosedSchema,
+}
+
+async fn load_context_limits(
+    tx: &mut Transaction<'_, Postgres>,
+    principal: &PrincipalId,
+    connector_id: &crate::ConnectorId,
+    configuration_version: u64,
+) -> Result<ContextLimits, StoreError> {
+    let row = sqlx::query(
+        "SELECT c.owner_principal, \
+                (v.limits->>'maxContextRequestBytes')::bigint AS max_context_request_bytes, \
+                (v.limits->>'maxArtifactMetadataBytes')::bigint AS max_artifact_metadata_bytes \
+         FROM connector_configurations c \
+         JOIN connector_configuration_versions v ON v.connector_id = c.connector_id \
+         WHERE c.connector_id = $1 AND v.version = $2 \
+         FOR KEY SHARE OF c, v",
+    )
+    .bind(connector_id.as_str())
+    .bind(i64::try_from(configuration_version).map_err(|_| {
+        StoreError::InvalidData("connector configuration version is malformed".to_owned())
+    })?)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or_else(|| {
+        StoreError::AgentTransitionInvalid("connector configuration is not registered".to_owned())
+    })?;
+    if row.get::<String, _>("owner_principal") != principal.as_str() {
+        return Err(StoreError::PrincipalMismatch);
+    }
+    Ok(ContextLimits {
+        max_context_request_bytes: nonnegative_u64(
+            row.get("max_context_request_bytes"),
+            "connector context-request limit is malformed",
+        )?,
+        max_artifact_metadata_bytes: nonnegative_u64(
+            row.get("max_artifact_metadata_bytes"),
+            "connector artifact-metadata limit is malformed",
+        )?,
+    })
+}
+
+async fn load_pending_context_command(
+    tx: &mut Transaction<'_, Postgres>,
+    session_id: &crate::SessionId,
+    task_id: &crate::UserTaskId,
+    command_id: &crate::AgentCommandId,
+    expected_command_revision: u64,
+) -> Result<PendingContextCommand, StoreError> {
+    let row = sqlx::query(
+        "SELECT c.command_kind, c.payload, c.payload_digest, c.state, c.revision, \
+                t.principal AS owner_principal, s.state AS session_state \
+         FROM agent_commands c \
+         JOIN user_tasks t ON t.id = c.task_id \
+         JOIN sessions s ON s.id = t.session_id \
+         WHERE c.task_id = $1 AND t.session_id = $2 AND c.id = $3 \
+         FOR UPDATE OF c, t, s",
+    )
+    .bind(task_id.as_uuid())
+    .bind(session_id.as_uuid())
+    .bind(command_id.as_uuid())
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or(StoreError::RevisionConflict)?;
+    if row.get::<String, _>("session_state") != "active" {
+        return Err(StoreError::SessionClosed);
+    }
+    if row.get::<String, _>("command_kind") != "request_context"
+        || row.get::<String, _>("state") != "pending"
+        || nonnegative_u64(row.get("revision"), "context command revision is malformed")?
+            != expected_command_revision
+    {
+        return Err(StoreError::RevisionConflict);
+    }
+    let payload: Value = row.get("payload");
+    let request_digest: String = row.get("payload_digest");
+    if canonical_digest(&payload)? != request_digest {
+        return Err(StoreError::InvalidData(
+            "context command payload digest is malformed".to_owned(),
+        ));
+    }
+    let request = serde_json::from_value(payload)
+        .map_err(|_| StoreError::InvalidData("context command payload is malformed".to_owned()))?;
+    Ok(PendingContextCommand {
+        request,
+        request_digest,
+        owner_principal: row.get("owner_principal"),
+    })
+}
+
+async fn load_context_definition(
+    tx: &mut Transaction<'_, Postgres>,
+    connector_id: &crate::ConnectorId,
+    configuration_version: u64,
+    context_role_id: &str,
+    evidence_type: &str,
+) -> Result<ContextDefinitionRecord, StoreError> {
+    let row = sqlx::query(
+        "SELECT definition_digest, subject_schema, artifact_schema \
+         FROM context_definitions \
+         WHERE connector_id = $1 AND configuration_version = $2 \
+           AND role_id = $3 AND evidence_type = $4",
+    )
+    .bind(connector_id.as_str())
+    .bind(i64::try_from(configuration_version).map_err(|_| {
+        StoreError::InvalidData("connector configuration version is malformed".to_owned())
+    })?)
+    .bind(context_role_id)
+    .bind(evidence_type)
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or_else(|| {
+        StoreError::AgentTransitionInvalid(
+            "Context role does not define the requested evidence type".to_owned(),
+        )
+    })?;
+    let subject_schema: Value = row.get("subject_schema");
+    let artifact_schema: Value = row.get("artifact_schema");
+    Ok(ContextDefinitionRecord {
+        definition_digest: row.get("definition_digest"),
+        subject_schema: ClosedSchema::from_normalized(&subject_schema)
+            .map_err(StoreError::InvalidData)?,
+        artifact_schema: ClosedSchema::from_normalized(&artifact_schema)
+            .map_err(StoreError::InvalidData)?,
+    })
+}
+
+fn request_context_bytes(request: &RequestContext) -> Result<u64, StoreError> {
+    u64::try_from(
+        crate::canonical_json(request)
+            .map_err(|error| StoreError::InvalidData(error.to_string()))?
+            .len(),
+    )
+    .map_err(|_| StoreError::InvalidData("context request is too large".to_owned()))
+}
+
+fn nonnegative_u64(value: i64, message: &str) -> Result<u64, StoreError> {
+    u64::try_from(value).map_err(|_| StoreError::InvalidData(message.to_owned()))
+}
+
+fn resolved_artifact_from_row(
+    row: &PgRow,
+    request_digest: &str,
+) -> Result<ResolvedContextArtifact, StoreError> {
+    Ok(ResolvedContextArtifact {
+        artifact_id: row.get("id"),
+        connector_id: crate::ConnectorId::new(row.get::<String, _>("connector_id"))
+            .map_err(ingress_store_error)?,
+        configuration_version: nonnegative_u64(
+            row.get("configuration_version"),
+            "connector configuration version is malformed",
+        )?,
+        context_role_id: row.get("context_role_id"),
+        task_id: crate::UserTaskId::new(row.get("task_id")),
+        command_id: crate::AgentCommandId::new(row.get("command_id")),
+        request_digest: request_digest.to_owned(),
+        artifact_digest: row.get("artifact_digest"),
+    })
+}
+
+fn context_plugin_wait_from_row(
+    row: &PgRow,
+    request: &ContextPluginUnavailable,
+    request_digest: &str,
+) -> Result<ContextPluginWait, StoreError> {
+    Ok(ContextPluginWait {
+        wait_id: row.get("id"),
+        connector_id: request.connector_id.clone(),
+        configuration_version: request.configuration_version,
+        context_role_id: request.context_role_id.clone(),
+        task_id: request.task_id.clone(),
+        command_id: request.command_id.clone(),
+        request_digest: request_digest.to_owned(),
+        attempt: u8::try_from(nonnegative_u64(
+            row.get("attempt"),
+            "context retry attempt is malformed",
+        )?)
+        .map_err(|_| StoreError::InvalidData("context retry attempt is malformed".to_owned()))?,
+        retry_after_seconds: u32::try_from(row.get::<i32, _>("retry_after_seconds"))
+            .map_err(|_| StoreError::InvalidData("context retry delay is malformed".to_owned()))?,
+    })
 }
 
 async fn lock_connector(

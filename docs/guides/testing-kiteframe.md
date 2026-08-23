@@ -114,6 +114,34 @@ cargo test --test harness_profiles --test harness_plugin_protocol --test harness
 cargo test --test harness_store
 ```
 
+## Slice 4 provider-neutral release gate
+
+Slice 4 joins the event and context lanes through checked-in synthetic
+fixtures. A GitHub-shaped review event and an SLO-shaped event exercise the
+same authenticated, schema-closed semantic-event path; they are fixture names,
+not provider integrations. Context resolution, bounded `ContextBundle`
+delivery, and restart behavior use the local PostgreSQL authority only.
+
+No live network, provider credential, OAuth flow, provider action, Python host, editor, or worker lease is required for this gate. Run it with a local disposable PostgreSQL URL:
+
+```bash
+DATABASE_URL=postgres://postgres:postgres@127.0.0.1:54329/postgres?sslmode=disable \
+  cargo test --all-features --features test-support \
+    --test event_ingress --test event_waits --test context_resolution \
+    --test context_recovery --test context_bundle --test acp_conformance \
+    --test harness_plugin_protocol --test harness_acp_recovery \
+    --test slice4_release_gate
+cargo test --all-features --test repository_shape
+cargo fmt --all -- --check
+cargo check --all-targets --all-features
+git diff --check
+```
+
+The fixture suite proves durable, provider-neutral admission and correlation;
+the restart suites prove that event, context-artifact, harness, and task
+effects remain single-winner after a fresh store/dispatcher. It is not live
+provider certification and must not be used as such.
+
 ### Live ACP certification setup
 
 The process environment passed to an ACP child is deliberately explicit: it is

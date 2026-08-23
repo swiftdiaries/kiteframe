@@ -83,6 +83,14 @@ impl BuiltinHarnessPlugin {
         &self,
         invocation: &crate::InvokeHarness,
     ) -> Result<HarnessExecutionResult, HarnessExecutionError> {
+        self.execute_with_context(invocation, None).await
+    }
+
+    async fn execute_with_context(
+        &self,
+        invocation: &crate::InvokeHarness,
+        context_bundle: Option<&crate::ContextBundle>,
+    ) -> Result<HarnessExecutionResult, HarnessExecutionError> {
         validate_invocation_limits(&invocation.limits)?;
         let request = ModelRequest {
             instructions: format!("{}\n\n{}", invocation.prompt, DURABLE_GOAL_DIRECTIVE),
@@ -90,6 +98,7 @@ impl BuiltinHarnessPlugin {
                 "role": invocation.role,
                 "goal": invocation.goal,
                 "input": invocation.input,
+                "contextBundle": context_bundle,
             }))
             .chain(
                 invocation
@@ -242,7 +251,10 @@ impl HarnessPlugin for BuiltinHarnessPlugin {
         }
         tokio::select! {
             _ = cancellation.cancelled() => HarnessTerminal::Cancelled,
-            result = self.execute_direct(&request.invocation.payload) => match result {
+            result = self.execute_with_context(
+                &request.invocation.payload,
+                request.context_bundle.as_ref(),
+            ) => match result {
                 Ok(result) => HarnessTerminal::Completed(HarnessInvocationOutput {
                     outcome: result.outcome,
                     fields: result.fields,

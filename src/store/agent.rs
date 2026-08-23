@@ -372,6 +372,13 @@ impl PostgresStore {
             .execute(&mut *tx)
             .await?;
         }
+        super::event_wait::register_event_waits_for_transition(
+            &mut tx,
+            &commit.request.task_id,
+            transition_id,
+            task_revision,
+        )
+        .await?;
         sqlx::query(
             "UPDATE user_tasks SET state = 'running', operational_status = $1, revision = 1, \
              started_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = $2",
@@ -1022,6 +1029,13 @@ impl PostgresStore {
             .execute(&mut *tx)
             .await?;
         }
+        super::event_wait::register_event_waits_for_transition(
+            &mut tx,
+            &completion.task_id,
+            transition_id,
+            next_task_revision,
+        )
+        .await?;
 
         match authority {
             Some(KernelCommandPayload::CompleteGoal(command)) => {
@@ -2519,6 +2533,30 @@ fn reconcile_transition_commands(
     current_task_revision: u64,
     ceilings: &RuntimeCeilings,
 ) -> Result<(), StoreError> {
+    let source_kind = external_command_kind(&source.view.payload).ok_or_else(|| {
+        StoreError::AgentTransitionInvalid("source command is not external work".to_owned())
+    })?;
+    // Slice 4 owns `WaitForEvent` outside the frozen kite.v1 snapshot. The
+    // durable wait row already binds this command to one event cursor and the
+    // normal command claim/revision checks protect the handoff. Do not require
+    // a new kite.v1 frame variant merely to replay that kernel-owned boundary.
+    if source_kind == "wait_for_event" {
+        if event_command_kind(event, source_kind)? != source_kind {
+            return Err(StoreError::AgentTransitionInvalid(
+                "event kind does not match persisted command".to_owned(),
+            ));
+        }
+        if transition
+            .commands
+            .iter()
+            .any(|command| command.key == source.view.key)
+        {
+            return Err(StoreError::AgentTransitionInvalid(
+                "consumed source wait remains in replacement transition".to_owned(),
+            ));
+        }
+        return Ok(());
+    }
     let replacement_task_revision = current_task_revision
         .checked_add(1)
         .ok_or_else(|| StoreError::InvalidData("user task revision is malformed".to_owned()))?;
@@ -2530,9 +2568,6 @@ fn reconcile_transition_commands(
         .map_err(|error| StoreError::AgentTransitionInvalid(error.to_string()))?;
     let current_waits = runtime_waits(&current_state)?;
     let replacement_waits = runtime_waits(&replacement_state)?;
-    let source_kind = external_command_kind(&source.view.payload).ok_or_else(|| {
-        StoreError::AgentTransitionInvalid("source command is not external work".to_owned())
-    })?;
     if current_waits.get(source.view.key.as_str()) != Some(&source_kind) {
         return Err(StoreError::AgentTransitionInvalid(
             "source command does not match the current snapshot wait".to_owned(),

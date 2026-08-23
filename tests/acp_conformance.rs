@@ -346,6 +346,167 @@ fn connector_registration_is_closed_principal_free_and_adapter_equivalent() {
     }
 }
 
+#[test]
+fn context_resolution_is_closed_principal_free_and_adapter_equivalent() {
+    let session_id = Uuid::now_v7();
+    let task_id = Uuid::now_v7();
+    let command_id = Uuid::now_v7();
+    let payload = json!({
+        "connectorId": "review-ingress",
+        "configurationVersion": 1,
+        "contextRoleId": "review-context",
+        "sessionId": session_id,
+        "taskId": task_id,
+        "commandId": command_id,
+        "expectedCommandRevision": 0,
+        "idempotencyKey": "resolve-review-thread-142",
+        "artifact": {
+            "metadata": {"text": "review thread summary"},
+            "classification": "internal",
+            "storageReference": "context/review-thread-142",
+            "expiresAt": "2026-12-01T00:00:00Z",
+            "sourceDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "derivedDigest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "completeDigest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+        }
+    });
+
+    let ApplicationCommand::ResolveContext(v1) =
+        V1Adapter::decode_extension("_kiteframe/context/resolve", payload.clone())
+            .expect("v1 decodes a context resolution")
+    else {
+        panic!("expected context resolution command");
+    };
+    assert_eq!(v1.connector_id.as_str(), "review-ingress");
+    assert_eq!(v1.configuration_version, 1);
+    assert_eq!(v1.context_role_id, "review-context");
+    assert_eq!(v1.session_id.as_uuid(), &session_id);
+    assert_eq!(v1.task_id.as_uuid(), &task_id);
+    assert_eq!(v1.command_id.as_uuid(), &command_id);
+    assert_eq!(
+        v1.artifact.storage_reference.as_str(),
+        "context/review-thread-142"
+    );
+
+    let mut wire_principal = payload.clone();
+    wire_principal["principal"] = json!("spoofed-principal");
+    assert!(matches!(
+        V1Adapter::decode_extension("_kiteframe/context/resolve", wire_principal),
+        Err(ProtocolError::InvalidPayload(_))
+    ));
+
+    let mut raw_artifact = payload.clone();
+    raw_artifact["artifact"]["rawBytes"] = json!("forbidden");
+    assert!(matches!(
+        V1Adapter::decode_extension("_kiteframe/context/resolve", raw_artifact),
+        Err(ProtocolError::InvalidPayload(_))
+    ));
+
+    let mut invalid_expiry = payload.clone();
+    invalid_expiry["artifact"]["expiresAt"] = json!("2026-19-40T25:61:61Z");
+    assert!(matches!(
+        V1Adapter::decode_extension("_kiteframe/context/resolve", invalid_expiry),
+        Err(ProtocolError::InvalidPayload(_))
+    ));
+
+    #[cfg(feature = "acp-v2")]
+    {
+        use kiteframe::V2Adapter;
+
+        let ApplicationCommand::ResolveContext(v2) = V2Adapter::new(true)
+            .decode_extension("_kiteframe/context/resolve", payload.clone())
+            .expect("v2 decodes the equivalent context resolution")
+        else {
+            panic!("expected context resolution command");
+        };
+        assert_eq!(v2, v1);
+        assert!(matches!(
+            V2Adapter::new(false).decode_extension("_kiteframe/context/resolve", payload),
+            Err(ProtocolError::V2Disabled)
+        ));
+    }
+}
+
+#[test]
+fn context_plugin_unavailability_is_closed_bounded_and_adapter_equivalent() {
+    let session_id = Uuid::now_v7();
+    let task_id = Uuid::now_v7();
+    let command_id = Uuid::now_v7();
+    let payload = json!({
+        "connectorId": "review-ingress",
+        "configurationVersion": 1,
+        "contextRoleId": "review-context",
+        "sessionId": session_id,
+        "taskId": task_id,
+        "commandId": command_id,
+        "expectedCommandRevision": 0,
+        "idempotencyKey": "wait-for-review-context",
+        "retryAfterSeconds": 30
+    });
+
+    let ApplicationCommand::ContextPluginUnavailable(v1) =
+        V1Adapter::decode_extension("_kiteframe/context/plugin-unavailable", payload.clone())
+            .expect("v1 decodes a bounded plugin wait")
+    else {
+        panic!("expected context plugin unavailable command");
+    };
+    assert_eq!(v1.connector_id.as_str(), "review-ingress");
+    assert_eq!(v1.context_role_id, "review-context");
+    assert_eq!(v1.retry_after_seconds, 30);
+
+    let mut wire_principal = payload.clone();
+    wire_principal["principal"] = json!("spoofed-principal");
+    assert!(matches!(
+        V1Adapter::decode_extension("_kiteframe/context/plugin-unavailable", wire_principal),
+        Err(ProtocolError::InvalidPayload(_))
+    ));
+
+    let mut over_limit_retry = payload.clone();
+    over_limit_retry["retryAfterSeconds"] = json!(301);
+    assert!(matches!(
+        V1Adapter::decode_extension("_kiteframe/context/plugin-unavailable", over_limit_retry),
+        Err(ProtocolError::InvalidPayload(_))
+    ));
+
+    assert_eq!(
+        V1Adapter
+            .encode_extension_result(
+                "_kiteframe/context/plugin-unavailable",
+                ApplicationResult::ContextPluginWait(kiteframe::ContextPluginWait {
+                    wait_id: Uuid::now_v7(),
+                    connector_id: v1.connector_id.clone(),
+                    configuration_version: v1.configuration_version,
+                    context_role_id: v1.context_role_id.clone(),
+                    task_id: v1.task_id.clone(),
+                    command_id: v1.command_id.clone(),
+                    request_digest: v1.request_digest().unwrap(),
+                    attempt: 1,
+                    retry_after_seconds: v1.retry_after_seconds,
+                }),
+            )
+            .unwrap()["status"],
+        "waiting_for_plugin"
+    );
+
+    #[cfg(feature = "acp-v2")]
+    {
+        use kiteframe::V2Adapter;
+
+        let ApplicationCommand::ContextPluginUnavailable(v2) = V2Adapter::new(true)
+            .decode_extension("_kiteframe/context/plugin-unavailable", payload.clone())
+            .expect("v2 decodes the equivalent bounded plugin wait")
+        else {
+            panic!("expected context plugin unavailable command");
+        };
+        assert_eq!(v2, v1);
+        assert!(matches!(
+            V2Adapter::new(false)
+                .decode_extension("_kiteframe/context/plugin-unavailable", payload),
+            Err(ProtocolError::V2Disabled)
+        ));
+    }
+}
+
 fn permission_context() -> PermissionResponseContext {
     PermissionResponseContext::new(
         SessionId::new(Uuid::parse_str("019ff3d8-9d86-7de0-9070-0f0185d5f413").unwrap()),

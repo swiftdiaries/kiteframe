@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize, de::Error as _};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-use crate::{PostgresStore, canonical_sha256};
+use crate::{ContextBundle, PostgresStore, canonical_sha256};
 
 use super::{
     HARNESS_PROTOCOL_VERSION, HarnessAcceptanceBarrier, HarnessApprovalDecision,
@@ -46,6 +46,8 @@ pub struct HarnessRequestEnvelope {
     pub protocol_version: u16,
     pub profile_id: HarnessProfileId,
     pub invocation: HarnessInvocationRequest,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_bundle: Option<ContextBundle>,
 }
 
 impl<'de> Deserialize<'de> for HarnessRequestEnvelope {
@@ -56,6 +58,8 @@ impl<'de> Deserialize<'de> for HarnessRequestEnvelope {
             protocol_version: u16,
             profile_id: HarnessProfileId,
             invocation: HarnessInvocationRequest,
+            #[serde(default)]
+            context_bundle: Option<ContextBundle>,
         }
 
         let raw = RawHarnessRequestEnvelope::deserialize(deserializer)?;
@@ -63,6 +67,7 @@ impl<'de> Deserialize<'de> for HarnessRequestEnvelope {
             protocol_version: raw.protocol_version,
             profile_id: raw.profile_id,
             invocation: raw.invocation,
+            context_bundle: raw.context_bundle,
         };
         envelope.validate().map_err(D::Error::custom)?;
         Ok(envelope)
@@ -75,7 +80,14 @@ impl HarnessRequestEnvelope {
             protocol_version: HARNESS_PROTOCOL_VERSION,
             profile_id: invocation.profile_id.clone(),
             invocation,
+            context_bundle: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_context_bundle(mut self, bundle: ContextBundle) -> Self {
+        self.context_bundle = Some(bundle);
+        self
     }
 
     pub fn validate(&self) -> Result<(), HarnessFailure> {
@@ -90,6 +102,11 @@ impl HarnessRequestEnvelope {
                 "harness_protocol_incompatible",
                 "harness request profile does not match its invocation",
             ));
+        }
+        if let Some(bundle) = &self.context_bundle {
+            bundle.validate().map_err(|error| {
+                HarnessFailure::new("harness_protocol_incompatible", error.to_string())
+            })?;
         }
         Ok(())
     }

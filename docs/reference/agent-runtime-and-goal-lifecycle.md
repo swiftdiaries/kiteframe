@@ -406,7 +406,7 @@ durable goal.
   Codex and DeepSeek provider commands remained entirely absent, so their live
   gates produced only the documented all-absent skips rather than executions.
 - PostgreSQL schema evidence: the current embedded SQLx migration set contains
-  20 migrations (`0001` through `0020`). The configured PostgreSQL matrices
+  23 migrations (`0001` through `0023`). The configured PostgreSQL matrices
   were run against disposable PostgreSQL 16 instances; each such database was
   removed after its verification gate.
 - Codex live result: `SKIP codex live: KITEFRAME_CODEX_ACP_COMMAND_JSON is absent`.
@@ -420,7 +420,9 @@ versions are audit metadata only.
 
 Cordis auto-composability, dynamic package lifecycle, marketplaces, hot reload,
 and runtime-generated authority are deferred from V1. GitHub connectors, IDE
-delivery, guarded worker leases, Slice 4 context/event infrastructure, Slice 5
-work delivery, Slice 6 connector control plane, Slice 7 editor path, and Slice
-8 `babysit_pr` E2E completion are not implemented by this evidence. Slices 4–8:
-not implemented by this evidence.
+delivery, guarded worker leases, Slice 5 work delivery, Slice 6 connector
+control plane, Slice 7 editor path, and Slice 8 `babysit_pr` E2E completion are
+not implemented by this historical Slice 3 evidence. Slices 4–8:
+not implemented by this evidence. Current Slice 4 boundaries are documented
+by the context and event ingress reference and its provider-neutral release
+gate.
