@@ -3,7 +3,8 @@
 ### Issue tracker
 
 Issues live in a local HTML board backed by structured ticket records under
-`.scratch/<feature-slug>/`. See `docs/agents/issue-tracker.md`.
+`.scratch/<feature-slug>/`. For every tracker validation or server launch, use
+the `uv` workflow in `docs/agents/issue-tracker.md`.
 
 ### Triage labels
 
