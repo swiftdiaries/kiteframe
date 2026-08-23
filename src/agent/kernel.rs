@@ -1,14 +1,15 @@
 use std::sync::Arc;
 
 use crate::{
-    AcceptedUserTask, AgentCommandState, AgentExecutionView, AgentRecoveryReport, AgentRuntime,
-    CancelUserTask, CompleteAgentCommand, FailAgentCommand, GoalPhase, KernelCommand,
-    KernelCommandPayload, OperationalStatus, PauseUserTask, PolicyRevision, PostgresStore,
-    PrincipalId, ResumeUserTask, RuntimeCeilings, RuntimeEvent, RuntimeHandle, RuntimeStart,
-    StartAgent, StoreError, TaskLifecycle, validate_transition,
+    AcceptedUserTask, AgentCommandState, AgentExecutionView, AgentRecoveryReport, CancelUserTask,
+    CompleteAgentCommand, FailAgentCommand, GoalPhase, KernelCommand, KernelCommandPayload,
+    OperationalStatus, PauseUserTask, PolicyRevision, PostgresStore, PrincipalId, ResumeUserTask,
+    RuntimeCeilings, RuntimeEvent, StartAgent, StoreError, TaskLifecycle, validate_transition,
 };
 
-use super::principal_resumed_event_id;
+use super::{
+    AgentRuntime, KiteAgentRuntime, RuntimeHandle, RuntimeStart, principal_resumed_event_id,
+};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AgentLifecycleAction {
@@ -72,7 +73,23 @@ pub struct AgentKernel {
 
 impl AgentKernel {
     #[must_use]
-    pub fn new(
+    pub fn new(store: Arc<PostgresStore>, authorizer: Arc<dyn AgentLifecycleAuthorizer>) -> Self {
+        let ceilings = *store.agent_runtime_ceilings();
+        Self::with_runtime(store, Arc::new(KiteAgentRuntime::new(ceilings)), authorizer)
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_test_runtime(
+        store: Arc<PostgresStore>,
+        runtime: Arc<dyn AgentRuntime>,
+        authorizer: Arc<dyn AgentLifecycleAuthorizer>,
+    ) -> Self {
+        Self::with_runtime(store, runtime, authorizer)
+    }
+
+    fn with_runtime(
         store: Arc<PostgresStore>,
         runtime: Arc<dyn AgentRuntime>,
         authorizer: Arc<dyn AgentLifecycleAuthorizer>,

@@ -1,3 +1,5 @@
+#![cfg(feature = "test-support")]
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(feature = "test-support")]
@@ -220,7 +222,7 @@ impl TransitionFixture {
             .await
             .unwrap();
         let runtime = Arc::new(CountingRuntime::new(ceilings));
-        let kernel = Arc::new(AgentKernel::new(
+        let kernel = Arc::new(AgentKernel::with_test_runtime(
             Arc::clone(&store),
             runtime.clone(),
             Arc::new(TaskOwnerAuthorizer::new(Arc::clone(&store))),

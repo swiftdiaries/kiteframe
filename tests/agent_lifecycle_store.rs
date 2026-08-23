@@ -448,7 +448,7 @@ async fn agent_task_events_are_typed_and_cursor_ordered() {
 }
 
 #[tokio::test]
-async fn session_close_cancels_task_without_completing_goal() {
+async fn session_close_cancels_task_and_leaves_goal_unresolved() {
     let Some(fixture) = AgentStoreFixture::accepted().await else {
         return;
     };
@@ -458,10 +458,15 @@ async fn session_close_cancels_task_without_completing_goal() {
         .await
         .unwrap();
     let view = fixture.current().await;
-    assert_eq!(view.lifecycle, TaskLifecycle::Cancelled);
-    assert_eq!(view.operational_status, OperationalStatus::Finished);
+    assert_eq!(
+        (view.lifecycle, view.operational_status, view.goal_phase),
+        (
+            TaskLifecycle::Cancelled,
+            OperationalStatus::Finished,
+            GoalPhase::Active,
+        ),
+    );
     assert_eq!(view.task_revision, 1);
-    assert_eq!(view.goal_phase, GoalPhase::Active);
     assert_eq!(view.goal_revision, 0);
 }
 

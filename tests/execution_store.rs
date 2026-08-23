@@ -4,11 +4,10 @@ use std::sync::Arc;
 use kiteframe::dsl::{DefinitionKind, Limits, compile};
 use kiteframe::{
     AgentKernel, AgentSelector, CatalogTool, ClosedSchema, CreateSession, EffectKind, FrameCommand,
-    GoalContract, IdempotencyKey, KiteAgentRuntime, NewChild, NewPermissionRequest,
-    PermissionRequestId, PolicyRevision, PostgresStore, PrincipalId, PublishedDefinition, Question,
-    RecoverySupport, RuntimeCeilings, SessionView, StartAgent, StartRun, StoreError, StoreLimits,
-    SubmitUserTask, SuccessCriterion, TaskOwnerAuthorizer, TaskPreferences, TaskTarget,
-    ToolCatalogSnapshot, UserTaskId,
+    GoalContract, IdempotencyKey, NewChild, NewPermissionRequest, PermissionRequestId,
+    PolicyRevision, PostgresStore, PrincipalId, PublishedDefinition, Question, RecoverySupport,
+    SessionView, StartAgent, StartRun, StoreError, StoreLimits, SubmitUserTask, SuccessCriterion,
+    TaskOwnerAuthorizer, TaskPreferences, TaskTarget, ToolCatalogSnapshot, UserTaskId,
 };
 use serde_json::json;
 use sqlx::Row;
@@ -128,7 +127,6 @@ async fn start_run_snapshots_definition_and_replays_only_identical_requests() {
         .expect("submit agent for noninterference");
     let kernel = AgentKernel::new(
         store.clone(),
-        Arc::new(KiteAgentRuntime::new(RuntimeCeilings::default())),
         Arc::new(TaskOwnerAuthorizer::new(store.clone())),
     );
     kernel

@@ -413,8 +413,18 @@ async fn lifecycle_actions_and_event_replay_are_connection_scoped_and_bounded() 
     let ApplicationResult::AgentExecution(cancelled) = cancelled else {
         panic!("expected cancelled execution");
     };
-    assert_eq!(cancelled.lifecycle, TaskLifecycle::Cancelled);
-    assert_eq!(cancelled.goal_phase, GoalPhase::Active);
+    assert_eq!(
+        (
+            cancelled.lifecycle,
+            cancelled.operational_status,
+            cancelled.goal_phase,
+        ),
+        (
+            TaskLifecycle::Cancelled,
+            OperationalStatus::Finished,
+            GoalPhase::Active,
+        ),
+    );
 
     let replay = application
         .dispatch(

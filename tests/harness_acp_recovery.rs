@@ -758,9 +758,9 @@ mod integrated_postgres_fake_restart {
         AgentCommandDispatcher, AgentCommandId, AgentKernel, AgentSelector, CreateSession,
         GoalContract, GoalPhase, HarnessDispatcherError, HarnessDispatcherTestBarrier,
         HarnessDispatcherTestBarrierPoint, HarnessDispatcherTestFault,
-        HarnessDispatcherTestFaultPoint, IdempotencyKey, PrincipalId, RuntimeCeilings, StartAgent,
-        SubmitUserTask, SuccessCriterion, TaskOwnerAuthorizer, TaskPreferences, TaskTarget,
-        ToolCatalogSnapshot, UserTaskId,
+        HarnessDispatcherTestFaultPoint, IdempotencyKey, PrincipalId, StartAgent, SubmitUserTask,
+        SuccessCriterion, TaskOwnerAuthorizer, TaskPreferences, TaskTarget, ToolCatalogSnapshot,
+        UserTaskId,
     };
     use serde_json::Value;
     use sqlx::postgres::PgPoolOptions;
@@ -909,7 +909,6 @@ mod integrated_postgres_fake_restart {
                 .unwrap();
             let kernel = Arc::new(AgentKernel::new(
                 store.clone(),
-                Arc::new(kiteframe::KiteAgentRuntime::new(RuntimeCeilings::default())),
                 Arc::new(TaskOwnerAuthorizer::new(store.clone())),
             ));
             kernel
@@ -1046,7 +1045,6 @@ mod integrated_postgres_fake_restart {
             );
             let kernel = Arc::new(AgentKernel::new(
                 store.clone(),
-                Arc::new(kiteframe::KiteAgentRuntime::new(RuntimeCeilings::default())),
                 Arc::new(TaskOwnerAuthorizer::new(store.clone())),
             ));
             let harness_profile = profile();

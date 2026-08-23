@@ -20,15 +20,17 @@ pub mod tools;
 
 pub use agent::{
     AgentCommandId, AgentKernel, AgentLifecycleAction, AgentLifecycleAuthorizer,
-    AgentPolicyDecision, AgentRuntime, AgentRuntimeError, BlockGoal, ClaimAgentCommand,
-    CompleteAgentCommand, CompleteGoal, FailAgentCommand, FailTask, GoalCriterionProjection,
-    GoalProjection, HarnessStructuralLimits, HarnessTool, InvokeHarness, KernelCommand,
-    KernelCommandPayload, KiteAgentRuntime, KiteFrameId, KiteFrameSnapshot, KiteFrameState,
-    KiteRuntimeState, RequestApproval, RequestContext, RuntimeCeilings, RuntimeCommandKey,
-    RuntimeDisposition, RuntimeEvent, RuntimeHandle, RuntimeHistoryItem, RuntimeHistoryKind,
-    RuntimeStart, RuntimeStateSnapshot, RuntimeTransition, TaskOwnerAuthorizer, WaitForEvent,
-    validate_transition,
+    AgentPolicyDecision, AgentRuntimeError, BlockGoal, ClaimAgentCommand, CompleteAgentCommand,
+    CompleteGoal, FailAgentCommand, FailTask, GoalCriterionProjection, GoalProjection,
+    HarnessStructuralLimits, HarnessTool, InvokeHarness, KernelCommand, KernelCommandPayload,
+    KiteAgentRuntime, KiteFrameId, KiteFrameSnapshot, KiteFrameState, KiteRuntimeState,
+    RequestApproval, RequestContext, RuntimeCeilings, RuntimeCommandKey, RuntimeDisposition,
+    RuntimeEvent, RuntimeHistoryItem, RuntimeHistoryKind, RuntimeStateSnapshot, RuntimeTransition,
+    TaskOwnerAuthorizer, WaitForEvent, validate_transition,
 };
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub use agent::{AgentRuntime, RuntimeHandle, RuntimeStart};
 pub use config::{ConfigError, HarnessConfig, HarnessMode};
 pub use domain::{
     Capability, CatalogEpochId, FrameId, IdempotencyKey, PermissionRequestId, PolicyRevision,

@@ -176,7 +176,6 @@ impl RestartAgentFixture {
             .unwrap();
         let kernel = Arc::new(AgentKernel::new(
             Arc::clone(&store),
-            Arc::new(KiteAgentRuntime::new(RuntimeCeilings::default())),
             Arc::new(TaskOwnerAuthorizer::new(Arc::clone(&store))),
         ));
         kernel
@@ -515,7 +514,6 @@ async fn restart_recovers_kernel_before_marking_accepted_harness_work_unknown() 
     let reopened = Arc::new(PostgresStore::connect(&database_url).await.unwrap());
     let kernel = Arc::new(AgentKernel::new(
         Arc::clone(&reopened),
-        Arc::new(KiteAgentRuntime::new(RuntimeCeilings::default())),
         Arc::new(TaskOwnerAuthorizer::new(Arc::clone(&reopened))),
     ));
     assert_eq!(
@@ -661,7 +659,6 @@ async fn accepted_recovery_cancels_and_counts_a_stale_preaccept_sibling() {
     let reopened = Arc::new(PostgresStore::connect(&database_url).await.unwrap());
     let kernel = Arc::new(AgentKernel::new(
         Arc::clone(&reopened),
-        Arc::new(KiteAgentRuntime::new(RuntimeCeilings::default())),
         Arc::new(TaskOwnerAuthorizer::new(Arc::clone(&reopened))),
     ));
     assert_eq!(
@@ -798,7 +795,6 @@ async fn restart_excludes_blocked_work_until_authenticated_resume_reproposes_it(
     );
     let kernel = AgentKernel::new(
         Arc::clone(&reopened),
-        Arc::new(KiteAgentRuntime::new(RuntimeCeilings::default())),
         Arc::new(TaskOwnerAuthorizer::new(Arc::clone(&reopened))),
     );
     let resumed = kernel

@@ -11,18 +11,44 @@ use super::{
     RuntimeStateSnapshot, RuntimeTransition,
 };
 
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
 pub struct RuntimeStart<'a> {
     pub execution: &'a AgentExecutionView,
     pub definition: &'a CompiledDefinition,
 }
 
+#[cfg(not(feature = "test-support"))]
+pub(crate) struct RuntimeStart<'a> {
+    pub execution: &'a AgentExecutionView,
+    pub definition: &'a CompiledDefinition,
+}
+
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
 pub struct RuntimeHandle<'a> {
     pub execution: &'a AgentExecutionView,
     pub definition: &'a CompiledDefinition,
     pub event: &'a RuntimeEvent,
 }
 
+#[cfg(not(feature = "test-support"))]
+pub(crate) struct RuntimeHandle<'a> {
+    pub execution: &'a AgentExecutionView,
+    pub definition: &'a CompiledDefinition,
+    pub event: &'a RuntimeEvent,
+}
+
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
 pub trait AgentRuntime: Send + Sync {
+    fn validate_agent(&self, definition: &CompiledDefinition) -> Result<(), AgentRuntimeError>;
+    fn start(&self, input: RuntimeStart<'_>) -> Result<RuntimeTransition, AgentRuntimeError>;
+    fn handle(&self, input: RuntimeHandle<'_>) -> Result<RuntimeTransition, AgentRuntimeError>;
+}
+
+#[cfg(not(feature = "test-support"))]
+pub(crate) trait AgentRuntime: Send + Sync {
     fn validate_agent(&self, definition: &CompiledDefinition) -> Result<(), AgentRuntimeError>;
     fn start(&self, input: RuntimeStart<'_>) -> Result<RuntimeTransition, AgentRuntimeError>;
     fn handle(&self, input: RuntimeHandle<'_>) -> Result<RuntimeTransition, AgentRuntimeError>;

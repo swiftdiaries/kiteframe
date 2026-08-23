@@ -3,8 +3,8 @@ use std::sync::Arc;
 use sqlx::Row;
 
 use crate::{
-    AgentKernel, CreateSession, Engine, KiteAgentRuntime, McpManager, McpServerConfig,
-    PostgresStore, SessionId, TaskOwnerAuthorizer,
+    AgentKernel, CreateSession, Engine, McpManager, McpServerConfig, PostgresStore, SessionId,
+    TaskOwnerAuthorizer,
 };
 
 use super::{
@@ -24,9 +24,8 @@ pub struct Application {
 impl Application {
     #[must_use]
     pub fn new(store: Arc<PostgresStore>, engine: Arc<Engine>) -> Self {
-        let runtime = Arc::new(KiteAgentRuntime::new(*store.agent_runtime_ceilings()));
         let authorizer = Arc::new(TaskOwnerAuthorizer::new(store.clone()));
-        let agent_kernel = Arc::new(AgentKernel::new(store.clone(), runtime, authorizer));
+        let agent_kernel = Arc::new(AgentKernel::new(store.clone(), authorizer));
         Self {
             store,
             engine,

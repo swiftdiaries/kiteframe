@@ -1,3 +1,5 @@
+#![cfg(feature = "test-support")]
+
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::sync::Arc;
@@ -8,12 +10,12 @@ use kiteframe::{
     AgentKernel, AgentRuntime, AgentRuntimeError, AgentSelector, CancelUserTask, CatalogTool,
     ClaimAgentCommand, ClosedSchema, CompleteAgentCommand, CreateSession, EffectKind, EvidenceId,
     FrameCommand, FrameId, GoalContract, GoalPhase, IdempotencyKey, KernelCommand,
-    KernelCommandPayload, KiteAgentRuntime, NewChild, NewPermissionRequest, OperationalStatus,
-    PauseUserTask, PermissionRequestId, PolicyRevision, PolicyUpdate, PostgresStore, PrincipalId,
-    RecoverySupport, RequestContext, ResumeUserTask, RunId, RuntimeCeilings, RuntimeCommandKey,
-    RuntimeDisposition, RuntimeEvent, RuntimeStart, RuntimeStateSnapshot, RuntimeTransition,
-    SessionId, StartAgent, StartRun, StoreError, SubmitUserTask, SuccessCriterion, TaskLifecycle,
-    TaskOwnerAuthorizer, TaskPreferences, TaskTarget, ToolCatalogSnapshot, UserTaskId,
+    KernelCommandPayload, NewChild, NewPermissionRequest, OperationalStatus, PauseUserTask,
+    PermissionRequestId, PolicyRevision, PolicyUpdate, PostgresStore, PrincipalId, RecoverySupport,
+    RequestContext, ResumeUserTask, RunId, RuntimeCeilings, RuntimeCommandKey, RuntimeDisposition,
+    RuntimeEvent, RuntimeStart, RuntimeStateSnapshot, RuntimeTransition, SessionId, StartAgent,
+    StartRun, StoreError, SubmitUserTask, SuccessCriterion, TaskLifecycle, TaskOwnerAuthorizer,
+    TaskPreferences, TaskTarget, ToolCatalogSnapshot, UserTaskId,
 };
 use serde_json::json;
 use sqlx::Row;
@@ -338,7 +340,7 @@ impl AgentRuntime for LockStartRuntime {
 }
 
 fn agent_kernel(child: &ChildRun) -> Arc<AgentKernel> {
-    Arc::new(AgentKernel::new(
+    Arc::new(AgentKernel::with_test_runtime(
         Arc::clone(&child.store),
         Arc::new(LockStartRuntime),
         Arc::new(TaskOwnerAuthorizer::new(Arc::clone(&child.store))),
@@ -348,7 +350,6 @@ fn agent_kernel(child: &ChildRun) -> Arc<AgentKernel> {
 fn kite_agent_kernel(child: &ChildRun) -> Arc<AgentKernel> {
     Arc::new(AgentKernel::new(
         Arc::clone(&child.store),
-        Arc::new(KiteAgentRuntime::new(RuntimeCeilings::default())),
         Arc::new(TaskOwnerAuthorizer::new(Arc::clone(&child.store))),
     ))
 }

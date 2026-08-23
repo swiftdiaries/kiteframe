@@ -1,3 +1,5 @@
+#![cfg(feature = "test-support")]
+
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
@@ -6,12 +8,12 @@ use kiteframe::{
     AcceptedUserTask, AgentExecutionView, AgentKernel, AgentLifecycleAction,
     AgentLifecycleAuthorizer, AgentPolicyDecision, AgentRuntime, AgentRuntimeError, AgentSelector,
     AgentStartCommit, CatalogTool, ClosedSchema, CreateSession, EffectKind, GoalContract,
-    GoalPhase, IdempotencyKey, KernelCommand, KernelCommandPayload, KiteAgentRuntime,
-    OperationalStatus, PolicyRevision, PolicyUpdate, PostgresStore, PrincipalId,
-    PublishedDefinition, RecoverySupport, RequestContext, RuntimeCeilings, RuntimeCommandKey,
-    RuntimeDisposition, RuntimeStart, RuntimeStateSnapshot, RuntimeTransition, SessionView,
-    StartAgent, StoreError, StoreLimits, SubmitUserTask, SuccessCriterion, TaskLifecycle,
-    TaskOwnerAuthorizer, TaskPreferences, TaskTarget, ToolCatalogSnapshot,
+    GoalPhase, IdempotencyKey, KernelCommand, KernelCommandPayload, OperationalStatus,
+    PolicyRevision, PolicyUpdate, PostgresStore, PrincipalId, PublishedDefinition, RecoverySupport,
+    RequestContext, RuntimeCeilings, RuntimeCommandKey, RuntimeDisposition, RuntimeStart,
+    RuntimeStateSnapshot, RuntimeTransition, SessionView, StartAgent, StoreError, StoreLimits,
+    SubmitUserTask, SuccessCriterion, TaskLifecycle, TaskOwnerAuthorizer, TaskPreferences,
+    TaskTarget, ToolCatalogSnapshot,
 };
 use serde_json::json;
 use sqlx::PgPool;
@@ -105,7 +107,7 @@ impl StartFixture {
             .unwrap();
         let runtime = Arc::new(RecordingRuntime::default());
         let authorizer = Arc::new(TaskOwnerAuthorizer::new(Arc::clone(&store)));
-        let kernel = Arc::new(AgentKernel::new(
+        let kernel = Arc::new(AgentKernel::with_test_runtime(
             Arc::clone(&store),
             runtime.clone(),
             authorizer,
@@ -424,7 +426,7 @@ async fn policy_revision_change_between_authorization_and_commit_is_atomic() {
     };
     let authorized = Arc::new(Barrier::new(2));
     let release = Arc::new(Barrier::new(2));
-    fixture.kernel = Arc::new(AgentKernel::new(
+    fixture.kernel = Arc::new(AgentKernel::with_test_runtime(
         Arc::clone(&fixture.store),
         fixture.runtime.clone(),
         Arc::new(PausingAuthorizer {
@@ -795,9 +797,8 @@ async fn built_in_runtime_atomically_starts_the_frozen_agent_payload() {
     let Some(fixture) = StartFixture::accepted_version_one().await else {
         return;
     };
-    let runtime = Arc::new(KiteAgentRuntime::new(RuntimeCeilings::default()));
     let authorizer = Arc::new(TaskOwnerAuthorizer::new(Arc::clone(&fixture.store)));
-    let kernel = AgentKernel::new(Arc::clone(&fixture.store), runtime, authorizer);
+    let kernel = AgentKernel::new(Arc::clone(&fixture.store), authorizer);
 
     let started = kernel
         .start_agent(

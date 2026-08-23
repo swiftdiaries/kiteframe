@@ -20,9 +20,9 @@ use kiteframe::{
     HarnessDispatcherTestBarrierPoint, HarnessDispatcherTestFault, HarnessDispatcherTestFaultPoint,
     HarnessExecutionError, IdempotencyKey, InvokeHarness, KernelCommandPayload, ModelClient,
     ModelError, ModelRequest, ModelResponse, OperationalStatus, PauseUserTask, PostgresStore,
-    PrincipalId, RecoverySupport, RequestContext, RuntimeCeilings, RuntimeEvent, StartAgent,
-    StartRun, StoreError, SubmitUserTask, SuccessCriterion, TaskLifecycle, TaskOwnerAuthorizer,
-    TaskPreferences, TaskTarget, ToolCatalogSnapshot, UserTaskId, WaitForEvent, canonical_sha256,
+    PrincipalId, RecoverySupport, RequestContext, RuntimeEvent, StartAgent, StartRun, StoreError,
+    SubmitUserTask, SuccessCriterion, TaskLifecycle, TaskOwnerAuthorizer, TaskPreferences,
+    TaskTarget, ToolCatalogSnapshot, UserTaskId, WaitForEvent, canonical_sha256,
 };
 use serde_json::{Value, json};
 use sqlx::postgres::PgPoolOptions;
@@ -366,7 +366,6 @@ impl BridgeFixture {
             .unwrap();
         let kernel = Arc::new(AgentKernel::new(
             Arc::clone(&store),
-            Arc::new(kiteframe::KiteAgentRuntime::new(RuntimeCeilings::default())),
             Arc::new(TaskOwnerAuthorizer::new(Arc::clone(&store))),
         ));
         kernel
@@ -1996,7 +1995,6 @@ async fn restart_resumes_the_builtin_claim_with_the_same_key_and_one_result() {
         .unwrap();
     let restarted_kernel = Arc::new(AgentKernel::new(
         Arc::clone(&fixture.store),
-        Arc::new(kiteframe::KiteAgentRuntime::new(RuntimeCeilings::default())),
         Arc::new(TaskOwnerAuthorizer::new(Arc::clone(&fixture.store))),
     ));
     fixture.model.complete("ok", json!({"answer": "done"}));

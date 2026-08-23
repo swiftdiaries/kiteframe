@@ -30,6 +30,13 @@ pub enum OperationalStatus {
 pub enum GoalPhase { Active, Paused, Blocked, Complete }
 ```
 
+`GoalPhase` records goal adjudication, not task executability. `Active` means
+the immutable accepted goal has not changed to `Complete` through a validated
+`CompleteGoal` or to `Blocked` through a validated `BlockGoal`. Therefore user
+or session cancellation yields the valid state tuple `(cancelled, finished,
+active)`: execution is terminal and cannot resume, while the goal remains
+unresolved. Cancellation never creates evidence or grants goal authority.
+
 `AgentExecutionView` is the runtime's read-only input. It contains the accepted
 task, task lifecycle and operational status, exact task and goal revisions,
 goal phase, optional blocker, and optional validated runtime snapshot. Runtime
@@ -76,7 +83,10 @@ pub struct CancelUserTask {
 
 ## Runtime boundary
 
-One implementation satisfies this exact trait:
+Production uses one built-in `kite.v1` runtime. `AgentKernel::new` constructs
+it from the store's configured ceilings; runtime injection is intentionally
+available only to `test-support` builds for deterministic test doubles. The
+runtime trait and its start and handle inputs are not a public plugin contract.
 
 ```rust
 pub struct RuntimeStart<'a> {

@@ -1,3 +1,5 @@
+#![cfg(feature = "test-support")]
+
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},
@@ -262,7 +264,6 @@ impl GoalFixture {
             .unwrap();
         let kernel = Arc::new(AgentKernel::new(
             Arc::clone(&store),
-            Arc::new(KiteAgentRuntime::new(RuntimeCeilings::default())),
             Arc::new(TaskOwnerAuthorizer::new(Arc::clone(&store))),
         ));
         Some(Self {
@@ -1733,7 +1734,7 @@ async fn blocked_resume_authenticates_before_invoking_the_runtime() {
         .await
         .unwrap();
     let runtime = Arc::new(RecordingRuntime::new());
-    let kernel = AgentKernel::new(
+    let kernel = AgentKernel::with_test_runtime(
         Arc::clone(&fixture.store),
         runtime.clone(),
         Arc::new(TaskOwnerAuthorizer::new(Arc::clone(&fixture.store))),

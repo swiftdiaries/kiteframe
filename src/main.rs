@@ -694,9 +694,9 @@ mod tests {
     use kiteframe::dsl::{Limits, compile};
     use kiteframe::{
         AgentKernel, AgentSelector, CancelUserTask, ClaimAgentCommand, CreateSession, GoalContract,
-        IdempotencyKey, KiteAgentRuntime, ModelError, ModelResponse, PrincipalId, RuntimeCeilings,
-        SessionId, StartAgent, SubmitUserTask, SuccessCriterion, TaskOwnerAuthorizer,
-        TaskPreferences, TaskTarget, ToolCatalogSnapshot, UserTaskId,
+        IdempotencyKey, ModelError, ModelResponse, PrincipalId, SessionId, StartAgent,
+        SubmitUserTask, SuccessCriterion, TaskOwnerAuthorizer, TaskPreferences, TaskTarget,
+        ToolCatalogSnapshot, UserTaskId,
     };
     use sqlx::postgres::PgPoolOptions;
     use time::{Duration as TimeDuration, OffsetDateTime};
@@ -1052,7 +1052,6 @@ mod tests {
         .await;
         let unrelated_kernel = Arc::new(AgentKernel::new(
             unrelated_store.clone(),
-            Arc::new(KiteAgentRuntime::new(RuntimeCeilings::default())),
             Arc::new(TaskOwnerAuthorizer::new(unrelated_store.clone())),
         ));
         start_scheduler_agent(&unrelated_kernel, &unrelated).await;

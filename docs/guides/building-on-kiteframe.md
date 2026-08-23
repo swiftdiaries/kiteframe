@@ -115,5 +115,6 @@ waiting to be filled in.
 | Treating `_kiteframe/*` methods as a public SDK | They are private application extensions; the stable plugin protocol belongs to Slice 3. |
 | Letting model text or a successful tool result complete a goal | A goal completes only through a kernel-validated command with exact authorized evidence. |
 | Treating `done`, task success, and goal completion as synonyms | They are distinct transitions on separate state axes. |
+| Treating a cancelled task as a blocked or completed goal | Cancellation ends task execution; the goal remains active (unresolved) unless a kernel-validated `CompleteGoal` or `BlockGoal` changed it first. |
 | Adding provider, credential, endpoint, or model identity to agent source or Slice 2 runtime data | Authoring stays semantic and provider-free until the governed control-plane work. |
 | Reconstructing state by replaying old runtime transitions on startup | Recovery loads the committed snapshot and pending/claimed commands without replaying authority. |
