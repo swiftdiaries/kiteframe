@@ -13,6 +13,7 @@ Choose the path that matches your work:
 | Authoring a workflow or agent | [Kite language reference](../reference/kite-language.md), then [examples/babysit_pr.kite](../../examples/babysit_pr.kite) |
 | Submitting or controlling durable agent work | [UserTask and GoalContract reference](../reference/user-task-and-goal-contract.md) |
 | Changing runtime, kernel, store, or recovery behavior | [Agent runtime and goal lifecycle reference](../reference/agent-runtime-and-goal-lifecycle.md), then the [testing guide](testing-kiteframe.md) |
+| Registering or delivering Slice 4 context/events | [Context and event ingress reference](../reference/context-and-event-ingress.md), then the runtime lifecycle reference |
 
 ## Build with Kiteframe today
 
@@ -96,7 +97,7 @@ coverage.
 | 1. Authoring and durable intent | Complete | Immutable agent definitions and accepted task/goal intent. |
 | 2. Authoritative lifecycle | Complete | Rust-owned transitions, commands, evidence, recovery, and bounded direct-loop execution. |
 | 3. Replaceable harness and plugins | Complete | Built-in Responses plus Codex ACP and DeepSeek Harness ACP profiles behind one versioned `HarnessPlugin` contract and portable ACP core. |
-| 4. Context and events | Planned | Authenticated context/event ingress, correlation, and durable waits. |
+| 4. Context and events | In progress | Authenticated connector registration, semantic-event ingress, immutable context artifacts, correlation, and durable waits. |
 | 5. Guarded work delivery | Planned | Work items, approvals, leases, fencing, and uncertain-outcome reconciliation. |
 | 6. Connector control plane | Planned | Profiles, classification, secrets, connector policy, and budgets. |
 | 7. GitHub, coding harnesses, and editors | Planned | GitHub evidence, Codex- and DeepSeek-Harness-compatible ACP, VS Code, and a thin Cursor adapter. |

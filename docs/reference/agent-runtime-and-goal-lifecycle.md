@@ -8,6 +8,11 @@ evidence authority; a harness cannot mutate those aggregates directly. Slice 3
 adds a versioned `HarnessPlugin` boundary around built-in Responses, Codex ACP,
 and DeepSeek Harness ACP without weakening that authority.
 
+Slice 4 will extend the existing `RequestContext` and `WaitForEvent` command
+forms through dedicated kernel-owned context and event dispatch paths. Its
+provider-neutral vocabulary, connector authority constraints, and recovery
+rules are defined in the [context and event ingress reference](context-and-event-ingress.md).
+
 ## Authoritative state
 
 Task lifecycle and current operational status are independent:

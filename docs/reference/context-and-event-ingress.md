@@ -1,0 +1,72 @@
+# Context and event ingress
+
+Slice 4 adds provider-neutral external input to the existing Rust-owned agent
+lifecycle. This reference is normative for the terms and authority split used
+by its registration, event, wait, and context-delivery interfaces.
+
+## Vocabulary
+
+| Term | Meaning | Avoid |
+|---|---|---|
+| **connector configuration** | An immutable, authenticated, deployment-owned registration that declares one or more roles and limits. | plugin configuration, provider configuration |
+| **Channel role** | The connector role that authenticates a delivery and normalizes it into a semantic event. | webhook, event source |
+| **Context role** | The connector role that resolves a pending context request into an immutable artifact. | context provider, fetcher |
+| **semantic event** | A versioned, schema-closed, provider-neutral statement of fact accepted by the kernel. | webhook payload, provider event |
+| **event definition** | The immutable schema and limits for one semantic event type and version. | event schema without a version |
+| **binding** | An immutable deployment mapping from a semantic event definition to its correlation and task-start behavior. | route, trigger |
+| **event cursor** | The kernel-assigned, monotonically ordered identity of an accepted semantic event. | provider sequence number |
+| **durable wait** | A cursor-bounded, version-pinned `WaitForEvent` command owned by one task revision. | subscription, listener |
+| **context artifact** | An immutable metadata record for resolved evidence, including provenance, classification, schema, digest, and opaque storage reference. | raw connector payload, cached context |
+| **ContextBundle** | The bounded, authorized materialization of context artifacts delivered to a harness invocation. | connector session, credential bundle |
+
+Provider names, endpoints, OAuth material, secrets, raw provider payloads, and
+connector-managed storage credentials are never `.kite` vocabulary and never
+enter durable task, goal, snapshot, command, or ACP request state.
+
+## Authority and dispatch topology
+
+The Rust kernel owns connector-configuration registration, semantic-event
+acceptance, deduplication, correlation, task revision compare-and-set,
+artifact metadata, and every task/goal transition. An authenticated connector
+can propose a normalized semantic event or an artifact result; it cannot
+advance a task directly, create evidence outside the kernel, or complete a
+goal.
+
+The existing harness dispatcher remains responsible only for `InvokeHarness`.
+Slice 4 evolves `RequestContext` and `WaitForEvent` through dedicated context
+and event dispatch paths. They may share the kernel's durable command-claim
+and revision rules, but they must not become cases in a provider-neutral
+"all external commands" dispatcher. Until a dedicated path is installed, the
+existing dispatcher continues to fail those commands closed with
+`runtime_command_unavailable`.
+
+`RequestContext { evidenceType, subject }` and
+`WaitForEvent { eventType, correlation }` retain their existing canonical
+runtime-command shape. Slice 4 attaches versioned definitions and durable
+resolution state outside the pure `kite.v1` runtime rather than expanding the
+runtime input or snapshot protocol. This preserves published definitions,
+snapshot digests, recovery without replay, and existing command ceilings.
+
+## Compatibility and recovery constraints
+
+- ACP v1 and feature-gated ACP v2 receive equivalent Slice 4 behavior; neither
+  weakens an existing private application method.
+- All accepted inputs are normalized and persisted before acknowledgement.
+  Duplicate normalized content is idempotent; reuse of a delivery identity
+  with different normalized content conflicts.
+- A connector re-registration creates a new immutable version. A pending wait
+  or context request remains pinned to the version it was created against.
+- Recovery reads committed events, waits, artifact metadata, and command state;
+  it never replays a connector delivery or re-runs a context resolver merely
+  to reconstruct kernel state.
+- A harness receives only a bounded `ContextBundle`; it never receives a
+  connector credential, opaque storage credential, or authority to resolve an
+  artifact itself.
+
+## Provider-neutral conformance
+
+The same ingress interface must accept a GitHub-shaped review fixture and a
+synthetic SLO fixture. The fixtures may differ in registered definitions and
+normalized fields, but authentication, schema validation, durable acceptance,
+deduplication, correlation, cursor assignment, and expected-revision task
+advancement are identical.
