@@ -31,14 +31,21 @@ proof around its new durable boundary, and records the next honest checkpoint.
 The tracer is a composition gate, not a substitute for each slice's focused
 conformance, invalid-transition, race, replay, and recovery suites.
 
+## Normative Language
+
+The key words **MUST**, **MUST NOT**, **REQUIRED**, **SHOULD**, **SHOULD NOT**,
+and **MAY** are normative. This specification fixes the tracer's observable
+delivery contract through Slice 8. It does not select internal schemas or state
+representations that an active-slice spec has left unresolved.
+
 ## Stable Scenario
 
 The scenario identity and fixture vocabulary remain stable across all slices:
 
 > A review event arrives, Kiteframe loads the review context, proposes one bounded
 > repair, waits while the worker is offline, obtains approval, executes one
-> deterministic local change, receives updated merge evidence, and completes the
-> goal through the kernel.
+> deterministic local change, handles one later review with a second bounded repair,
+> receives updated merge evidence, and completes the goal through the kernel.
 
 The scenario may only observe behavior provided by the current slice. Later steps
 remain absent, not mocked into successful results.
@@ -47,17 +54,421 @@ remain absent, not mocked into successful results.
 
 | Slice | Tracer advances through | Expected durable checkpoint |
 |---|---|---|
-| 1 | Submit the published agent and immutable goal | Exact task, agent version, definition digest, and `GoalContract` are frozen without execution state. |
-| 2 | Start the runtime and propose typed transitions | Kernel-owned active task/goal state with revisioned runtime command intent. |
-| 3 | Invoke a deterministic harness adapter | Normalized invocation evidence is committed; harness success does not complete the goal. |
-| 4 | Resolve bounded context, accept the review event, match the durable wait, and resume it | The semantic event resumes exactly the task revision pinned by the wait. The next unavailable capability is left unexecuted. Slice 4 does **not** claim `waiting_for_worker`. |
-| 5 | Turn the bounded repair into guarded local work, including offline delivery, approval, lease/fence, execution, and uncertainty handling | Either a safe durable offline queue or one reconciled mutation outcome; no post-effect reassignment without reconciliation. |
-| 6 | Apply worker and harness identity, deployment policy, secret references, classification, and budgets | Authorized dispatch or an explicit fail-closed operational wait with no secret leakage. |
-| 7 | Replace synthetic connector and worker edges with the supported GitHub/editor path | Real review evidence produces one approved local repair and normalized evidence through the same kernel contracts. |
-| 8 | Repeat review, repair, refresh, and wait until merge evidence satisfies every criterion | The Rust kernel alone validates current evidence and commits `CompleteGoal`. |
+| 1 | Submit the published agent and immutable goal | `IntentFrozen`: exact task, agent version, definition digest, and `GoalContract` are frozen without execution state. |
+| 2 | Start the runtime and propose typed transitions | `RuntimeActive`: kernel-owned active task/goal state with revisioned runtime command intent. |
+| 3 | Invoke a deterministic harness adapter | `HarnessEvidenceCommitted`: normalized invocation evidence is committed; harness success does not complete the goal. |
+| 4 | Resolve bounded context, accept the review event, match the durable wait, and resume it | `ReviewEventResumedExactRevision`: the event resumes exactly the pinned task revision, then stops before worker delivery. |
+| 5 | Queue offline, authorize, lease/fence, execute, record uncertainty, and reconcile local work | `LocalRepairReconciled`: one bounded repair result is committed without post-effect reassignment or goal completion. |
+| 6 | Apply identity, policy, secret references, classification, profiles, and budgets to the same repair | `GovernedRepairAuthorized`: the successful path has complete authorization/reservation receipts and one denied/waiting variant fails closed. |
+| 7 | Replace synthetic connector and worker edges with supported GitHub/editor adapters | `ProductRepairEvidenceCommitted`: the product path returns the first repair evidence, refreshes resolved reviews/passing checks, and waits while the PR remains open. |
+| 8 | Accept a later review, perform a second bounded repair, refresh, and observe merge evidence | `GoalCompletedFromMergeEvidence`: the kernel validates current evidence for every criterion and commits `CompleteGoal`. |
 
 An expected checkpoint is part of the contract. Reaching a later state before its
 owning slice is implemented is a failure, not extra coverage.
+
+## Canonical Fixture Timeline
+
+The fixture describes one pull request, one task, two ordered bounded repairs, and a
+fixed provider-evidence timeline. Stable logical names appear in assertions and
+release evidence; database-generated UUIDs remain opaque receipts returned by public
+APIs.
+
+### Task and goal
+
+| Field | Stable fixture value |
+|---|---|
+| Scenario | `babysit-pr-golden-thread-v1` |
+| Principal | authenticated user `user_456` |
+| Repository | `acme/payments` |
+| Pull request | `142` |
+| Agent | published `babysit_pr`, version pinned at submission |
+| Harness role | `coding` |
+| Submission key | `submit-babysit-pr-142` |
+| Goal | Resolve actionable reviews, pass required checks, and observe the pull request merged. |
+| Constraints | Never merge the pull request; never bypass required checks; require approval for repository mutation. |
+
+The source fixture is `tests/fixtures/dsl/agent_babysit_pr.kite`, and the task
+envelope begins from `tests/fixtures/task/babysit_pr.submit.json`. A slice may evolve
+those checked-in fixtures only when the owning normative agent/task contract changes.
+The scenario identity and goal criterion ids remain stable.
+
+### Disposable workspace
+
+The workspace begins at revision `workspace-r1` with two ordered, deliberately
+bounded repairs. Repair A is activated by `review-17`/`review-23` and produces
+`workspace-r2`. Repair B is activated only by the later Slice 8 review and produces
+`workspace-r3`. Each repair fixture MUST be:
+
+- deterministic and local;
+- small enough to identify the exact changed file and test;
+- incapable of contacting a network or merging a pull request;
+- idempotent when the same accepted invocation is replayed; and
+- observable through the worker/harness result rather than direct tracer inspection
+  of internal worker state.
+
+Each deterministic repair produces one changed-file receipt, one passing-test receipt,
+and one commit-or-equivalent workspace identity. Repair B MUST depend on the committed
+Repair A state without rewriting its receipts. The exact disposable source language
+is test-fixture detail, not a product contract.
+
+### Provider evidence sequence
+
+| Stage | Delivery | Context returned after the delivery | Required runtime consequence |
+|---|---|---|---|
+| G0 | Initial task start | PR open; actionable threads `review-17` and `review-23`; required check pending; not merged. | Request immutable context and propose one bounded repair. |
+| G1 | `github.review.submitted.v1`, delivery `review-delivery-1` | Same actionable threads and current PR head. | Resume the exact pinned wait/task revision and pursue the repair path. |
+| G2 | `github.required_checks.changed.v1`, delivery `checks-delivery-1` | Threads `review-17`/`review-23` resolved; required checks pass; PR still open. | Slice 7 refreshes evidence, preserves the active goal, and waits for another relevant event. |
+| G2a | `github.review.submitted.v1`, delivery `review-delivery-2` | New actionable thread `review-31`; prior threads and receipts unchanged; PR open. | Slice 8 creates a second bounded repair without reopening Repair A history. |
+| G2b | `github.required_checks.changed.v1`, delivery `checks-delivery-2` | All three threads resolved; required checks pass; PR still open. | Refresh current evidence and wait for the merge event. |
+| G3 | `github.pull_request.changed.v1`, delivery `pr-delivery-merged-1` | All threads resolved; checks pass; PR reports merged. | Propose evidence-backed `CompleteGoal`; kernel validates and commits completion. |
+
+All context artifacts include connector configuration/binding versions, collection
+time, expiry, classification, closed schema version, normalized content digest,
+owner, and opaque storage reference. Later refreshes create new immutable artifacts;
+they never rewrite G0/G1 evidence.
+
+The provider fixture MUST reject changed content under a reused delivery identity.
+Two different delivery identities with identical normalized content MUST remain
+distinct accepted deliveries.
+
+### Offline, approval, mutation, and reconciliation sequence
+
+When Slice 5 becomes active, the same scenario additionally performs this sequence:
+
+1. persist the bounded repair intent before notification;
+2. observe the eligible local worker as offline and commit the ordinary durable
+   offline checkpoint;
+3. connect the deterministic worker and redeliver the same work identity;
+4. collect the exact mutation authorization required by the active Slice 5 spec;
+5. accept a current lease/fence and begin one immutable harness invocation;
+6. durably cross the mutation/effect barrier before prompt bytes can cause the
+   disposable workspace repair;
+7. inject one post-barrier process-loss case, commit an honest uncertain outcome,
+   and prove that no second worker receives the mutation;
+8. submit bounded reconciliation evidence through the public application seam;
+9. resolve the uncertainty using the authority selected by the approved Slice 5
+   spec; and
+10. return one normalized repair result without granting goal-completion authority.
+
+This sequence constrains behavior but does not pre-decide the unresolved Slice 5
+questions about record names, invocation generations, approval decomposition, or
+reconciliation UI. The Slice 5 spec MUST choose those before implementation.
+
+## Checkpoint Oracle
+
+The tracer has one test-only checkpoint vocabulary. It describes public observations
+and MUST NOT control production behavior:
+
+```text
+IntentFrozen
+RuntimeActive
+HarnessEvidenceCommitted
+ReviewEventResumedExactRevision
+LocalRepairReconciled
+GovernedRepairAuthorized
+ProductRepairEvidenceCommitted
+GoalCompletedFromMergeEvidence
+```
+
+Only the checkpoint owned by the current cumulative slice is expected at the end of
+the run. Intermediate checkpoints from earlier slices remain asserted as ordered
+milestones. Future checkpoint variants may exist in test code as expectation values,
+but their adapters and production messages MUST remain unavailable until their owning
+slice lands.
+
+The tracer MUST fail if:
+
+- a milestone is absent, reordered, duplicated, or replaced;
+- an earlier immutable receipt changes after restart or later progress;
+- the system advances past the active slice's expected checkpoint;
+- a plugin, connector, worker, harness, or test fixture commits goal state;
+- PostgreSQL or required deterministic adapters were skipped; or
+- the final observed source revision differs from the revision under test.
+
+## Slice-by-Slice Golden-Thread Contract
+
+### Slice 1 — Authoring and durable intent
+
+**Starting inputs:** the canonical `.kite` fixture, authenticated task submission,
+published agent reference, and immutable goal contract.
+
+**Required traversal:** authenticate the principal, resolve and pin the exact agent
+version/definition digest, validate the target and goal, and atomically accept the
+user task without creating execution state.
+
+**New receipts:** task id, principal, target identity, accepted submission
+idempotency receipt, pinned agent version, definition digest, and goal-contract
+identity/digest.
+
+**Expected checkpoint:** `IntentFrozen`.
+
+**Crash boundary:** restart immediately before and after atomic task/goal acceptance.
+Before commit, exact resubmission may perform the acceptance. After commit, exact
+resubmission returns the original identities; changed content conflicts.
+
+**Negative assertions:** no runtime snapshot, command, harness invocation, context
+request, worker item, budget reservation, evidence assertion, or goal completion
+exists.
+
+### Slice 2 — Authoritative lifecycle and runtime
+
+**Starting checkpoint:** `IntentFrozen` with every Slice 1 receipt unchanged.
+
+**Required traversal:** start the accepted task, create the initial runtime snapshot,
+run the `.kite` runtime behind the kernel transition contract, and persist its first
+typed command intent under exact task/goal/command revisions.
+
+**New receipts:** execution/snapshot identity and digest, task and goal revisions,
+runtime command identity, command revision, and transition idempotency receipt.
+
+**Expected checkpoint:** `RuntimeActive` at the first honest unavailable external
+boundary selected by the canonical program. The active goal remains kernel-owned.
+
+**Crash boundary:** restart before and after snapshot/command persistence and prove
+recovery from committed state without rerunning an already committed transition.
+
+**Negative assertions:** no runtime or direct-loop verdict completes the goal; no
+unversioned prompt/history state becomes recovery authority; the immutable
+`GoalContract` is unchanged.
+
+### Slice 3 — Replaceable harness and plugin boundary
+
+**Starting checkpoint:** `RuntimeActive` with the exact Slice 2 command correspondence.
+
+**Required traversal:** route one bounded non-product harness invocation through the
+versioned harness contract and deterministic ACP adapter, normalize its events, and
+commit its terminal evidence under kernel CAS. The invocation demonstrates the
+harness seam needed by the later repair without claiming GitHub/editor delivery.
+
+**New receipts:** harness profile/capability digest, request payload digest, immutable
+invocation identity, ordered event identities, terminal identity, files/tests/result
+evidence references, and command settlement receipt.
+
+**Expected checkpoint:** `HarnessEvidenceCommitted`.
+
+**Crash boundary:** cover process loss before prompt acceptance as safely
+redeliverable and after prompt acceptance as `harness_outcome_unknown`. The golden
+path records normalized evidence; focused suites exhaust both recovery branches.
+
+**Negative assertions:** harness success completes only the bounded command; it does
+not complete the task's goal, manufacture provider evidence, or treat ACP session
+state as durable authority.
+
+### Slice 4 — Context and semantic-event ingress
+
+**Starting checkpoint:** all Slice 1–3 receipts, plus the canonical G0/G1 provider
+fixtures registered through authenticated provider-neutral contracts.
+
+**Required traversal:** persist and pin the `RequestContext` binding at command
+creation, resolve immutable G1 context, materialize a bounded authorized
+`ContextBundle`, register a cursor-bounded wait, accept `review-delivery-1`, match it
+exactly once, and resume only the task revision pinned by the wait.
+
+The tracer follows the production application, dispatcher, runtime, connector, and
+harness-envelope seams. It does not call a store to make the transition.
+
+**New receipts:** connector configuration and binding versions, context request and
+artifact identities/digests, bundle receipt, durable wait identity and `after_cursor`,
+accepted provider delivery identity and event cursor, matched reservation, resumed
+command revision, and resumed task revision.
+
+**Expected checkpoint:** `ReviewEventResumedExactRevision`. The next unavailable
+capability remains unexecuted. `waiting_for_worker` is not asserted or fabricated.
+
+**Crash boundary:** restart before and after context resolution, event acceptance,
+wait reservation, and exact task-revision resume. Accepted-but-unreserved events are
+recoverable without connector replay; reserved events resume once; stale task
+revisions cannot advance.
+
+**Negative assertions:** raw context bytes, connector credentials, and storage
+credentials remain outside durable task/goal/command state; same-content distinct
+deliveries remain distinct; configuration drift fails closed; no worker or approval
+state exists.
+
+### Slice 5 — Guarded local work delivery
+
+**Starting checkpoint:** `ReviewEventResumedExactRevision`, its bounded
+`ContextBundle`, and one kernel-derived repair intent for `review-17` and `review-23`.
+
+**Required traversal:** perform the complete offline, authorization, leased execution,
+post-effect uncertainty, non-reassignment, and reconciliation sequence defined above
+through a deterministic out-of-process worker and deterministic ACP harness.
+
+**New receipts:** durable work identity/revision, required-capability and workspace
+digests, offline/offer receipt, authorization receipt(s), lease/fence receipt,
+immutable invocation/effect-barrier identities, uncertain terminal, reconciliation
+case/evidence/resolution, normalized repair result, `workspace-r2`, changed-file
+receipt, passing-test receipt, and parent command settlement.
+
+**Expected checkpoint:** `LocalRepairReconciled`. The parent task is active and ready
+to refresh external evidence; worker/harness success has not completed the goal.
+
+**Crash boundary:** restart before and after work persistence, offer/lease grant,
+authorization, invocation start, effect barrier, terminal, uncertain-case creation,
+and reconciliation resolution. Exactly one authoritative successor path may win.
+
+**Negative assertions:** offline work does not fail; post-effect lease loss does not
+requeue; stale fences cannot progress work; late results are audit/reconciliation
+input only; no worker or harness resolves its own uncertainty or completes the goal.
+
+### Slice 6 — Governed connector and harness control plane
+
+**Starting checkpoint:** the same repair path and receipts through Slice 5, now with
+deployment-owned identity, classification, policy, profile, secret-reference, and
+budget fixtures.
+
+**Required traversal:** authenticate every principal/workload, select the pinned
+approved harness profile, authorize workspace/capabilities/residency/classification,
+resolve only opaque secret references at the owning process boundary, atomically
+reserve every applicable budget before billable dispatch, execute the deterministic
+repair, settle reported usage exactly once, and release unused reservation.
+
+The primary golden path uses sufficient deterministic budget and approved policy so
+it advances. The same cumulative gate also observes one fail-closed pre-dispatch
+variant—such as exhausted budget or denied capability—without running the harness;
+focused suites cover the full policy matrix.
+
+**New receipts:** authenticated deployment/principal/profile identities, policy
+revision and decision digest, classification/residency decision, opaque credential
+profile reference, applicable budget-set digest, reservation identities, settlement
+identity, metering guarantee, and authorization result.
+
+**Expected checkpoint:** `GovernedRepairAuthorized` after the successful deterministic
+repair, with the denied/waiting variant independently proven fail-closed.
+
+**Crash boundary:** restart before and after policy decision persistence, multi-budget
+reservation, dispatch authorization, usage settlement, and unused-capacity release.
+No crash creates unreserved dispatch or double settlement.
+
+**Negative assertions:** secrets never appear in source, protocol messages, context
+artifacts, work state, audit, logs, or tracer output; estimates never satisfy an exact
+cost budget; denial, budget wait, or identity mismatch cannot fall back to another
+profile.
+
+### Slice 7 — GitHub, coding harnesses, and editor path
+
+**Starting checkpoint:** all governed receipts through Slice 6 and the production
+adapter contracts selected for V1.
+
+**Required traversal:** replace the synthetic Channel/Context edge with the official
+GitHub connector for PR/review/check evidence, replace the reference worker edge with
+the VS Code extension's editor-neutral worker core, derive the current PR/workspace
+without pasted identifiers, obtain mutation approval in the extension, and execute
+the same bounded `workspace-r1` to `workspace-r2` repair using each required approved
+ACP harness profile in the profile conformance matrix.
+
+The deterministic golden gate still uses hermetic GitHub/editor fakes at their public
+adapter boundary. Separate live smoke tests validate real credentials and processes
+when available; they do not replace the deterministic gate.
+
+**New receipts:** GitHub connection/configuration identity, authenticated webhook or
+poll-repair delivery identity, editor session/workspace-trust identity, approval UI
+receipt, selected harness-profile identity, normalized branch/commit evidence, and
+updated PR evidence reference.
+
+**Expected checkpoint:** `ProductRepairEvidenceCommitted`. The real product path has
+returned one approved repair result, then refreshed to G2: reviews resolved, required
+checks pass, PR still open. The task waits durably for G3.
+
+**Crash boundary:** restart/disconnect before and after webhook acceptance, poll
+repair, editor offer/lease, approval response, ACP launch, mutation barrier, normalized
+result, and G2 wait registration. Reconnect/replay preserves identities and does not
+repeat the repository mutation.
+
+**Negative assertions:** Cursor-only APIs are not execution dependencies; extension
+or connector does not merge; live network/credentials are unnecessary for the
+deterministic gate; provider-specific payloads do not enter `.kite` or kernel runtime
+state; full coding transcripts do not return by default.
+
+### Slice 8 — Repeated repair loop and goal completion
+
+**Starting checkpoint:** `ProductRepairEvidenceCommitted`, current G2 artifacts, and
+one durable wait for the next PR change.
+
+**Required traversal:** accept G3, resume the exact wait/task revision, resolve fresh
+immutable PR/review/check context, and let the runtime propose `CompleteGoal` with
+criterion-by-criterion current evidence. The kernel validates evidence ownership,
+schema, subject, freshness, task and goal revisions, and all three immutable goal
+criteria before committing completion.
+
+The full scenario MUST also prove the Repair B cycle, not merely Repair A:
+
+1. after the first repair, accept G2a with its distinct delivery identity;
+2. create and authorize one new bounded repair while preserving prior receipts;
+3. return new normalized repair evidence without reopening terminal history;
+4. accept G2b and refresh checks/review evidence; and
+5. accept the final G3 merged-state delivery.
+
+**New receipts:** second-cycle event/context/wait/work/invocation evidence, refreshed
+criterion evidence identities, `CompleteGoal` proposal identity, exact expected goal
+revision, and kernel goal-completion receipt.
+
+**Expected checkpoint:** `GoalCompletedFromMergeEvidence`, with task lifecycle
+finished and goal phase completed.
+
+**Crash boundary:** restart before and after new-review correlation, second repair
+settlement, final context refresh, completion proposal persistence, evidence
+validation, and goal CAS. Exact replay returns the same terminal goal receipt; stale
+or partial evidence cannot complete.
+
+**Negative assertions:** neither adapter merges the PR; review resolution or passing
+checks alone are insufficient; old evidence cannot satisfy a newer subject/revision;
+duplicate G3 delivery creates no duplicate transition; late post-completion events
+are audited/ignored according to the public contract and do not reopen the goal.
+
+## Adapter Evolution by Slice
+
+| Adapter | First legal use | Evolution rule |
+|---|---|---|
+| Canonical task/agent fixture | Slice 1 | Stable scenario and goal ids; evolve only with the owning source/task contract. |
+| Deterministic runtime driver | Slice 2 | Uses the production runtime transition interface; never writes state. |
+| Deterministic ACP harness | Slice 3 | Remains the hermetic harness edge through Slice 8 and shares conformance with required live profiles. |
+| GitHub-shaped Channel/Context fixture | Slice 4 | Uses provider-neutral authenticated connector contracts; replaced, not bypassed, by the Slice 7 product adapter. |
+| Deterministic out-of-process worker | Slice 5 | Exercises the versioned worker contract; Slice 7 editor worker must pass the same required core. |
+| Deterministic policy/profile/budget fixtures | Slice 6 | Supply deployment-owned inputs and receipts; never secrets. |
+| Hermetic GitHub and editor product adapters | Slice 7 | Exercise the official production adapter boundaries without live services. |
+| Repeated provider timeline | Slice 8 | Adds a second review/repair cycle and final merge evidence without changing earlier fixture identities. |
+
+## Public Observation Contract
+
+The tracer may assert only values available through authenticated application
+responses, task/event subscriptions, public task/goal read models, connector/harness
+receipts returned to callers, and observable disposable-workspace outcomes. The
+tracer records opaque receipt identities and compares them across replay/restart.
+
+Focused suites MAY inspect row/revision fingerprints to prove SQL invariants. Those
+fingerprints are verification evidence, not input to the golden-thread oracle.
+
+The public observation at every checkpoint includes:
+
+- task lifecycle and operational status;
+- goal phase and revision;
+- current runtime command kind/state/revision where publicly exposed;
+- owned evidence references and stable failure/wait reason;
+- the checkpoint's newly returned receipts; and
+- absence of receipts belonging to future slices.
+
+## Golden-Thread Release Evidence
+
+Every slice records one machine-readable or strictly structured evidence block with:
+
+```text
+scenario: babysit-pr-golden-thread-v1
+source_revision: <exact git revision>
+database: PostgreSQL 16 fresh migration
+previous_checkpoint: <checkpoint or none>
+expected_checkpoint: <checkpoint>
+observed_checkpoint: <checkpoint>
+preserved_receipts: <count and digest>
+new_receipts: <typed identity list>
+crash_points: <before/after points exercised>
+focused_gate: <command and result>
+cumulative_gate: <command and result>
+skips: none
+```
+
+Any required skip, source-revision mismatch, receipt-digest drift, or checkpoint
+mismatch makes the slice gate red.
 
 ## Production Seam
 
@@ -78,7 +489,7 @@ Only external effects are deterministic adapters:
   connector contracts;
 - a deterministic out-of-process worker once Slice 5 owns that contract;
 - a deterministic ACP harness using the portable harness envelope;
-- a disposable repository workspace containing one bounded, observable repair; and
+- a disposable repository workspace containing two ordered bounded repairs; and
 - a fresh isolated PostgreSQL 16 database.
 
 An adapter returns only messages and evidence legal for its slice. It never writes
