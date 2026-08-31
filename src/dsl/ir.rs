@@ -223,6 +223,21 @@ pub struct CompiledTask {
     pub completion: CompletionContract,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+pub struct CompiledContextDeclaration {
+    pub binding: String,
+    pub evidence_type: String,
+    pub subject: BTreeMap<String, String>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+pub struct CompiledWaitDeclaration {
+    pub binding: String,
+    pub event_type: String,
+    pub correlation: BTreeMap<String, String>,
+    pub approval: String,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct CompiledDefinition {
     pub dsl_version: u8,
@@ -237,6 +252,10 @@ pub struct CompiledDefinition {
     pub limits: BTreeMap<String, u64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub events: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<CompiledContextDeclaration>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait: Option<CompiledWaitDeclaration>,
     pub records: BTreeMap<String, BTreeMap<String, CompiledType>>,
     pub tasks: BTreeMap<String, CompiledTask>,
     #[serde(default)]

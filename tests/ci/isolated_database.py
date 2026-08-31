@@ -3,12 +3,15 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import secrets
 import subprocess
 from pathlib import Path
 from urllib.parse import parse_qsl, unquote, urlsplit, urlunsplit
 
 
 DATABASE_NAME = re.compile(r"[A-Za-z0-9_]+")
+CONTAINER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+ISOLATION_MARKER_PREFIX = "kiteframe-isolated-postgres16:"
 
 LIBPQ_QUERY_ENVIRONMENT = {
     "application_name": "PGAPPNAME",
@@ -84,6 +87,7 @@ def database_connection(database_url: str) -> DatabaseConnection:
 
 
 def run_database_command(arguments: list[str], environment: dict[str, str]) -> None:
+    arguments, environment = container_database_command(arguments, environment)
     try:
         subprocess.run(
             arguments,
@@ -96,6 +100,115 @@ def run_database_command(arguments: list[str], environment: dict[str, str]) -> N
         raise DatabaseCommandError("PostgreSQL database command failed") from None
 
 
+def run_database_query(query: str, environment: dict[str, str]) -> str:
+    arguments, environment = container_database_command(
+        [
+            "psql",
+            "--no-psqlrc",
+            "--tuples-only",
+            "--no-align",
+            "--set",
+            "ON_ERROR_STOP=1",
+            "--command",
+            query,
+        ],
+        environment,
+    )
+    try:
+        completed = subprocess.run(
+            arguments,
+            check=True,
+            env=environment,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        raise DatabaseCommandError("PostgreSQL database command failed") from None
+    return completed.stdout.strip()
+
+
+def container_database_command(
+    arguments: list[str], environment: dict[str, str]
+) -> tuple[list[str], dict[str, str]]:
+    container = environment.get("KITEFRAME_POSTGRES_CONTAINER")
+    if not container:
+        return arguments, environment
+    if not CONTAINER_NAME.fullmatch(container):
+        raise DatabaseCommandError("PostgreSQL container name is invalid")
+
+    container_environment = environment.copy()
+    container_environment["PGHOST"] = "127.0.0.1"
+    container_environment["PGPORT"] = environment.get(
+        "KITEFRAME_POSTGRES_CONTAINER_PORT", "5432"
+    )
+    container_environment["PGSSLMODE"] = "disable"
+    passed_environment = [
+        name
+        for name in (
+            "PGDATABASE",
+            "PGHOST",
+            "PGPORT",
+            "PGUSER",
+            "PGPASSWORD",
+            "PGAPPNAME",
+            "PGCONNECT_TIMEOUT",
+            "PGOPTIONS",
+            "PGSSLMODE",
+        )
+        if name in container_environment
+    ]
+    docker_arguments = ["docker", "exec"]
+    for name in passed_environment:
+        docker_arguments.extend(["--env", name])
+    docker_arguments.append(container)
+    docker_arguments.extend(arguments)
+    return docker_arguments, container_environment
+
+
+def verify_fresh_postgres16(database_url: str) -> None:
+    connection = database_connection(database_url)
+    try:
+        server_version_num = int(
+            run_database_query("SHOW server_version_num", connection.environment)
+        )
+        user_table_count = int(
+            run_database_query(
+                "SELECT COUNT(*) FROM pg_catalog.pg_tables "
+                "WHERE schemaname NOT IN ('pg_catalog', 'information_schema')",
+                connection.environment,
+            )
+        )
+    except ValueError:
+        raise DatabaseCommandError("PostgreSQL verification returned malformed data") from None
+    if server_version_num // 10_000 != 16:
+        raise DatabaseCommandError("PostgreSQL major version 16 is required")
+    if user_table_count != 0:
+        raise DatabaseCommandError("isolated PostgreSQL database is not fresh")
+
+
+def mark_isolated_database(
+    database_url: str, database_name: str, isolation_token: str
+) -> None:
+    if not DATABASE_NAME.fullmatch(database_name):
+        raise ValueError("database name must contain only letters, digits, and underscores")
+    if not re.fullmatch(r"[a-f0-9]+", isolation_token):
+        raise ValueError("isolation token is invalid")
+    connection = database_connection(database_url)
+    run_database_command(
+        [
+            "psql",
+            "--no-psqlrc",
+            "--set",
+            "ON_ERROR_STOP=1",
+            "--command",
+            f"COMMENT ON DATABASE {database_name} IS "
+            f"'{ISOLATION_MARKER_PREFIX}{isolation_token}'",
+        ],
+        connection.environment,
+    )
+
+
 def create_database(database_url: str, database_name: str, github_output: Path) -> None:
     smoke_url = isolated_database_url(database_url, database_name)
     connection = database_connection(database_url)
@@ -103,9 +216,20 @@ def create_database(database_url: str, database_name: str, github_output: Path) 
         ["createdb", "--maintenance-db", connection.maintenance_database, database_name],
         connection.environment,
     )
+    isolation_token = secrets.token_hex(32)
+    try:
+        verify_fresh_postgres16(smoke_url)
+        mark_isolated_database(smoke_url, database_name, isolation_token)
+    except (DatabaseCommandError, ValueError):
+        try:
+            drop_database(database_url, database_name)
+        except DatabaseCommandError:
+            pass
+        raise
     print(f"::add-mask::{smoke_url}")
     with github_output.open("a", encoding="utf-8") as output:
         output.write(f"database_url={smoke_url}\n")
+        output.write(f"isolation_token={isolation_token}\n")
 
 
 def drop_database(database_url: str, database_name: str) -> None:

@@ -3,8 +3,8 @@ use std::sync::Arc;
 use sqlx::Row;
 
 use crate::{
-    AgentKernel, CreateSession, Engine, EventWaitDispatcher, McpManager, McpServerConfig,
-    PostgresStore, SessionId, TaskOwnerAuthorizer,
+    AgentKernel, ContextResultDispatcher, CreateSession, Engine, EventWaitDispatcher, McpManager,
+    McpServerConfig, PostgresStore, SessionId, TaskOwnerAuthorizer,
 };
 
 use super::{
@@ -164,12 +164,16 @@ impl Application {
                     .map_err(ProtocolError::from_connector_store);
             }
             ApplicationCommand::ResolveContext(request) => {
-                return self
+                let artifact = self
                     .store
                     .resolve_context(&context.connection_principal, request)
                     .await
-                    .map(ApplicationResult::ContextArtifact)
-                    .map_err(ProtocolError::from_connector_store);
+                    .map_err(ProtocolError::from_connector_store)?;
+                ContextResultDispatcher::new(self.agent_kernel.clone())
+                    .dispatch_artifact(artifact.artifact_id)
+                    .await
+                    .map_err(ProtocolError::from_connector_store)?;
+                return Ok(ApplicationResult::ContextArtifact(artifact));
             }
             ApplicationCommand::ContextPluginUnavailable(request) => {
                 return self

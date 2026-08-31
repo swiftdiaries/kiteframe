@@ -3,9 +3,11 @@ use serde_json::{Value, json};
 
 use kiteframe::{
     AGENT_RUNTIME_UNAVAILABLE, ApplicationCommand, ApplicationResult, ApplicationSession,
-    AuthenticatedConnection, IdempotencyKey, PermissionChoice, PermissionRequestId,
-    PermissionResponseContext, PrincipalId, ProtocolAdapter, ProtocolConnection, ProtocolError,
-    ProtocolNegotiation, RunId, SessionId, SessionView, TransportKind, V1Adapter,
+    AuthenticatedConnection, ConnectorRole, ContextArtifactContent, ContextBundle,
+    ContextBundleArtifact, ContextBundleError, ContextBundleLimits, ContextTruncation,
+    IdempotencyKey, PermissionChoice, PermissionRequestId, PermissionResponseContext, PrincipalId,
+    ProtocolAdapter, ProtocolConnection, ProtocolError, ProtocolNegotiation, RunId, SessionId,
+    SessionView, TransportKind, V1Adapter, canonical_sha256,
 };
 use uuid::Uuid;
 
@@ -342,6 +344,169 @@ fn connector_registration_is_closed_principal_free_and_adapter_equivalent() {
                 code: "connector_action_role_unavailable",
                 ..
             }
+        ));
+    }
+}
+
+#[test]
+fn authenticated_context_registration_accepts_closed_array_artifacts_for_schema_projection() {
+    let mut payload = connector_registration_payload();
+    let artifact_schema = json!({
+        "type": "array",
+        "items": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["id", "text"],
+                "properties": {
+                    "id": {"type": "integer"},
+                    "text": {"type": "string"}
+                }
+            }
+        }
+    });
+    let mut normalized_schema = artifact_schema.clone();
+    normalized_schema["items"]["items"]["name"] = json!("review.thread.v1 artifact[][]");
+    payload["configuration"]["roles"][1]["contextDefinitions"][0]["artifactSchema"] =
+        artifact_schema.clone();
+
+    #[cfg(feature = "acp-v2")]
+    let v2_payload = payload.clone();
+
+    let ApplicationCommand::RegisterConnector(registration) =
+        V1Adapter::decode_extension("_kiteframe/connector/register", payload)
+            .expect("authenticated registration accepts a closed array artifact schema")
+    else {
+        panic!("expected connector registration command");
+    };
+    let ConnectorRole::Context(context) = &registration.configuration.roles[1] else {
+        panic!("second role is the registered Context role");
+    };
+    let schema = context.context_definitions[0].artifact_schema.clone();
+    assert_eq!(schema.normalized_json(), normalized_schema);
+
+    #[cfg(feature = "acp-v2")]
+    {
+        use kiteframe::V2Adapter;
+
+        let ApplicationCommand::RegisterConnector(v2_registration) = V2Adapter::new(true)
+            .decode_extension("_kiteframe/connector/register", v2_payload)
+            .expect("V2 accepts the equivalent nested closed array registration")
+        else {
+            panic!("expected connector registration command");
+        };
+        assert_eq!(v2_registration, registration);
+    }
+
+    let content = ContextArtifactContent::Json(json!([
+        [
+            {"id": 1, "text": "one"},
+            {"id": 2, "text": "two"}
+        ],
+        [{"id": 3, "text": "three"}]
+    ]));
+    let artifact = ContextBundleArtifact {
+        artifact_id: Uuid::nil(),
+        evidence_type: "review.thread.v1".to_owned(),
+        classification: "internal".to_owned(),
+        schema: schema.clone(),
+        complete_digest: canonical_sha256(&content).unwrap(),
+        content,
+    };
+    assert!(matches!(
+        ContextBundle::materialize(
+            artifact.clone(),
+            ContextBundleLimits {
+                max_input_bytes: 16,
+                max_output_bytes: 16_384,
+            },
+            ContextTruncation::SchemaProjection,
+        ),
+        Err(ContextBundleError::ContextTooLarge)
+    ));
+    let full = ContextBundle::materialize(
+        artifact.clone(),
+        ContextBundleLimits {
+            max_input_bytes: 16_384,
+            max_output_bytes: 16_384,
+        },
+        ContextTruncation::Forbidden,
+    )
+    .expect("registered schema accepts complete structured context");
+    let projected = ContextBundle::materialize(
+        artifact,
+        ContextBundleLimits {
+            max_input_bytes: 16_384,
+            max_output_bytes: full.byte_len().unwrap() - 20,
+        },
+        ContextTruncation::SchemaProjection,
+    )
+    .expect("registered array schema reaches structured projection");
+    let ContextArtifactContent::Json(value) = &projected.artifacts[0].content else {
+        panic!("projection retains JSON content");
+    };
+    schema.validate(value).unwrap();
+    assert!(value.as_array().unwrap().len() < 2);
+}
+
+#[test]
+fn authenticated_context_registration_rejects_invalid_arrays_and_replays() {
+    let array_schema = json!({"type": "array", "items": {"type": "string"}});
+    let mut payload = connector_registration_payload();
+    payload["configuration"]["roles"][1]["contextDefinitions"][0]["artifactSchema"] = array_schema;
+    let ApplicationCommand::RegisterConnector(first) =
+        V1Adapter::decode_extension("_kiteframe/connector/register", payload.clone())
+            .expect("closed arrays have a stable public registration request")
+    else {
+        panic!("expected connector registration command");
+    };
+    let ApplicationCommand::RegisterConnector(replay) =
+        V1Adapter::decode_extension("_kiteframe/connector/register", payload)
+            .expect("exact public replay remains valid")
+    else {
+        panic!("expected connector registration command");
+    };
+    assert_eq!(
+        first.request_digest().unwrap(),
+        replay.request_digest().unwrap()
+    );
+
+    for invalid_schema in [
+        json!({"type": "array"}),
+        json!({
+            "type": "array",
+            "items": {
+                "type": "object",
+                "additionalProperties": true,
+                "required": ["text"],
+                "properties": {"text": {"type": "string"}}
+            }
+        }),
+        json!({"type": "array", "items": {"type": "string"}, "maxItems": 1}),
+        json!({
+            "type": "array",
+            "items": {"type": "array"}
+        }),
+        json!({
+            "type": "array",
+            "items": {
+                "type": "array",
+                "items": {"type": "string"},
+                "maxItems": 1
+            }
+        }),
+        json!({
+            "type": "array",
+            "items": {"type": "nullable", "inner": {"type": "string"}}
+        }),
+    ] {
+        let mut invalid = connector_registration_payload();
+        invalid["configuration"]["roles"][1]["contextDefinitions"][0]["artifactSchema"] =
+            invalid_schema;
+        assert!(matches!(
+            V1Adapter::decode_extension("_kiteframe/connector/register", invalid),
+            Err(ProtocolError::InvalidPayload(_))
         ));
     }
 }

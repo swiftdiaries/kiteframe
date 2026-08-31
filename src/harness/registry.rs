@@ -76,6 +76,14 @@ pub(crate) struct HarnessRuntimeRegistration {
     max_pre_accept_attempts: u64,
 }
 
+/// Private registry boundary: bundle all immutable invocation inputs so the
+/// lifecycle method remains narrow as optional context is composed.
+pub(crate) struct ManagedInvocationRequest {
+    pub(crate) registration: HarnessRuntimeRegistration,
+    pub(crate) request: HarnessInvocationRequest,
+    pub(crate) context_bundle: Option<crate::ContextBundle>,
+}
+
 impl HarnessRuntimeRegistration {
     pub(crate) fn profile_digest(&self) -> &str {
         &self.digest
@@ -405,8 +413,11 @@ impl HarnessRegistry {
             return ManagedHarnessInvocation::settled(canonical_profile_unavailable_terminal());
         };
         self.invoke_registered_managed_from_sequence_with_acceptance_barrier(
-            registration,
-            request,
+            ManagedInvocationRequest {
+                registration,
+                request,
+                context_bundle: None,
+            },
             approvals,
             sink,
             next_sequence,
@@ -417,15 +428,23 @@ impl HarnessRegistry {
 
     pub(crate) async fn invoke_registered_managed_from_sequence_with_acceptance_barrier(
         &self,
-        registration: HarnessRuntimeRegistration,
-        request: HarnessInvocationRequest,
+        invocation: ManagedInvocationRequest,
         approvals: Arc<dyn HarnessApprovalBroker>,
         sink: Arc<dyn HarnessEventSink>,
         next_sequence: u64,
         acceptance_barrier: Arc<dyn HarnessAcceptanceBarrier>,
     ) -> ManagedHarnessInvocation {
+        let ManagedInvocationRequest {
+            registration,
+            request,
+            context_bundle,
+        } = invocation;
         let plugin = registration.plugin;
-        let envelope = HarnessRequestEnvelope::new(request.clone());
+        let envelope = if let Some(bundle) = context_bundle {
+            HarnessRequestEnvelope::new(request.clone()).with_context_bundle(bundle)
+        } else {
+            HarnessRequestEnvelope::new(request.clone())
+        };
         if let Err(error) = envelope.validate() {
             return ManagedHarnessInvocation::settled(HarnessTerminal::Failed(error));
         }

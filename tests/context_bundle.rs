@@ -6,6 +6,20 @@ use kiteframe::{
     ContextBundleError, ContextBundleLimits, ContextTruncation, GoalProjection,
     HarnessStructuralLimits, InvokeHarness, ModelRole, canonical_sha256,
 };
+
+#[tokio::test]
+async fn default_context_loader_fails_closed_without_storage_authority() {
+    use kiteframe::{
+        ContextArtifactContentLoader, ContextArtifactLoaderError, DenyContextArtifactContentLoader,
+    };
+    let reference = kiteframe::ingress::OpaqueStorageReference::new("context/opaque-only").unwrap();
+    assert!(matches!(
+        DenyContextArtifactContentLoader
+            .load(reference, kiteframe::MAX_CONTEXT_BUNDLE_INPUT_BYTES)
+            .await,
+        Err(ContextArtifactLoaderError::Unavailable)
+    ));
+}
 use serde_json::json;
 use uuid::Uuid;
 

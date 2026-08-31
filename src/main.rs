@@ -17,9 +17,10 @@ use kiteframe::harness::{
 use kiteframe::protocol::transport::{AcpService, BearerAuthenticator, RemoteService};
 use kiteframe::store::HarnessPluginRegistration;
 use kiteframe::{
-    AgentCommandDispatcher, Application, AuthenticatedConnection, BuiltinHarnessPlugin, Engine,
-    EngineConfig, HarnessConfig, HarnessMode, McpLimits, McpManager, ModelClient, ModelRequest,
-    PersistedAuthorizer, PostgresStore, ResponsesClient, TransportKind,
+    AgentCommandDispatcher, Application, AuthenticatedConnection, BuiltinHarnessPlugin,
+    ContextResultDispatcher, Engine, EngineConfig, EventWaitDispatcher, HarnessConfig, HarnessMode,
+    McpLimits, McpManager, ModelClient, ModelRequest, PersistedAuthorizer, PostgresStore,
+    ResponsesClient, TransportKind,
 };
 use tokio::sync::watch;
 
@@ -246,6 +247,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             claimed = agent_recovery.claimed,
             "agent command recovery complete"
         );
+        let recovery_limit = engine.config.scheduler_batch_size.clamp(1, 256);
+        let recovery_limit_count = u64::try_from(recovery_limit).expect("positive recovery limit");
+        let event_wait_dispatcher = EventWaitDispatcher::new(application.agent_kernel());
+        let mut event_wait_recovery = kiteframe::EventWaitRecoveryReport::default();
+        loop {
+            let page = event_wait_dispatcher.recover(recovery_limit).await?;
+            event_wait_recovery.reconciled += page.reconciled;
+            event_wait_recovery.resumed += page.resumed;
+            if page.reconciled < recovery_limit_count && page.resumed < recovery_limit_count {
+                break;
+            }
+        }
+        tracing::info!(
+            reconciled = event_wait_recovery.reconciled,
+            resumed = event_wait_recovery.resumed,
+            "event wait recovery complete"
+        );
+        let context_result_dispatcher = ContextResultDispatcher::new(application.agent_kernel());
+        let mut context_result_recovery = kiteframe::ContextResultRecoveryReport::default();
+        loop {
+            let page = context_result_dispatcher.recover(recovery_limit).await?;
+            context_result_recovery.resumed += page.resumed;
+            if page.resumed < recovery_limit_count {
+                break;
+            }
+        }
+        tracing::info!(
+            resumed = context_result_recovery.resumed,
+            "context result recovery complete"
+        );
         let harness_registry = configured_harness_registry(
             store.clone(),
             model.clone(),
@@ -259,7 +290,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             Arc::new(DenyAllHarnessApprovals),
             harness_routes,
         ));
-        let recovery_limit = engine.config.scheduler_batch_size.clamp(1, 256);
         let mut harness_recovery = kiteframe::HarnessRecoveryReport::default();
         loop {
             let page = agent_dispatcher
@@ -269,7 +299,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             harness_recovery.retryable_pre_accept += page.retryable_pre_accept;
             harness_recovery.outcome_unknown += page.outcome_unknown;
             harness_recovery.terminal += page.terminal;
-            if page_count < u64::try_from(recovery_limit).expect("positive recovery limit") {
+            if page_count < recovery_limit_count {
                 break;
             }
         }

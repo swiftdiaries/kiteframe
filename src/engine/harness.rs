@@ -8,16 +8,18 @@ use crate::harness::HarnessEventEnvelope;
 use crate::harness::{
     HarnessApprovalBroker, HarnessEventSink, HarnessFailure, HarnessInvocationId,
     HarnessInvocationRequest, HarnessRegistry, HarnessRouteTable, HarnessTerminal,
-    HarnessTerminalJournal, HarnessTransport, PostgresHarnessEventSink,
+    HarnessTerminalJournal, HarnessTransport, ManagedInvocationRequest, PostgresHarnessEventSink,
     canonical_builtin_unavailable_terminal_payload, canonical_outcome_unknown_terminal_payload,
     canonical_profile_digest_mismatch_terminal, canonical_profile_unavailable_terminal,
     dispatch_with_terminal_journal, postgres_harness_acceptance_barrier, terminal_idempotency_key,
 };
 use crate::store::{HarnessInvocationState, HarnessInvocationView, PrepareHarnessInvocation};
 use crate::{
-    AgentCommandState, AgentKernel, ClaimAgentCommand, CompleteAgentCommand, EvidenceId,
-    FailAgentCommand, GoalPhase, IdempotencyKey, KernelCommandPayload, OperationalStatus,
-    PrincipalId, RuntimeEvent, SessionId, StoreError, TaskLifecycle,
+    AgentCommandState, AgentKernel, ClaimAgentCommand, CompleteAgentCommand,
+    ContextArtifactContentLoader, ContextBundle, ContextBundleRequest, ContextTruncation,
+    DenyContextArtifactContentLoader, EvidenceId, FailAgentCommand, GoalPhase, IdempotencyKey,
+    KernelCommandPayload, MAX_CONTEXT_BUNDLE_INPUT_BYTES, OperationalStatus, PrincipalId,
+    RuntimeEvent, SessionId, StoreError, TaskLifecycle,
 };
 
 const HARNESS_DISPATCHER_CLAIMANT: &str = "harness-dispatcher-v1";
@@ -60,6 +62,7 @@ pub struct HarnessRecoveryReport {
 pub enum HarnessDispatcherTestBarrierPoint {
     BeforeJournalInsert,
     AfterPrepare,
+    AfterContextBundleFence,
     AfterAttemptReservation,
     BeforeOwnedReconciliation,
     AfterRetryCommit,
@@ -197,6 +200,7 @@ pub struct AgentCommandDispatcher {
     active: Arc<Mutex<BTreeSet<HarnessInvocationId>>>,
     recovery_seen: Arc<Mutex<BTreeSet<HarnessInvocationId>>>,
     recovery_lock: tokio::sync::Mutex<()>,
+    context_loader: Arc<dyn ContextArtifactContentLoader>,
     #[cfg(feature = "test-support")]
     test_barrier: Option<Arc<HarnessDispatcherTestBarrier>>,
     #[cfg(feature = "test-support")]
@@ -235,6 +239,7 @@ impl AgentKernel {
             active: Arc::new(Mutex::new(BTreeSet::new())),
             recovery_seen: Arc::new(Mutex::new(BTreeSet::new())),
             recovery_lock: tokio::sync::Mutex::new(()),
+            context_loader: Arc::new(DenyContextArtifactContentLoader),
             #[cfg(feature = "test-support")]
             test_barrier: None,
             #[cfg(feature = "test-support")]
@@ -244,6 +249,11 @@ impl AgentKernel {
 }
 
 impl AgentCommandDispatcher {
+    #[must_use]
+    pub fn with_context_loader(mut self, loader: Arc<dyn ContextArtifactContentLoader>) -> Self {
+        self.context_loader = loader;
+        self
+    }
     #[cfg(feature = "test-support")]
     #[must_use]
     pub fn with_test_barrier(mut self, barrier: Arc<HarnessDispatcherTestBarrier>) -> Self {
@@ -443,6 +453,31 @@ impl AgentCommandDispatcher {
             .store()
             .dispatchable_agent_commands(limit)
             .await?;
+        self.tick_listed_agent_commands(listed).await
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub async fn tick_agent_commands_for_task(
+        &self,
+        task_id: &crate::UserTaskId,
+        limit: i64,
+    ) -> Result<usize, HarnessDispatcherError> {
+        if limit <= 0 {
+            return Ok(0);
+        }
+        let listed = self
+            .kernel
+            .store()
+            .dispatchable_agent_commands_for_task(task_id, limit)
+            .await?;
+        self.tick_listed_agent_commands(listed).await
+    }
+
+    async fn tick_listed_agent_commands(
+        &self,
+        listed: Vec<crate::AgentCommandView>,
+    ) -> Result<usize, HarnessDispatcherError> {
         let mut processed = 0;
         for listed in listed {
             if dispatch_route(&listed.payload) == DispatchRoute::EventWait {
@@ -643,18 +678,52 @@ impl AgentCommandDispatcher {
                 else {
                     return Ok(());
                 };
-                let prepared = match prepared.state {
+                let (prepared, context_bundle) = match prepared.state {
                     HarnessInvocationState::Prepared => {
+                        let context_bundle =
+                            match self.context_bundle_for_harness(execution, &claimed).await {
+                                Ok(bundle) => bundle,
+                                Err(StoreError::AgentTransitionInvalid(message))
+                                    if message == "context bundle load cancelled" =>
+                                {
+                                    return Ok(());
+                                }
+                                Err(error) => {
+                                    return self
+                                        .settle_harness_terminal(
+                                            execution,
+                                            &claimed,
+                                            &prepared,
+                                            HarnessTerminal::Failed(HarnessFailure::new(
+                                                "harness_failed",
+                                                format!(
+                                                    "context bundle materialization failed: {error}"
+                                                ),
+                                            )),
+                                        )
+                                        .await
+                                        .map_err(Into::into);
+                                }
+                            };
+                        #[cfg(feature = "test-support")]
+                        self.pause_test_barrier(
+                            HarnessDispatcherTestBarrierPoint::AfterContextBundleFence,
+                        )
+                        .await;
                         match self
                             .kernel
                             .store()
-                            .mark_harness_invocation_started(
+                            .mark_agent_harness_invocation_started(
+                                &execution.task.session_id,
+                                &execution.task.id,
                                 &prepared.invocation_id,
                                 prepared.attempt,
+                                execution.task_revision,
+                                claimed.revision,
                             )
                             .await
                         {
-                            Ok(prepared) => prepared,
+                            Ok(prepared) => (prepared, context_bundle),
                             Err(StoreError::RevisionConflict) => return Ok(()),
                             Err(error) => return Err(error.into()),
                         }
@@ -760,8 +829,11 @@ impl AgentCommandDispatcher {
                     let lifecycle = self
                         .registry
                         .invoke_registered_managed_from_sequence_with_acceptance_barrier(
-                            runtime_registration,
-                            request,
+                            ManagedInvocationRequest {
+                                registration: runtime_registration,
+                                request,
+                                context_bundle,
+                            },
                             self.approvals.clone(),
                             event_sink,
                             next_sequence,
@@ -851,6 +923,80 @@ impl AgentCommandDispatcher {
             },
         )
         .await
+    }
+
+    async fn context_bundle_for_harness(
+        &self,
+        execution: &crate::AgentExecutionView,
+        claimed: &crate::AgentCommandView,
+    ) -> Result<Option<ContextBundle>, StoreError> {
+        let Some((artifact_id, reference)) = self
+            .kernel
+            .store()
+            .context_artifact_for_harness_predecessor(
+                &execution.task.principal,
+                &execution.task.id,
+                &claimed.id,
+            )
+            .await?
+        else {
+            return Ok(None);
+        };
+        let load = self
+            .context_loader
+            .load(reference, MAX_CONTEXT_BUNDLE_INPUT_BYTES);
+        tokio::pin!(load);
+        let cancellation = self.wait_for_command_cancellation(&claimed.id);
+        tokio::pin!(cancellation);
+        let content = tokio::select! {
+            result = &mut load => result.map_err(|_| StoreError::AgentTransitionInvalid("context_artifact_load_failed".to_owned()))?,
+            cancelled = &mut cancellation => {
+                cancelled?;
+                return Err(StoreError::AgentTransitionInvalid(
+                    "context bundle load cancelled".to_owned(),
+                ));
+            }
+        };
+        let bundle = self
+            .kernel
+            .store()
+            .materialize_context_bundle(
+                &execution.task.principal,
+                ContextBundleRequest {
+                    task_id: execution.task.id.clone(),
+                    artifact_id,
+                    content,
+                    max_input_bytes: MAX_CONTEXT_BUNDLE_INPUT_BYTES,
+                    truncation: ContextTruncation::Forbidden,
+                },
+            )
+            .await?;
+        let current = self
+            .kernel
+            .store()
+            .load_agent_command_context(
+                execution.task.session_id.clone(),
+                execution.task.id.clone(),
+                claimed.id.clone(),
+            )
+            .await?;
+        if current.execution.task_revision != execution.task_revision
+            || current.command.revision != claimed.revision
+            || current.command.state != AgentCommandState::Claimed
+            || current.execution.lifecycle != TaskLifecycle::Running
+            || current.execution.goal_phase != GoalPhase::Active
+            || matches!(
+                current.execution.operational_status,
+                OperationalStatus::Paused
+                    | OperationalStatus::Blocked
+                    | OperationalStatus::Finished
+            )
+        {
+            return Err(StoreError::AgentTransitionInvalid(
+                "context bundle load cancelled".to_owned(),
+            ));
+        }
+        Ok(Some(bundle))
     }
 
     async fn reconcile_owned_dispatch_error(

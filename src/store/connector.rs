@@ -6,11 +6,83 @@ use crate::ingress::{
     ResolvedContextArtifact,
 };
 use crate::{
-    ClosedSchema, ConnectorRole, IngressError, PrincipalId, RegisterConnectorConfiguration,
-    RegisteredConnectorConfiguration, RequestContext, canonical_sha256,
+    AgentCommandId, ClosedSchema, ConnectorRole, IngressError, PrincipalId,
+    RegisterConnectorConfiguration, RegisteredConnectorConfiguration, RequestContext, UserTaskId,
+    canonical_sha256,
 };
 
 use super::{PostgresStore, StoreError};
+
+/// Pin every newly persisted context command to the one current Context
+/// definition that accepts its request subject. This runs inside the same
+/// task-transition transaction as command insertion, so failed selection
+/// rolls the command back with its reservation.
+pub(super) async fn register_context_reservations_for_transition(
+    tx: &mut Transaction<'_, Postgres>,
+    task_id: &UserTaskId,
+    transition_id: uuid::Uuid,
+    expected_task_revision: u64,
+) -> Result<(), StoreError> {
+    let rows = sqlx::query(
+        "SELECT id, payload, payload_digest, revision FROM agent_commands \
+         WHERE task_id = $1 AND transition_id = $2 AND command_kind = 'request_context' \
+         ORDER BY ordinal",
+    )
+    .bind(task_id.as_uuid())
+    .bind(transition_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    for row in rows {
+        let command_id = AgentCommandId::new(row.get("id"));
+        let request_payload: Value = row.get("payload");
+        let request_digest: String = row.get("payload_digest");
+        if canonical_digest(&request_payload)? != request_digest {
+            return Err(StoreError::InvalidData(
+                "context command payload digest is malformed".to_owned(),
+            ));
+        }
+        let request: RequestContext = serde_json::from_value(request_payload).map_err(|_| {
+            StoreError::InvalidData("context command payload is malformed".to_owned())
+        })?;
+        let command_revision =
+            nonnegative_u64(row.get("revision"), "context command revision is malformed")?;
+        let definition = current_context_definition(tx, &request).await?;
+        sqlx::query(
+            "INSERT INTO context_command_reservations \
+             (id, task_id, command_id, connector_id, configuration_version, \
+              configuration_digest, context_role_id, evidence_type, request_context_digest, \
+              context_definition_digest, subject_schema_digest, artifact_schema_digest, \
+              expected_task_revision, expected_command_revision) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+        )
+        .bind(uuid::Uuid::now_v7())
+        .bind(task_id.as_uuid())
+        .bind(command_id.as_uuid())
+        .bind(&definition.connector_id)
+        .bind(to_i64(
+            definition.configuration_version,
+            "context configuration version is malformed",
+        )?)
+        .bind(&definition.configuration_digest)
+        .bind(&definition.context_role_id)
+        .bind(&request.evidence_type)
+        .bind(request_digest)
+        .bind(&definition.definition_digest)
+        .bind(&definition.subject_schema_digest)
+        .bind(&definition.artifact_schema_digest)
+        .bind(to_i64(
+            expected_task_revision,
+            "context reservation task revision is malformed",
+        )?)
+        .bind(to_i64(
+            command_revision,
+            "context reservation command revision is malformed",
+        )?)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(())
+}
 
 impl PostgresStore {
     pub async fn register_connector_configuration(
@@ -137,12 +209,17 @@ impl PostgresStore {
             .map_err(ingress_store_error)?;
 
         let mut tx = self.pool().begin().await?;
-        lock_connector(&mut tx, request.connector_id.as_str()).await?;
+        let reservation =
+            load_context_command_reservation(&mut tx, &request.task_id, &request.command_id)
+                .await?;
+        ensure_resolve_receipt_matches_reservation(&reservation, request)?;
+        // Connector authentication is receipt-scoped and must also run for an
+        // exact replay; it does not acquire task/session locks.
         let limits = load_context_limits(
             &mut tx,
             principal,
-            &request.connector_id,
-            request.configuration_version,
+            &reservation.connector_id,
+            reservation.configuration_version,
         )
         .await?;
         if let Some(row) = sqlx::query(
@@ -162,14 +239,21 @@ impl PostgresStore {
             tx.commit().await?;
             return Ok(artifact);
         }
-        let command = load_pending_context_command(
-            &mut tx,
-            &request.session_id,
-            &request.task_id,
-            &request.command_id,
-            request.expected_command_revision,
-        )
-        .await?;
+        // New receipts read the immutable command payload only to validate the
+        // pinned definition. They deliberately do not lock the task/session or
+        // require a still-pending command: kernel fencing belongs to the
+        // durable result dispatcher after this receipt commits.
+        let command =
+            load_context_command_for_receipt(&mut tx, &request.task_id, &request.command_id)
+                .await?;
+        if command.session_id != request.session_id {
+            return Err(StoreError::RevisionConflict);
+        }
+        ensure_command_matches_reservation(
+            &reservation,
+            &command.request,
+            &command.request_digest,
+        )?;
         if request_context_bytes(&command.request)? > limits.max_context_request_bytes {
             return Err(StoreError::AgentTransitionInvalid(
                 "context request exceeds the registered connector limit".to_owned(),
@@ -182,12 +266,13 @@ impl PostgresStore {
         }
         let definition = load_context_definition(
             &mut tx,
-            &request.connector_id,
-            request.configuration_version,
-            &request.context_role_id,
+            &reservation.connector_id,
+            reservation.configuration_version,
+            &reservation.context_role_id,
             &command.request.evidence_type,
         )
         .await?;
+        ensure_definition_matches_reservation(&reservation, &definition)?;
         definition
             .subject_schema
             .validate(&command.request.subject)
@@ -236,6 +321,16 @@ impl PostgresStore {
         .bind(request.artifact.storage_reference.as_str())
         .execute(&mut *tx)
         .await?;
+        super::context_result::reserve_context_result_dispatch(
+            &mut tx,
+            reservation.id,
+            artifact_id,
+            request.task_id.clone(),
+            request.command_id.clone(),
+            reservation.expected_task_revision,
+            reservation.expected_command_revision,
+        )
+        .await?;
         tx.commit().await?;
         Ok(ResolvedContextArtifact {
             artifact_id,
@@ -259,12 +354,28 @@ impl PostgresStore {
         request.validate().map_err(ingress_store_error)?;
         let request_digest = request.request_digest().map_err(ingress_store_error)?;
         let mut tx = self.pool().begin().await?;
-        lock_connector(&mut tx, request.connector_id.as_str()).await?;
+        let reservation =
+            load_context_command_reservation(&mut tx, &request.task_id, &request.command_id)
+                .await?;
+        ensure_unavailable_receipt_matches_reservation(&reservation, request)?;
+        let command = load_pending_context_command(
+            &mut tx,
+            &request.session_id,
+            &request.task_id,
+            &request.command_id,
+            request.expected_command_revision,
+        )
+        .await?;
+        ensure_command_matches_reservation(
+            &reservation,
+            &command.request,
+            &command.request_digest,
+        )?;
         let limits = load_context_limits(
             &mut tx,
             principal,
-            &request.connector_id,
-            request.configuration_version,
+            &reservation.connector_id,
+            reservation.configuration_version,
         )
         .await?;
         if sqlx::query(
@@ -278,14 +389,6 @@ impl PostgresStore {
         {
             return Err(StoreError::IdempotencyConflict);
         }
-        let command = load_pending_context_command(
-            &mut tx,
-            &request.session_id,
-            &request.task_id,
-            &request.command_id,
-            request.expected_command_revision,
-        )
-        .await?;
         if request_context_bytes(&command.request)? > limits.max_context_request_bytes {
             return Err(StoreError::AgentTransitionInvalid(
                 "context request exceeds the registered connector limit".to_owned(),
@@ -293,12 +396,13 @@ impl PostgresStore {
         }
         let definition = load_context_definition(
             &mut tx,
-            &request.connector_id,
-            request.configuration_version,
-            &request.context_role_id,
+            &reservation.connector_id,
+            reservation.configuration_version,
+            &reservation.context_role_id,
             &command.request.evidence_type,
         )
         .await?;
+        ensure_definition_matches_reservation(&reservation, &definition)?;
         definition
             .subject_schema
             .validate(&command.request.subject)
@@ -389,16 +493,213 @@ struct ContextLimits {
     max_artifact_metadata_bytes: u64,
 }
 
-struct PendingContextCommand {
+struct ContextReceiptCommand {
     request: RequestContext,
     request_digest: String,
     owner_principal: String,
+    session_id: crate::SessionId,
 }
 
 struct ContextDefinitionRecord {
     definition_digest: String,
     subject_schema: ClosedSchema,
     artifact_schema: ClosedSchema,
+}
+
+struct ContextCommandReservation {
+    id: uuid::Uuid,
+    connector_id: crate::ConnectorId,
+    configuration_version: u64,
+    context_role_id: String,
+    evidence_type: String,
+    request_context_digest: String,
+    context_definition_digest: String,
+    subject_schema_digest: String,
+    artifact_schema_digest: String,
+    expected_task_revision: u64,
+    expected_command_revision: u64,
+}
+
+async fn load_context_command_reservation(
+    tx: &mut Transaction<'_, Postgres>,
+    task_id: &UserTaskId,
+    command_id: &AgentCommandId,
+) -> Result<ContextCommandReservation, StoreError> {
+    let row = sqlx::query(
+        "SELECT id, connector_id, configuration_version, context_role_id, evidence_type, \
+                request_context_digest, context_definition_digest, subject_schema_digest, \
+                artifact_schema_digest, expected_task_revision, expected_command_revision \
+         FROM context_command_reservations \
+         WHERE task_id = $1 AND command_id = $2 FOR KEY SHARE",
+    )
+    .bind(task_id.as_uuid())
+    .bind(command_id.as_uuid())
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or_else(|| {
+        StoreError::AgentTransitionInvalid("context command reservation is absent".to_owned())
+    })?;
+    Ok(ContextCommandReservation {
+        id: row.get("id"),
+        connector_id: crate::ConnectorId::new(row.get::<String, _>("connector_id"))
+            .map_err(ingress_store_error)?,
+        configuration_version: nonnegative_u64(
+            row.get("configuration_version"),
+            "context reservation configuration version is malformed",
+        )?,
+        context_role_id: row.get("context_role_id"),
+        evidence_type: row.get("evidence_type"),
+        request_context_digest: row.get("request_context_digest"),
+        context_definition_digest: row.get("context_definition_digest"),
+        subject_schema_digest: row.get("subject_schema_digest"),
+        artifact_schema_digest: row.get("artifact_schema_digest"),
+        expected_task_revision: nonnegative_u64(
+            row.get("expected_task_revision"),
+            "context reservation task revision is malformed",
+        )?,
+        expected_command_revision: nonnegative_u64(
+            row.get("expected_command_revision"),
+            "context reservation command revision is malformed",
+        )?,
+    })
+}
+
+fn reservation_mismatch() -> StoreError {
+    StoreError::AgentTransitionInvalid(
+        "context receipt does not match the pinned reservation".to_owned(),
+    )
+}
+
+fn ensure_resolve_receipt_matches_reservation(
+    reservation: &ContextCommandReservation,
+    request: &ResolveContext,
+) -> Result<(), StoreError> {
+    if request.connector_id != reservation.connector_id
+        || request.configuration_version != reservation.configuration_version
+        || request.context_role_id != reservation.context_role_id
+        || request.expected_command_revision != reservation.expected_command_revision
+    {
+        return Err(reservation_mismatch());
+    }
+    Ok(())
+}
+
+fn ensure_unavailable_receipt_matches_reservation(
+    reservation: &ContextCommandReservation,
+    request: &ContextPluginUnavailable,
+) -> Result<(), StoreError> {
+    if request.connector_id != reservation.connector_id
+        || request.configuration_version != reservation.configuration_version
+        || request.context_role_id != reservation.context_role_id
+        || request.expected_command_revision != reservation.expected_command_revision
+    {
+        return Err(reservation_mismatch());
+    }
+    Ok(())
+}
+
+fn ensure_command_matches_reservation(
+    reservation: &ContextCommandReservation,
+    request: &RequestContext,
+    request_digest: &str,
+) -> Result<(), StoreError> {
+    if request.evidence_type != reservation.evidence_type
+        || request_digest != reservation.request_context_digest
+    {
+        return Err(StoreError::InvalidData(
+            "context command does not match the pinned reservation".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_definition_matches_reservation(
+    reservation: &ContextCommandReservation,
+    definition: &ContextDefinitionRecord,
+) -> Result<(), StoreError> {
+    let subject_schema_digest = canonical_digest(&definition.subject_schema.normalized_json())?;
+    let artifact_schema_digest = canonical_digest(&definition.artifact_schema.normalized_json())?;
+    if definition.definition_digest != reservation.context_definition_digest
+        || subject_schema_digest != reservation.subject_schema_digest
+        || artifact_schema_digest != reservation.artifact_schema_digest
+    {
+        return Err(StoreError::InvalidData(
+            "context definition does not match the pinned reservation".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+struct CurrentContextDefinition {
+    connector_id: String,
+    configuration_version: u64,
+    configuration_digest: String,
+    context_role_id: String,
+    definition_digest: String,
+    subject_schema_digest: String,
+    artifact_schema_digest: String,
+}
+
+async fn current_context_definition(
+    tx: &mut Transaction<'_, Postgres>,
+    request: &RequestContext,
+) -> Result<CurrentContextDefinition, StoreError> {
+    let rows = sqlx::query(
+        "SELECT definitions.connector_id, definitions.configuration_version, definitions.role_id, \
+                versions.configuration_digest, definitions.definition_digest, \
+                definitions.subject_schema, definitions.artifact_schema \
+         FROM context_definitions AS definitions \
+         JOIN connector_configuration_versions AS versions \
+           ON versions.connector_id = definitions.connector_id \
+          AND versions.version = definitions.configuration_version \
+         WHERE definitions.evidence_type = $1 \
+           AND definitions.configuration_version = ( \
+               SELECT MAX(current_versions.version) \
+               FROM connector_configuration_versions AS current_versions \
+               WHERE current_versions.connector_id = definitions.connector_id \
+           ) \
+         ORDER BY definitions.connector_id, definitions.role_id",
+    )
+    .bind(&request.evidence_type)
+    .fetch_all(&mut **tx)
+    .await?;
+    let mut matches = Vec::new();
+    for row in rows {
+        let subject_schema: Value = row.get("subject_schema");
+        let artifact_schema: Value = row.get("artifact_schema");
+        let subject =
+            ClosedSchema::from_normalized(&subject_schema).map_err(StoreError::InvalidData)?;
+        ClosedSchema::from_normalized(&artifact_schema).map_err(StoreError::InvalidData)?;
+        if subject.validate(&request.subject).is_ok() {
+            matches.push(CurrentContextDefinition {
+                connector_id: row.get("connector_id"),
+                configuration_version: nonnegative_u64(
+                    row.get("configuration_version"),
+                    "context configuration version is malformed",
+                )?,
+                configuration_digest: row.get("configuration_digest"),
+                context_role_id: row.get("role_id"),
+                definition_digest: row.get("definition_digest"),
+                subject_schema_digest: canonical_digest(&subject_schema)?,
+                artifact_schema_digest: canonical_digest(&artifact_schema)?,
+            });
+        }
+    }
+    let [definition] = matches.as_slice() else {
+        return Err(StoreError::AgentTransitionInvalid(
+            "RequestContext must resolve to exactly one current applicable Context definition"
+                .to_owned(),
+        ));
+    };
+    Ok(CurrentContextDefinition {
+        connector_id: definition.connector_id.clone(),
+        configuration_version: definition.configuration_version,
+        configuration_digest: definition.configuration_digest.clone(),
+        context_role_id: definition.context_role_id.clone(),
+        definition_digest: definition.definition_digest.clone(),
+        subject_schema_digest: definition.subject_schema_digest.clone(),
+        artifact_schema_digest: definition.artifact_schema_digest.clone(),
+    })
 }
 
 async fn load_context_limits(
@@ -449,7 +750,7 @@ async fn load_pending_context_command(
 ) -> Result<PendingContextCommand, StoreError> {
     let row = sqlx::query(
         "SELECT c.command_kind, c.payload, c.payload_digest, c.state, c.revision, \
-                t.principal AS owner_principal, s.state AS session_state \
+                s.state AS session_state \
          FROM agent_commands c \
          JOIN user_tasks t ON t.id = c.task_id \
          JOIN sessions s ON s.id = t.session_id \
@@ -484,7 +785,47 @@ async fn load_pending_context_command(
     Ok(PendingContextCommand {
         request,
         request_digest,
+    })
+}
+
+struct PendingContextCommand {
+    request: RequestContext,
+    request_digest: String,
+}
+
+async fn load_context_command_for_receipt(
+    tx: &mut Transaction<'_, Postgres>,
+    task_id: &crate::UserTaskId,
+    command_id: &crate::AgentCommandId,
+) -> Result<ContextReceiptCommand, StoreError> {
+    let row = sqlx::query(
+        "SELECT c.command_kind, c.payload, c.payload_digest, t.principal AS owner_principal, \
+                t.session_id \
+         FROM agent_commands c JOIN user_tasks t ON t.id = c.task_id \
+         WHERE c.task_id = $1 AND c.id = $2",
+    )
+    .bind(task_id.as_uuid())
+    .bind(command_id.as_uuid())
+    .fetch_optional(&mut **tx)
+    .await?
+    .ok_or(StoreError::RevisionConflict)?;
+    if row.get::<String, _>("command_kind") != "request_context" {
+        return Err(StoreError::RevisionConflict);
+    }
+    let payload: Value = row.get("payload");
+    let request_digest: String = row.get("payload_digest");
+    if canonical_digest(&payload)? != request_digest {
+        return Err(StoreError::InvalidData(
+            "context command payload digest is malformed".to_owned(),
+        ));
+    }
+    Ok(ContextReceiptCommand {
+        request: serde_json::from_value(payload).map_err(|_| {
+            StoreError::InvalidData("context command payload is malformed".to_owned())
+        })?,
+        request_digest,
         owner_principal: row.get("owner_principal"),
+        session_id: crate::SessionId::new(row.get("session_id")),
     })
 }
 
@@ -536,6 +877,10 @@ fn request_context_bytes(request: &RequestContext) -> Result<u64, StoreError> {
 
 fn nonnegative_u64(value: i64, message: &str) -> Result<u64, StoreError> {
     u64::try_from(value).map_err(|_| StoreError::InvalidData(message.to_owned()))
+}
+
+fn to_i64(value: u64, message: &str) -> Result<i64, StoreError> {
+    i64::try_from(value).map_err(|_| StoreError::InvalidData(message.to_owned()))
 }
 
 fn resolved_artifact_from_row(

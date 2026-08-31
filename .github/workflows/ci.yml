@@ -46,6 +46,33 @@ jobs:
       - name: Verify isolated database helper
         run: python3 tests/ci/test_isolated_database.py
 
+      - name: Create isolated Slice 4 release-gate database
+        id: slice4-release-gate-database
+        shell: bash
+        env:
+          KITEFRAME_SLICE4_RELEASE_GATE_DATABASE_NAME: kiteframe_ci_slice4_release_gate_${{ github.run_id }}_${{ github.run_attempt }}
+        run: |
+          python3 tests/ci/isolated_database.py create \
+            --database-url "$DATABASE_URL" \
+            --database-name "$KITEFRAME_SLICE4_RELEASE_GATE_DATABASE_NAME" \
+            --github-output "$GITHUB_OUTPUT"
+
+      - name: Run isolated Slice 4 cumulative release gate
+        run: cargo test --all-features --test slice4_release_gate slice4_cumulative_release_gate -- --ignored --exact --test-threads=1
+        env:
+          DATABASE_URL: ${{ steps.slice4-release-gate-database.outputs.database_url }}
+          KITEFRAME_ISOLATED_DATABASE_TOKEN: ${{ steps.slice4-release-gate-database.outputs.isolation_token }}
+
+      - name: Drop isolated Slice 4 release-gate database
+        if: ${{ always() }}
+        shell: bash
+        env:
+          KITEFRAME_SLICE4_RELEASE_GATE_DATABASE_NAME: kiteframe_ci_slice4_release_gate_${{ github.run_id }}_${{ github.run_attempt }}
+        run: |
+          python3 tests/ci/isolated_database.py drop \
+            --database-url "$DATABASE_URL" \
+            --database-name "$KITEFRAME_SLICE4_RELEASE_GATE_DATABASE_NAME"
+
       - name: Install uv for live Python client smoke
         uses: astral-sh/setup-uv@v7
         with:

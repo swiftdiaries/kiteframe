@@ -76,6 +76,36 @@ pub struct AcceptedSemanticEvent {
     pub event_digest: String,
 }
 
+impl AcceptedSemanticEvent {
+    /// Stable source identity for a single accepted provider delivery.
+    ///
+    /// This deliberately excludes normalized payload content and cursor so a
+    /// provider delivery is the transition source across normal dispatch and
+    /// recovery from its durable audit record.
+    #[must_use]
+    pub fn semantic_event_id(&self) -> String {
+        format!(
+            "semantic-event:{}",
+            canonical_sha256(&SemanticEventIdentityInput {
+                connector_id: &self.connector_id,
+                configuration_version: self.configuration_version,
+                binding_id: &self.binding_id,
+                provider_delivery_id: &self.provider_delivery_id,
+            })
+            .expect("semantic event identity input is always serializable")
+        )
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SemanticEventIdentityInput<'a> {
+    connector_id: &'a ConnectorId,
+    configuration_version: u64,
+    binding_id: &'a str,
+    provider_delivery_id: &'a str,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RejectedSemanticEvent {
     pub connector_id: ConnectorId,
@@ -154,19 +184,7 @@ fn validate_provider_delivery_id(value: &str) -> Result<(), EventIngressError> {
 }
 
 fn validate_event_type(value: &str) -> Result<(), EventIngressError> {
-    if value.len() > MAX_EVENT_TYPE_BYTES
-        || !value.contains('.')
-        || !value.rsplit_once('.').is_some_and(|(_, version)| {
-            version.strip_prefix('v').is_some_and(|number| {
-                !number.is_empty()
-                    && number.bytes().all(|byte| byte.is_ascii_digit())
-                    && number.parse::<u32>().is_ok_and(|number| number > 0)
-            })
-        })
-        || !value.bytes().all(|byte| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'-' | b'_')
-        })
-    {
+    if !crate::ingress::valid_semantic_name(value) {
         return Err(EventIngressError::Invalid(
             "eventType must be a lowercase dotted semantic name ending in .v<positive integer>"
                 .to_owned(),
@@ -179,7 +197,8 @@ fn validate_event_type(value: &str) -> Result<(), EventIngressError> {
 mod tests {
     use serde_json::json;
 
-    use super::parse_connector_event;
+    use super::{AcceptedSemanticEvent, parse_connector_event};
+    use crate::ConnectorId;
 
     fn payload(data: serde_json::Value) -> serde_json::Value {
         json!({
@@ -214,6 +233,57 @@ mod tests {
     }
 
     #[test]
+    fn semantic_event_identity_is_the_accepted_provider_delivery_tuple() {
+        let first = AcceptedSemanticEvent {
+            connector_id: ConnectorId::new("review-ingress").unwrap(),
+            configuration_version: 1,
+            binding_id: "review-change".to_owned(),
+            provider_delivery_id: "delivery-42".to_owned(),
+            cursor: 7,
+            event_digest: "first-normalized-payload".to_owned(),
+        };
+        let recovery_copy = AcceptedSemanticEvent {
+            cursor: 99,
+            event_digest: "different-normalized-payload".to_owned(),
+            ..first.clone()
+        };
+        let distinct_connector = AcceptedSemanticEvent {
+            connector_id: ConnectorId::new("review-ingress-alt").unwrap(),
+            ..first.clone()
+        };
+        let distinct_configuration = AcceptedSemanticEvent {
+            configuration_version: 2,
+            ..first.clone()
+        };
+        let distinct_binding = AcceptedSemanticEvent {
+            binding_id: "review-change-alt".to_owned(),
+            ..first.clone()
+        };
+        let distinct_delivery = AcceptedSemanticEvent {
+            provider_delivery_id: "delivery-43".to_owned(),
+            ..first.clone()
+        };
+
+        let identity = first.semantic_event_id();
+        assert_eq!(identity, recovery_copy.semantic_event_id());
+        for changed in [
+            distinct_connector,
+            distinct_configuration,
+            distinct_binding,
+            distinct_delivery,
+        ] {
+            assert_ne!(identity, changed.semantic_event_id());
+        }
+        assert_eq!(identity.len(), 79);
+        assert_eq!(&identity[.."semantic-event:".len()], "semantic-event:");
+        assert!(
+            identity["semantic-event:".len()..]
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
+        );
+    }
+
+    #[test]
     fn wire_payload_cannot_supply_principal_or_provider_timestamp() {
         for forbidden in [
             ("principal", json!("spoofed-principal")),
@@ -222,6 +292,28 @@ mod tests {
             let mut candidate = payload(json!({"repository": "acme/payments", "pullRequest": 42}));
             candidate[forbidden.0] = forbidden.1;
             assert!(parse_connector_event(candidate).is_err());
+        }
+    }
+
+    #[test]
+    fn connector_event_types_agree_with_the_shared_semantic_name_validator() {
+        for event_type in ["github.pull-request.v1", "a.v1"] {
+            let mut candidate = payload(json!({}));
+            candidate["eventType"] = json!(event_type);
+            assert!(crate::ingress::valid_semantic_name(event_type));
+            assert!(
+                parse_connector_event(candidate).is_ok(),
+                "valid: {event_type}"
+            );
+        }
+        for event_type in [".v1", "a..v1", "a.v01", "a.v4294967296"] {
+            let mut candidate = payload(json!({}));
+            candidate["eventType"] = json!(event_type);
+            assert!(!crate::ingress::valid_semantic_name(event_type));
+            assert!(
+                parse_connector_event(candidate).is_err(),
+                "invalid: {event_type}"
+            );
         }
     }
 }

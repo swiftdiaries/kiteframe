@@ -5,11 +5,11 @@ use serde::Serialize;
 use crate::{ToolCatalogSnapshot, canonical_sha256};
 
 use super::{
-    ArgumentAst, CallAst, CompiledCall, CompiledCallBinding, CompiledDefinition, CompiledOutcome,
-    CompiledStatement, CompiledTask, CompiledToolBinding, CompiledType, CompiledValue,
-    CompletionContract, ContextMode, ContextModeAst, DefinitionAst, DefinitionKind, Diagnostic,
-    FieldAst, Limits, ModelRole, ModelRoleAst, SourceFile, Span, StatementAst, TaskAst, TypeAst,
-    ValueRefAst, parse_report,
+    ArgumentAst, CallAst, CompiledCall, CompiledCallBinding, CompiledContextDeclaration,
+    CompiledDefinition, CompiledOutcome, CompiledStatement, CompiledTask, CompiledToolBinding,
+    CompiledType, CompiledValue, CompiledWaitDeclaration, CompletionContract, ContextMode,
+    ContextModeAst, DefinitionAst, DefinitionKind, Diagnostic, FieldAst, Limits, ModelRole,
+    ModelRoleAst, SourceFile, Span, StatementAst, TaskAst, TypeAst, ValueRefAst, parse_report,
 };
 
 const COMPILER_RESERVED_NAMES: &[&str] = &["complete_task", "outcome"];
@@ -96,6 +96,8 @@ struct DefinitionView<'a> {
     entry: &'a CallAst,
     limits: &'a BTreeMap<String, u64>,
     events: Vec<&'a str>,
+    context: Option<&'a super::ContextDeclarationAst>,
+    wait: Option<&'a super::WaitDeclarationAst>,
     tasks: &'a [TaskAst],
     span: Span,
 }
@@ -137,6 +139,8 @@ impl<'a> Compiler<'a> {
                 entry: &workflow.entry,
                 limits: &workflow.limits,
                 events: Vec::new(),
+                context: None,
+                wait: None,
                 tasks: &workflow.tasks,
                 span: workflow.span,
             },
@@ -153,6 +157,8 @@ impl<'a> Compiler<'a> {
                     .iter()
                     .map(|event| event.event_type.as_str())
                     .collect(),
+                context: agent.context.as_deref(),
+                wait: agent.wait.as_deref(),
                 tasks: &agent.tasks,
                 span: agent.span,
             },
@@ -184,6 +190,7 @@ impl<'a> Compiler<'a> {
         let inputs = self.compile_fields(self.view.inputs, "definition input");
         let result = self.compile_type(self.view.result, self.view.span);
         self.check_limits();
+        let (context, wait) = self.compile_ingress_declarations(&inputs);
 
         let entry = self.compile_call(self.view.entry, &inputs, None, self.view.span);
         if let Some(entry_task) = self.task_results.get(&self.view.entry.task)
@@ -248,6 +255,8 @@ impl<'a> Compiler<'a> {
             entry,
             limits: self.view.limits.clone(),
             events,
+            context,
+            wait,
             records: self.records,
             tasks,
             tool_bindings,
@@ -256,6 +265,116 @@ impl<'a> Compiler<'a> {
             definition,
             diagnostics: self.diagnostics,
         })
+    }
+
+    fn compile_ingress_declarations(
+        &mut self,
+        definition_inputs: &BTreeMap<String, CompiledType>,
+    ) -> (
+        Option<CompiledContextDeclaration>,
+        Option<CompiledWaitDeclaration>,
+    ) {
+        let (Some(context), Some(wait)) = (self.view.context, self.view.wait) else {
+            if self.view.context.is_some() || self.view.wait.is_some() {
+                self.error(
+                    "context and wait declarations must be present together",
+                    self.view.span,
+                );
+            }
+            return (None, None);
+        };
+        if self.view.kind != DefinitionKind::Agent {
+            self.error("ingress declarations require an agent", self.view.span);
+            return (None, None);
+        }
+        if context.binding == wait.binding {
+            self.error("context and wait bindings must be distinct", wait.span);
+        }
+        for (kind, value, span) in [
+            (
+                "context evidence type",
+                context.evidence_type.as_str(),
+                context.span,
+            ),
+            ("wait event type", wait.event_type.as_str(), wait.span),
+        ] {
+            if !crate::ingress::valid_semantic_name(value) {
+                self.error(
+                    format!("{kind} must be a lowercase dotted semantic name ending in .v<positive integer>"),
+                    span,
+                );
+            }
+        }
+        if !self.view.events.is_empty()
+            && !self
+                .view
+                .events
+                .iter()
+                .any(|event| *event == wait.event_type)
+        {
+            self.error(
+                "wait event type must be declared in agent events",
+                wait.span,
+            );
+        }
+        self.validate_declaration_map(
+            "context subject",
+            &context.subject,
+            definition_inputs,
+            context.span,
+        );
+        self.validate_declaration_map(
+            "wait correlation",
+            &wait.correlation,
+            definition_inputs,
+            wait.span,
+        );
+        if wait.approval.is_empty() || wait.approval.len() > 512 {
+            self.error("wait approval must contain at most 512 bytes", wait.span);
+        }
+        (
+            Some(CompiledContextDeclaration {
+                binding: context.binding.clone(),
+                evidence_type: context.evidence_type.clone(),
+                subject: context.subject.clone(),
+            }),
+            Some(CompiledWaitDeclaration {
+                binding: wait.binding.clone(),
+                event_type: wait.event_type.clone(),
+                correlation: wait.correlation.clone(),
+                approval: wait.approval.clone(),
+            }),
+        )
+    }
+
+    fn validate_declaration_map(
+        &mut self,
+        kind: &str,
+        values: &BTreeMap<String, String>,
+        definition_inputs: &BTreeMap<String, CompiledType>,
+        span: Span,
+    ) {
+        if values.is_empty() || values.len() > 16 {
+            self.error(
+                format!("{kind} must contain between 1 and 16 entries"),
+                span,
+            );
+        }
+        for binding in values.values() {
+            let Some(ty) = definition_inputs.get(binding) else {
+                self.error(format!("{kind} binding must name a definition input"), span);
+                continue;
+            };
+            if !matches!(
+                ty,
+                CompiledType::String
+                    | CompiledType::Integer
+                    | CompiledType::Number
+                    | CompiledType::Boolean
+            ) {
+                self.error(format!("{kind} binding must have a scalar type"), span);
+            }
+        }
     }
 
     fn collect_records(&mut self) {

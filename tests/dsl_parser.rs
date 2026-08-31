@@ -267,3 +267,74 @@ fn rejects_empty_or_incomplete_bodies_and_trailing_statements_after_terminal() {
         );
     }
 }
+
+#[test]
+fn parses_paired_context_and_wait_declarations_with_binding_only_maps() {
+    let source = r#"
+agent ingress_agent(repository: string, pull_request: integer) -> string {
+  entry inspect(repository = repository, pull_request = pull_request)
+  context pull_request_context {
+    evidence_type: "github.pull_request.context.v1"
+    subject: { repository: repository pull_request: pull_request }
+  }
+  wait pull_request_changed {
+    event_type: "github.pull_request.changed.v1"
+    correlation: { repository: repository pull_request: pull_request }
+    approval: "Approve the next pull-request action?"
+  }
+  task inspect(repository: string, pull_request: integer) -> string {
+    model reasoning prompt """Inspect.""" tools []
+    on ok(answer: string) { done answer }
+  }
+}
+
+"#;
+
+    assert!(parse(source, limits()).is_ok());
+}
+
+#[test]
+fn preserves_invalid_context_mode_diagnostics_while_parsing_declarations() {
+    let errors = parse(
+        r#"agent context_mode(repository: string, pull_request: integer) -> string {
+  entry inspect(repository = repository, pull_request = pull_request)
+  context pull_request_context {
+    evidence_type: "github.pull_request.context.v1"
+    subject: { repository: repository pull_request: pull_request }
+  }
+  wait pull_request_changed {
+    event_type: "github.pull_request.changed.v1"
+    correlation: { repository: repository pull_request: pull_request }
+    approval: "Approve?"
+  }
+  task inspect(repository: string, pull_request: integer) -> string {
+    model reasoning prompt """Inspect.""" tools []
+    on ok(answer: string) { return inspect(repository = repository, pull_request = pull_request) context summarized }
+  }
+}"#,
+        limits(),
+    )
+    .expect_err("unknown call context modes remain invalid");
+
+    assert!(
+        errors
+            .iter()
+            .any(|diagnostic| diagnostic.code == "invalid_context_mode")
+    );
+}
+
+#[test]
+fn agent_event_names_follow_the_shared_connector_semantic_name_rules() {
+    for event in ["github.pull-request.v1", "a.v1"] {
+        let source = format!(
+            "agent events(repository: string, pull_request: integer) -> string {{ entry inspect(repository = repository, pull_request = pull_request) events [\"{event}\"] task inspect(repository: string, pull_request: integer) -> string {{ model reasoning prompt \"\"\"x\"\"\" tools [] on ok(answer: string) {{ done answer }} }} }}"
+        );
+        assert!(parse(&source, limits()).is_ok(), "valid event: {event}");
+    }
+    for event in [".v1", "a..v1", "a.v01", "a.v4294967296"] {
+        let source = format!(
+            "agent events(repository: string, pull_request: integer) -> string {{ entry inspect(repository = repository, pull_request = pull_request) events [\"{event}\"] task inspect(repository: string, pull_request: integer) -> string {{ model reasoning prompt \"\"\"x\"\"\" tools [] on ok(answer: string) {{ done answer }} }} }}"
+        );
+        assert!(parse(&source, limits()).is_err(), "invalid event: {event}");
+    }
+}

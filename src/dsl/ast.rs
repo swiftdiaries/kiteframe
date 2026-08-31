@@ -47,8 +47,27 @@ pub struct AgentAst {
     pub result: TypeAst,
     pub entry: CallAst,
     pub events: Vec<EventDeclarationAst>,
+    pub context: Option<Box<ContextDeclarationAst>>,
+    pub wait: Option<Box<WaitDeclarationAst>>,
     pub limits: BTreeMap<String, u64>,
     pub tasks: Vec<TaskAst>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ContextDeclarationAst {
+    pub binding: String,
+    pub evidence_type: String,
+    pub subject: BTreeMap<String, String>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WaitDeclarationAst {
+    pub binding: String,
+    pub event_type: String,
+    pub correlation: BTreeMap<String, String>,
+    pub approval: String,
     pub span: Span,
 }
 

@@ -62,45 +62,52 @@ class IsolatedDatabaseUrlTests(unittest.TestCase):
         )
         calls: list[tuple[list[str], dict[str, str]]] = []
 
-        def fake_run(arguments: list[str], **kwargs: object) -> None:
+        def fake_run(arguments: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
             calls.append((arguments, kwargs["env"]))
+            stdout = ""
+            if arguments[0] == "psql":
+                stdout = "160014\n" if "server_version_num" in arguments[-1] else "0\n"
+            return subprocess.CompletedProcess(arguments, 0, stdout=stdout)
 
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory) / "github-output"
             stdout = io.StringIO()
             with (
                 patch.object(helper.subprocess, "run", side_effect=fake_run),
+                patch.object(helper.secrets, "token_hex", return_value="abcdeffedcba"),
                 contextlib.redirect_stdout(stdout),
             ):
                 helper.create_database(database_url, "kiteframe_ci_python_live_123_1", output)
 
             self.assertEqual(
-                calls,
-                [
-                    (
-                        [
-                            "createdb",
-                            "--maintenance-db",
-                            "kiteframe_ci",
-                            "kiteframe_ci_python_live_123_1",
-                        ],
-                        unittest.mock.ANY,
-                    )
-                ],
+                [arguments[0] for arguments, _environment in calls],
+                ["createdb", "psql", "psql", "psql"],
             )
-            arguments, environment = calls[0]
-            self.assertNotIn(credential, " ".join(arguments))
-            self.assertEqual(environment["PGHOST"], "::1")
-            self.assertEqual(environment["PGPORT"], "5433")
-            self.assertEqual(environment["PGUSER"], "user@name")
-            self.assertEqual(environment["PGPASSWORD"], credential)
-            self.assertEqual(environment["PGSSLMODE"], "require")
+            for arguments, environment in calls:
+                self.assertNotIn(credential, " ".join(arguments))
+                self.assertEqual(environment["PGHOST"], "::1")
+                self.assertEqual(environment["PGPORT"], "5433")
+                self.assertEqual(environment["PGUSER"], "user@name")
+                self.assertEqual(environment["PGPASSWORD"], credential)
+                self.assertEqual(environment["PGSSLMODE"], "require")
+            self.assertEqual(calls[0][1]["PGDATABASE"], "kiteframe_ci")
+            self.assertEqual(calls[1][1]["PGDATABASE"], "kiteframe_ci_python_live_123_1")
+            self.assertEqual(calls[2][1]["PGDATABASE"], "kiteframe_ci_python_live_123_1")
+            self.assertEqual(calls[3][1]["PGDATABASE"], "kiteframe_ci_python_live_123_1")
             expected_url = (
                 "postgresql://user%40name:password%2Fsentinel@[::1]:5433/"
                 "kiteframe_ci_python_live_123_1?sslmode=require"
             )
             self.assertEqual(stdout.getvalue(), f"::add-mask::{expected_url}\n")
-            self.assertEqual(output.read_text(encoding="utf-8"), f"database_url={expected_url}\n")
+            self.assertEqual(
+                output.read_text(encoding="utf-8"),
+                f"database_url={expected_url}\nisolation_token=abcdeffedcba\n",
+            )
+            self.assertEqual(
+                calls[3][0][-1],
+                "COMMENT ON DATABASE kiteframe_ci_python_live_123_1 "
+                "IS 'kiteframe-isolated-postgres16:abcdeffedcba'",
+            )
 
     def test_failing_command_does_not_expose_credential(self) -> None:
         helper = _load_helper()
@@ -135,6 +142,80 @@ class IsolatedDatabaseUrlTests(unittest.TestCase):
         self.assertNotIn(credential, stdout.getvalue())
         self.assertNotIn(credential, stderr.getvalue())
         self.assertNotIn(credential, str(raised.exception))
+
+    def test_failed_verification_drops_the_new_database(self) -> None:
+        helper = _load_helper()
+        calls: list[list[str]] = []
+
+        def fake_run(arguments: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            calls.append(arguments)
+            stdout = "150014\n" if arguments[0] == "psql" else ""
+            return subprocess.CompletedProcess(arguments, 0, stdout=stdout)
+
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "github-output"
+            with (
+                patch.object(helper.subprocess, "run", side_effect=fake_run),
+                self.assertRaisesRegex(
+                    helper.DatabaseCommandError,
+                    "PostgreSQL major version 16 is required",
+                ),
+            ):
+                helper.create_database(
+                    "postgres://postgres:postgres@127.0.0.1:5432/kiteframe_ci",
+                    "kiteframe_ci_python_live_123_1",
+                    output,
+                )
+
+        self.assertEqual(
+            [arguments[0] for arguments in calls],
+            ["createdb", "psql", "psql", "dropdb"],
+        )
+
+    def test_container_mode_runs_database_tools_inside_the_named_container(self) -> None:
+        helper = _load_helper()
+        credential = "container-password-sentinel"
+        calls: list[tuple[list[str], dict[str, str]]] = []
+
+        def fake_run(arguments: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+            calls.append((arguments, kwargs["env"]))
+            stdout = ""
+            if arguments[-2:] == ["--command", "SHOW server_version_num"]:
+                stdout = "160014\n"
+            elif arguments[-2] == "--command":
+                stdout = "0\n"
+            return subprocess.CompletedProcess(arguments, 0, stdout=stdout)
+
+        database_url = (
+            f"postgres://kiteframe:{credential}@127.0.0.1:55434/kiteframe_admin"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "github-output"
+            with (
+                patch.dict(
+                    os.environ,
+                    {
+                        "KITEFRAME_POSTGRES_CONTAINER": "kiteframe-slice4-backfill-b915",
+                        "KITEFRAME_POSTGRES_CONTAINER_PORT": "5432",
+                    },
+                    clear=False,
+                ),
+                patch.object(helper.subprocess, "run", side_effect=fake_run),
+                patch.object(helper.secrets, "token_hex", return_value="abcdeffedcba"),
+            ):
+                helper.create_database(
+                    database_url,
+                    "kiteframe_ci_python_live_123_1",
+                    output,
+                )
+
+        self.assertEqual(len(calls), 4)
+        for arguments, environment in calls:
+            self.assertEqual(arguments[:2], ["docker", "exec"])
+            self.assertIn("kiteframe-slice4-backfill-b915", arguments)
+            self.assertNotIn(credential, " ".join(arguments))
+            self.assertEqual(environment["PGHOST"], "127.0.0.1")
+            self.assertEqual(environment["PGPORT"], "5432")
 
 
 if __name__ == "__main__":

@@ -317,6 +317,8 @@ impl Parser {
         self.expect_lbrace();
         let mut entry = None;
         let mut events = None;
+        let mut context = None;
+        let mut wait = None;
         let mut limits = BTreeMap::new();
         let mut saw_limits = false;
         let mut tasks = Vec::new();
@@ -336,6 +338,24 @@ impl Parser {
                     self.error(
                         "duplicate_agent_events",
                         "agent has duplicate events declaration",
+                        self.previous_span(),
+                    );
+                }
+            } else if self.keyword("context") {
+                let value = self.context_declaration()?;
+                if context.replace(Box::new(value)).is_some() {
+                    self.error(
+                        "duplicate_agent_context",
+                        "agent has duplicate context declaration",
+                        self.previous_span(),
+                    );
+                }
+            } else if self.keyword("wait") {
+                let value = self.wait_declaration()?;
+                if wait.replace(Box::new(value)).is_some() {
+                    self.error(
+                        "duplicate_agent_wait",
+                        "agent has duplicate wait declaration",
                         self.previous_span(),
                     );
                 }
@@ -363,7 +383,7 @@ impl Parser {
             } else {
                 self.error(
                     "invalid_agent_body",
-                    "agent body accepts only entry, events, limits, and task declarations",
+                    "agent body accepts only entry, events, context, wait, limits, and task declarations",
                     self.current_span(),
                 );
                 self.advance();
@@ -395,10 +415,202 @@ impl Parser {
             result,
             entry,
             events: events.unwrap_or_default(),
+            context,
+            wait,
             limits,
             tasks,
             span,
         })
+    }
+
+    fn context_declaration(&mut self) -> Option<ContextDeclarationAst> {
+        let start = self.previous_span().start;
+        let binding = self.identifier()?;
+        self.expect_lbrace();
+        let mut evidence_type = None;
+        let mut subject = None;
+        while !self.at_rbrace() && !self.at_eof() {
+            let field_span = self.current_span();
+            let field = self.identifier()?;
+            self.expect_colon();
+            match field.as_str() {
+                "evidence_type" => {
+                    let value = self.string()?;
+                    if evidence_type.replace(value).is_some() {
+                        self.error(
+                            "duplicate_context_field",
+                            "context declaration field is duplicated",
+                            field_span,
+                        );
+                    }
+                }
+                "subject" => {
+                    let value = self.binding_map("context subject")?;
+                    if subject.replace(value).is_some() {
+                        self.error(
+                            "duplicate_context_field",
+                            "context declaration field is duplicated",
+                            field_span,
+                        );
+                    }
+                }
+                _ => {
+                    self.error(
+                        "invalid_context_field",
+                        "context declaration contains an unknown field",
+                        field_span,
+                    );
+                    self.advance();
+                }
+            }
+        }
+        self.expect_rbrace();
+        let span = Span {
+            start,
+            end: self.previous_span().end,
+        };
+        Some(ContextDeclarationAst {
+            binding,
+            evidence_type: evidence_type.unwrap_or_else(|| {
+                self.error(
+                    "missing_context_field",
+                    "context declaration requires evidence_type",
+                    span,
+                );
+                String::new()
+            }),
+            subject: subject.unwrap_or_else(|| {
+                self.error(
+                    "missing_context_field",
+                    "context declaration requires subject",
+                    span,
+                );
+                BTreeMap::new()
+            }),
+            span,
+        })
+    }
+
+    fn wait_declaration(&mut self) -> Option<WaitDeclarationAst> {
+        let start = self.previous_span().start;
+        let binding = self.identifier()?;
+        self.expect_lbrace();
+        let mut event_type = None;
+        let mut correlation = None;
+        let mut approval = None;
+        while !self.at_rbrace() && !self.at_eof() {
+            let field_span = self.current_span();
+            let field = self.identifier()?;
+            self.expect_colon();
+            match field.as_str() {
+                "event_type" => {
+                    let value = self.string()?;
+                    if event_type.replace(value).is_some() {
+                        self.error(
+                            "duplicate_wait_field",
+                            "wait declaration field is duplicated",
+                            field_span,
+                        );
+                    }
+                }
+                "correlation" => {
+                    let value = self.binding_map("wait correlation")?;
+                    if correlation.replace(value).is_some() {
+                        self.error(
+                            "duplicate_wait_field",
+                            "wait declaration field is duplicated",
+                            field_span,
+                        );
+                    }
+                }
+                "approval" => {
+                    let value = self.string()?;
+                    if approval.replace(value).is_some() {
+                        self.error(
+                            "duplicate_wait_field",
+                            "wait declaration field is duplicated",
+                            field_span,
+                        );
+                    }
+                }
+                _ => {
+                    self.error(
+                        "invalid_wait_field",
+                        "wait declaration contains an unknown field",
+                        field_span,
+                    );
+                    self.advance();
+                }
+            }
+        }
+        self.expect_rbrace();
+        let span = Span {
+            start,
+            end: self.previous_span().end,
+        };
+        Some(WaitDeclarationAst {
+            binding,
+            event_type: event_type.unwrap_or_else(|| {
+                self.error(
+                    "missing_wait_field",
+                    "wait declaration requires event_type",
+                    span,
+                );
+                String::new()
+            }),
+            correlation: correlation.unwrap_or_else(|| {
+                self.error(
+                    "missing_wait_field",
+                    "wait declaration requires correlation",
+                    span,
+                );
+                BTreeMap::new()
+            }),
+            approval: approval.unwrap_or_else(|| {
+                self.error(
+                    "missing_wait_field",
+                    "wait declaration requires approval",
+                    span,
+                );
+                String::new()
+            }),
+            span,
+        })
+    }
+
+    fn binding_map(&mut self, kind: &'static str) -> Option<BTreeMap<String, String>> {
+        self.expect_lbrace();
+        let mut values = BTreeMap::new();
+        while !self.at_rbrace() && !self.at_eof() {
+            let span = self.current_span();
+            let key = self.identifier()?;
+            self.expect_colon();
+            let binding = self.identifier()?;
+            if values.insert(key, binding).is_some() {
+                self.error(
+                    "duplicate_declaration_map_key",
+                    "declaration map key is duplicated",
+                    span,
+                );
+            }
+        }
+        self.expect_rbrace();
+        if values.is_empty() {
+            self.error(
+                "empty_declaration_map",
+                "declaration map must not be empty",
+                self.previous_span(),
+            );
+        }
+        if values.len() > 16 {
+            self.error(
+                "declaration_map_limit",
+                "declaration map exceeds 16 entries",
+                self.previous_span(),
+            );
+        }
+        let _ = kind;
+        Some(values)
     }
 
     fn task(&mut self, is_agent: bool) -> Option<TaskAst> {
@@ -1059,9 +1271,21 @@ impl Parser {
                 ContextModeAst::Legacy
             }
             DefinitionSyntax::Agent => {
-                if !self.keyword("context") {
+                if self.at_context_declaration() {
                     ContextModeAst::Isolated
                 } else {
+                    if !self.keyword("context") {
+                        return Some(CallAst {
+                            binding,
+                            task,
+                            arguments,
+                            context: ContextModeAst::Isolated,
+                            span: Span {
+                                start,
+                                end: self.previous_span().end,
+                            },
+                        });
+                    }
                     let span = self.current_span();
                     match self.identifier()?.as_str() {
                         "isolated" => ContextModeAst::Isolated,
@@ -1100,7 +1324,7 @@ impl Parser {
                 return None;
             };
             self.advance();
-            if !valid_event_type(&event_type) {
+            if !crate::ingress::valid_semantic_name(&event_type) {
                 self.error(
                     "invalid_agent_event",
                     "event name must be a versioned semantic event string",
@@ -1333,6 +1557,38 @@ impl Parser {
             }
         }
     }
+
+    fn at_context_declaration(&self) -> bool {
+        matches!(
+            (
+                self.tokens.get(self.position).map(|token| &token.kind),
+                self.tokens.get(self.position + 1).map(|token| &token.kind),
+                self.tokens.get(self.position + 2).map(|token| &token.kind),
+            ),
+            (
+                Some(TokenKind::Identifier(context)),
+                Some(TokenKind::Identifier(_)),
+                Some(TokenKind::LBrace),
+            ) if context == "context"
+        )
+    }
+
+    fn string(&mut self) -> Option<String> {
+        match self.current().kind.clone() {
+            TokenKind::String(value) => {
+                self.advance();
+                Some(value)
+            }
+            _ => {
+                self.error(
+                    "expected_string",
+                    "expected string literal",
+                    self.current_span(),
+                );
+                None
+            }
+        }
+    }
     fn goal_criterion_identifier(&mut self) -> Option<String> {
         let span = self.current_span();
         let (value, identifier_candidate) = match self.current().kind.clone() {
@@ -1500,31 +1756,9 @@ impl Parser {
     }
 }
 
-fn valid_event_type(value: &str) -> bool {
-    let mut components = value.split('.').collect::<Vec<_>>();
-    let Some(version) = components.pop() else {
-        return false;
-    };
-    if components.len() < 2
-        || !version.starts_with('v')
-        || version[1..].is_empty()
-        || version[1..].starts_with('0')
-        || !version[1..].bytes().all(|byte| byte.is_ascii_digit())
-    {
-        return false;
-    }
-    components.into_iter().all(valid_event_component)
-}
-
 fn valid_goal_criterion_id(value: &str) -> bool {
     let mut bytes = value.bytes();
     value.len() <= 64
         && matches!(bytes.next(), Some(b'a'..=b'z'))
-        && bytes.all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
-}
-
-fn valid_event_component(component: &str) -> bool {
-    let mut bytes = component.bytes();
-    matches!(bytes.next(), Some(byte) if byte.is_ascii_lowercase())
         && bytes.all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
 }

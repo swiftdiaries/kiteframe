@@ -9,14 +9,18 @@ use kiteframe::ingress::{
     ContextRole, OpaqueStorageReference, ResolveContext,
 };
 use kiteframe::{
-    AgentCommandId, AgentKernel, AgentRuntime, AgentRuntimeError, AgentSelector, CatalogTool,
-    ClosedSchema, ConnectorConfiguration, ConnectorId, ConnectorLimits, ConnectorRole,
-    ContextArtifactContent, ContextBundleRequest, ContextTruncation, CreateSession, EffectKind,
-    GoalContract, IdempotencyKey, KernelCommand, KernelCommandPayload, PostgresStore, PrincipalId,
-    RecoverySupport, RegisterConnectorConfiguration, RequestContext, RuntimeCeilings,
-    RuntimeCommandKey, RuntimeDisposition, RuntimeHandle, RuntimeStart, RuntimeStateSnapshot,
-    RuntimeTransition, StartAgent, SuccessCriterion, TaskOwnerAuthorizer, TaskPreferences,
-    TaskTarget, ToolCatalogSnapshot, canonical_sha256,
+    AgentCommandId, AgentKernel, AgentRuntime, AgentRuntimeError, AgentSelector, CancelUserTask,
+    CatalogTool, ClaimAgentCommand, ClosedSchema, CompleteAgentCommand, ConnectorConfiguration,
+    ConnectorId, ConnectorLimits, ConnectorRole, ContextArtifactContent, ContextBundleRequest,
+    ContextResultDispatcher, ContextResultDispatcherTestFault,
+    ContextResultDispatcherTestFaultPoint, ContextTruncation, CreateSession, EffectKind,
+    GoalContract, IdempotencyKey, KernelCommand, KernelCommandPayload, KiteFrameId,
+    KiteFrameSnapshot, KiteFrameState, KiteRuntimeState, PostgresStore, PrincipalId,
+    RecoverySupport, RegisterConnectorConfiguration, RequestApproval, RequestContext,
+    ResumeUserTask, RuntimeCeilings, RuntimeCommandKey, RuntimeDisposition, RuntimeEvent,
+    RuntimeHandle, RuntimeStart, RuntimeStateSnapshot, RuntimeTransition, StartAgent,
+    SuccessCriterion, TaskOwnerAuthorizer, TaskPreferences, TaskTarget, ToolCatalogSnapshot,
+    canonical_sha256,
 };
 use serde_json::{Value, json};
 use sqlx::Row;
@@ -28,6 +32,8 @@ struct ContextFixture {
     owner: PrincipalId,
     connector: PrincipalId,
     connector_id: ConnectorId,
+    evidence_type: String,
+    agent: AgentSelector,
     session_id: kiteframe::SessionId,
     task_id: kiteframe::UserTaskId,
     command_id: AgentCommandId,
@@ -63,20 +69,22 @@ impl ContextFixture {
         )
         .unwrap();
         store.append_catalog_epoch(&catalog).await.unwrap();
-        let definition = compiled_agent(&catalog);
+        let evidence_type = format!("review.thread.x{}.v1", Uuid::now_v7().simple());
+        let definition = compiled_agent(&catalog, &evidence_type);
         let published = store
             .publish(session.id.clone(), &definition, &definition.source)
             .await
             .unwrap();
+        let agent = AgentSelector {
+            name: published.name.clone(),
+            version: Some(published.version),
+        };
         let task = store
             .submit_user_task(
                 &owner,
                 kiteframe::SubmitUserTask {
                     session_id: session.id.clone(),
-                    agent: AgentSelector {
-                        name: published.name,
-                        version: Some(published.version),
-                    },
+                    agent: agent.clone(),
                     target: TaskTarget::GithubPullRequest {
                         repository: "acme/widgets".to_owned(),
                         number: 142,
@@ -88,7 +96,7 @@ impl ContextFixture {
                         success: vec![SuccessCriterion {
                             id: "reviewed".to_owned(),
                             statement: "The required review is available".to_owned(),
-                            evidence: "review.thread.v1".to_owned(),
+                            evidence: evidence_type.clone(),
                         }],
                         constraints: vec![],
                         blocked_when: vec![],
@@ -99,9 +107,21 @@ impl ContextFixture {
             )
             .await
             .unwrap();
+        let connector = PrincipalId::new(format!("context-connector-{}", Uuid::now_v7())).unwrap();
+        let connector_id =
+            ConnectorId::new(format!("review-context-{}", Uuid::now_v7().simple())).unwrap();
+        store
+            .register_connector_configuration(
+                &connector,
+                &context_registration(connector_id.clone(), &evidence_type),
+            )
+            .await
+            .unwrap();
         let kernel = AgentKernel::with_test_runtime(
             store.clone(),
-            Arc::new(ContextRequestRuntime),
+            Arc::new(ContextRequestRuntime {
+                evidence_type: evidence_type.clone(),
+            }),
             Arc::new(TaskOwnerAuthorizer::new(store.clone())),
         );
         kernel
@@ -127,21 +147,13 @@ impl ContextFixture {
             .await
             .unwrap(),
         );
-        let connector = PrincipalId::new(format!("context-connector-{}", Uuid::now_v7())).unwrap();
-        let connector_id =
-            ConnectorId::new(format!("review-context-{}", Uuid::now_v7().simple())).unwrap();
-        store
-            .register_connector_configuration(
-                &connector,
-                &context_registration(connector_id.clone()),
-            )
-            .await
-            .unwrap();
         Some(Self {
             store,
             owner,
             connector,
             connector_id,
+            evidence_type,
+            agent,
             session_id: session.id,
             task_id: task.id,
             command_id,
@@ -195,15 +207,25 @@ impl ContextFixture {
         .await
         .unwrap();
         let command_id = Uuid::now_v7();
+        let ordinal = sqlx::query_scalar::<_, i32>(
+            "SELECT COALESCE(MAX(ordinal), -1) + 1 FROM agent_commands WHERE task_id = $1",
+        )
+        .bind(self.task_id.as_uuid())
+        .fetch_one(self.store.pool())
+        .await
+        .unwrap();
+        let runtime_key = format!("context-{}", Uuid::now_v7().simple());
         sqlx::query(
             "INSERT INTO agent_commands \
              (id, task_id, transition_id, ordinal, schema_version, runtime_key, command_kind, \
               payload, payload_digest) \
-             VALUES ($1, $2, $3, 1, 1, 'context-2', 'request_context', $4, $5)",
+             VALUES ($1, $2, $3, $4, 1, $5, 'request_context', $6, $7)",
         )
         .bind(command_id)
         .bind(self.task_id.as_uuid())
         .bind(original.get::<Uuid, _>("transition_id"))
+        .bind(ordinal)
+        .bind(runtime_key)
         .bind(original.get::<Value, _>("payload"))
         .bind(original.get::<String, _>("payload_digest"))
         .execute(self.store.pool())
@@ -211,9 +233,206 @@ impl ContextFixture {
         .unwrap();
         AgentCommandId::new(command_id)
     }
+
+    /// Creates a second, fully valid immutable reservation/artifact pair for
+    /// the same task without creating its result-dispatch row. This lets the
+    /// migration test exercise the composite foreign key before either of the
+    /// dispatch table's single-pair uniqueness constraints can fire.
+    async fn cloned_context_pair(&self) -> (AgentCommandId, Uuid, Uuid) {
+        let command_id = self.another_pending_context_command().await;
+        let reservation_id = Uuid::now_v7();
+        let source_reservation = sqlx::query_scalar::<_, Uuid>(
+            "SELECT id FROM context_command_reservations WHERE task_id = $1 AND command_id = $2",
+        )
+        .bind(self.task_id.as_uuid())
+        .bind(self.command_id.as_uuid())
+        .fetch_one(self.store.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO context_command_reservations \
+             (id, task_id, command_id, connector_id, configuration_version, configuration_digest, \
+              context_role_id, evidence_type, request_context_digest, context_definition_digest, \
+              subject_schema_digest, artifact_schema_digest, expected_task_revision, \
+              expected_command_revision) \
+             SELECT $1, task_id, $2, connector_id, configuration_version, configuration_digest, \
+                    context_role_id, evidence_type, request_context_digest, context_definition_digest, \
+                    subject_schema_digest, artifact_schema_digest, expected_task_revision, \
+                    expected_command_revision \
+             FROM context_command_reservations WHERE id = $3",
+        )
+        .bind(reservation_id)
+        .bind(command_id.as_uuid())
+        .bind(source_reservation)
+        .execute(self.store.pool())
+        .await
+        .unwrap();
+
+        let artifact_id = Uuid::now_v7();
+        sqlx::query(
+            "INSERT INTO context_artifacts \
+             (id, task_id, command_id, connector_id, configuration_version, context_role_id, \
+              evidence_type, context_definition_digest, request_context_digest, \
+              resolution_request_digest, artifact_digest, owner_principal, classification, \
+              artifact_schema, artifact_schema_digest, metadata, metadata_digest, expires_at, \
+              source_digest, derived_digest, complete_digest, storage_reference) \
+             SELECT $1, task_id, $2, connector_id, configuration_version, context_role_id, \
+                    evidence_type, context_definition_digest, request_context_digest, \
+                    resolution_request_digest, artifact_digest, owner_principal, classification, \
+                    artifact_schema, artifact_schema_digest, metadata, metadata_digest, expires_at, \
+                    source_digest, derived_digest, complete_digest, storage_reference \
+             FROM context_artifacts WHERE task_id = $3 AND command_id = $4",
+        )
+        .bind(artifact_id)
+        .bind(command_id.as_uuid())
+        .bind(self.task_id.as_uuid())
+        .bind(self.command_id.as_uuid())
+        .execute(self.store.pool())
+        .await
+        .unwrap();
+        (command_id, reservation_id, artifact_id)
+    }
+
+    async fn start_additional_context_task(
+        &self,
+    ) -> (kiteframe::UserTaskId, Result<(), kiteframe::StoreError>) {
+        let task = self
+            .store
+            .submit_user_task(
+                &self.owner,
+                kiteframe::SubmitUserTask {
+                    session_id: self.session_id.clone(),
+                    agent: self.agent.clone(),
+                    target: TaskTarget::GithubPullRequest {
+                        repository: "acme/widgets".to_owned(),
+                        number: 142,
+                    },
+                    preferences: TaskPreferences { harness_role: None },
+                    goal: GoalContract {
+                        version: 1,
+                        objective: "Keep the pull request mergeable".to_owned(),
+                        success: vec![SuccessCriterion {
+                            id: "reviewed".to_owned(),
+                            statement: "The required review is available".to_owned(),
+                            evidence: self.evidence_type.clone(),
+                        }],
+                        constraints: vec![],
+                        blocked_when: vec![],
+                    },
+                    idempotency_key: IdempotencyKey::new(format!("task-{}", Uuid::now_v7()))
+                        .unwrap(),
+                },
+            )
+            .await
+            .unwrap();
+        let kernel = AgentKernel::with_test_runtime(
+            self.store.clone(),
+            Arc::new(ContextRequestRuntime {
+                evidence_type: self.evidence_type.clone(),
+            }),
+            Arc::new(TaskOwnerAuthorizer::new(self.store.clone())),
+        );
+        let started = kernel
+            .start_agent(
+                &self.owner,
+                StartAgent {
+                    session_id: self.session_id.clone(),
+                    task_id: task.id.clone(),
+                    expected_task_revision: 0,
+                    expected_goal_revision: 0,
+                    idempotency_key: IdempotencyKey::new(format!("start-{}", Uuid::now_v7()))
+                        .unwrap(),
+                },
+            )
+            .await
+            .map(|_| ());
+        (task.id, started)
+    }
+
+    async fn start_approval_then_context_task(
+        &self,
+    ) -> (
+        Arc<AgentKernel>,
+        kiteframe::UserTaskId,
+        kiteframe::AgentCommandView,
+    ) {
+        let task = self
+            .store
+            .submit_user_task(
+                &self.owner,
+                kiteframe::SubmitUserTask {
+                    session_id: self.session_id.clone(),
+                    agent: self.agent.clone(),
+                    target: TaskTarget::GithubPullRequest {
+                        repository: "acme/widgets".to_owned(),
+                        number: 142,
+                    },
+                    preferences: TaskPreferences { harness_role: None },
+                    goal: GoalContract {
+                        version: 1,
+                        objective: "Keep the pull request mergeable".to_owned(),
+                        success: vec![SuccessCriterion {
+                            id: "reviewed".to_owned(),
+                            statement: "The required review is available".to_owned(),
+                            evidence: self.evidence_type.clone(),
+                        }],
+                        constraints: vec![],
+                        blocked_when: vec![],
+                    },
+                    idempotency_key: IdempotencyKey::new(format!("task-{}", Uuid::now_v7()))
+                        .unwrap(),
+                },
+            )
+            .await
+            .unwrap();
+        let kernel = Arc::new(AgentKernel::with_test_runtime(
+            self.store.clone(),
+            Arc::new(ApprovalThenContextRuntime {
+                evidence_type: self.evidence_type.clone(),
+            }),
+            Arc::new(TaskOwnerAuthorizer::new(self.store.clone())),
+        ));
+        kernel
+            .start_agent(
+                &self.owner,
+                StartAgent {
+                    session_id: self.session_id.clone(),
+                    task_id: task.id.clone(),
+                    expected_task_revision: 0,
+                    expected_goal_revision: 0,
+                    idempotency_key: IdempotencyKey::new(format!("start-{}", Uuid::now_v7()))
+                        .unwrap(),
+                },
+            )
+            .await
+            .unwrap();
+        let command = self
+            .store
+            .dispatchable_agent_commands_for_task(&task.id, 64)
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap();
+        let claimed = self
+            .store
+            .claim_agent_command(ClaimAgentCommand {
+                session_id: self.session_id.clone(),
+                task_id: task.id.clone(),
+                command_id: command.id,
+                expected_command_revision: command.revision,
+                claimant: "context-test".to_owned(),
+                idempotency_key: IdempotencyKey::new(format!("claim-{}", Uuid::now_v7())).unwrap(),
+            })
+            .await
+            .unwrap();
+        (kernel, task.id, claimed)
+    }
 }
 
-struct ContextRequestRuntime;
+struct ContextRequestRuntime {
+    evidence_type: String,
+}
 
 impl AgentRuntime for ContextRequestRuntime {
     fn validate_agent(&self, _definition: &CompiledDefinition) -> Result<(), AgentRuntimeError> {
@@ -234,7 +453,7 @@ impl AgentRuntime for ContextRequestRuntime {
                 schema_version: 1,
                 key: RuntimeCommandKey::new("context-1")?,
                 payload: KernelCommandPayload::RequestContext(RequestContext {
-                    evidence_type: "review.thread.v1".to_owned(),
+                    evidence_type: self.evidence_type.clone(),
                     subject: json!({"repository": "acme/widgets", "pullRequest": 142}),
                 }),
             }],
@@ -244,6 +463,130 @@ impl AgentRuntime for ContextRequestRuntime {
     fn handle(&self, _input: RuntimeHandle<'_>) -> Result<RuntimeTransition, AgentRuntimeError> {
         unreachable!("context resolution does not advance the runtime in Ticket 6")
     }
+}
+
+struct ApprovalThenContextRuntime {
+    evidence_type: String,
+}
+
+impl AgentRuntime for ApprovalThenContextRuntime {
+    fn validate_agent(&self, _definition: &CompiledDefinition) -> Result<(), AgentRuntimeError> {
+        Ok(())
+    }
+
+    fn start(&self, input: RuntimeStart<'_>) -> Result<RuntimeTransition, AgentRuntimeError> {
+        let command_key = RuntimeCommandKey::new("r1-f0-approval")?;
+        Ok(RuntimeTransition {
+            idempotency_key: "approval-then-context-start".to_owned(),
+            expected_task_revision: input.execution.task_revision,
+            expected_goal_revision: input.execution.goal_revision,
+            snapshot: context_runtime_snapshot(
+                RuntimeDisposition::Running,
+                KiteFrameState::WaitingForApproval {
+                    command_key: command_key.clone(),
+                    binding: "approved".to_owned(),
+                    answer_type: kiteframe::dsl::CompiledType::String,
+                },
+            )?,
+            commands: vec![KernelCommand {
+                schema_version: 1,
+                key: command_key,
+                payload: KernelCommandPayload::RequestApproval(RequestApproval {
+                    question: "Continue?".to_owned(),
+                    answer_schema: ClosedSchema::string(),
+                }),
+            }],
+        })
+    }
+
+    fn handle(&self, input: RuntimeHandle<'_>) -> Result<RuntimeTransition, AgentRuntimeError> {
+        let event_id = match input.event {
+            RuntimeEvent::ApprovalResult { event_id, .. }
+            | RuntimeEvent::PrincipalResumed { event_id } => event_id,
+            RuntimeEvent::ContextResolved { event_id, .. } => {
+                let command_key = RuntimeCommandKey::new("r3-f0-approval")?;
+                return Ok(RuntimeTransition {
+                    idempotency_key: format!("event:{event_id}"),
+                    expected_task_revision: input.execution.task_revision,
+                    expected_goal_revision: input.execution.goal_revision,
+                    snapshot: context_runtime_snapshot(
+                        RuntimeDisposition::Running,
+                        KiteFrameState::WaitingForApproval {
+                            command_key: command_key.clone(),
+                            binding: "approved".to_owned(),
+                            answer_type: kiteframe::dsl::CompiledType::String,
+                        },
+                    )?,
+                    commands: vec![KernelCommand {
+                        schema_version: 1,
+                        key: command_key,
+                        payload: KernelCommandPayload::RequestApproval(RequestApproval {
+                            question: "Context received.".to_owned(),
+                            answer_schema: ClosedSchema::string(),
+                        }),
+                    }],
+                });
+            }
+            _ => {
+                return Err(AgentRuntimeError::InvalidTransition(
+                    "approval runtime only accepts approval results or resumes".to_owned(),
+                ));
+            }
+        };
+        let command_key = RuntimeCommandKey::new("r2-f0-context")?;
+        Ok(RuntimeTransition {
+            idempotency_key: format!("event:{event_id}"),
+            expected_task_revision: input.execution.task_revision,
+            expected_goal_revision: input.execution.goal_revision,
+            snapshot: context_runtime_snapshot(
+                RuntimeDisposition::Running,
+                KiteFrameState::WaitingForContext {
+                    command_key: command_key.clone(),
+                },
+            )?,
+            commands: vec![KernelCommand {
+                schema_version: 1,
+                key: command_key,
+                payload: KernelCommandPayload::RequestContext(RequestContext {
+                    evidence_type: self.evidence_type.clone(),
+                    subject: json!({"repository": "acme/widgets", "pullRequest": 142}),
+                }),
+            }],
+        })
+    }
+}
+
+fn context_runtime_snapshot(
+    disposition: RuntimeDisposition,
+    state: KiteFrameState,
+) -> Result<RuntimeStateSnapshot, AgentRuntimeError> {
+    RuntimeStateSnapshot::new(
+        disposition,
+        serde_json::to_value(KiteRuntimeState {
+            definition_hash: "sha256:context-test".to_owned(),
+            root_frame_id: KiteFrameId::new(0),
+            next_frame_id: 1,
+            next_history_sequence: 0,
+            steps_consumed: 0,
+            frames: BTreeMap::from([(
+                KiteFrameId::new(0),
+                KiteFrameSnapshot {
+                    id: KiteFrameId::new(0),
+                    parent_id: None,
+                    parent_binding: None,
+                    branch_index: 0,
+                    task_name: "inspect".to_owned(),
+                    bindings: BTreeMap::new(),
+                    outcome: None,
+                    statement_index: 0,
+                    history: Vec::new(),
+                    state,
+                },
+            )]),
+        })
+        .map_err(|error| AgentRuntimeError::InvalidState(error.to_string()))?,
+        &RuntimeCeilings::default(),
+    )
 }
 
 #[test]
@@ -282,6 +625,770 @@ fn context_artifact_migration_persists_only_immutable_metadata() {
     }
 }
 
+#[test]
+fn context_command_reservations_migration_pins_immutable_receipt_identity() {
+    let migration = std::fs::read_to_string("migrations/0024_context_command_reservations.sql")
+        .expect("context command reservation migration exists");
+    for required in [
+        "CREATE TABLE context_command_reservations",
+        "id UUID PRIMARY KEY",
+        "UNIQUE (task_id, command_id)",
+        "connector_id TEXT NOT NULL",
+        "configuration_version BIGINT NOT NULL",
+        "context_role_id TEXT NOT NULL",
+        "evidence_type TEXT NOT NULL",
+        "request_context_digest TEXT NOT NULL",
+        "context_definition_digest TEXT NOT NULL",
+        "subject_schema_digest TEXT NOT NULL",
+        "artifact_schema_digest TEXT NOT NULL",
+        "expected_task_revision BIGINT NOT NULL",
+        "expected_command_revision BIGINT NOT NULL",
+        "FOREIGN KEY (task_id, command_id) REFERENCES agent_commands(task_id, id)",
+        "reject_context_command_reservation_mutation",
+        "BEFORE UPDATE OR DELETE ON context_command_reservations",
+    ] {
+        assert!(
+            migration.contains(required),
+            "missing context reservation guard: {required}"
+        );
+    }
+    for forbidden in ["subject JSONB", "credential", "secret", "storage_reference"] {
+        assert!(
+            !migration.contains(forbidden),
+            "context reservations must not retain {forbidden}"
+        );
+    }
+}
+
+#[test]
+fn context_result_dispatch_migration_reserves_one_immutable_artifact_handoff() {
+    let migration = std::fs::read_to_string("migrations/0026_context_result_reservations.sql")
+        .expect("context result dispatch migration exists");
+    for required in [
+        "CREATE TABLE context_result_dispatches",
+        "reservation_id UUID NOT NULL",
+        "artifact_id UUID NOT NULL",
+        "expected_task_revision BIGINT NOT NULL",
+        "expected_command_revision BIGINT NOT NULL",
+        "state TEXT NOT NULL DEFAULT 'reserved'",
+        "context_result_dispatches_state_timestamps",
+        "state = 'reserved' AND completed_at IS NULL AND late_at IS NULL",
+        "enforce_context_result_dispatch_insert_reserved",
+        "BEFORE INSERT ON context_result_dispatches",
+        "UNIQUE (artifact_id)",
+        "UNIQUE (task_id, command_id)",
+        "FOREIGN KEY (reservation_id, task_id, command_id)",
+        "REFERENCES context_command_reservations(id, task_id, command_id)",
+        "FOREIGN KEY (artifact_id, task_id, command_id)",
+        "REFERENCES context_artifacts(id, task_id, command_id)",
+        "reject_context_result_dispatch_mutation",
+        "context result dispatch state transition is invalid",
+    ] {
+        assert!(
+            migration.contains(required),
+            "missing context result guard: {required}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn context_receipt_commits_one_reserved_dispatch_and_rejects_cross_pairing() {
+    let Some(first) = ContextFixture::pending().await else {
+        eprintln!("SKIP context-result dispatch: DATABASE_URL is not set");
+        return;
+    };
+    let artifact = first
+        .store
+        .resolve_context(&first.connector, &first.request("context-result-reserved"))
+        .await
+        .unwrap();
+    let dispatch = sqlx::query(
+        "SELECT reservation_id, artifact_id, task_id, command_id, expected_task_revision, \
+                expected_command_revision, state \
+         FROM context_result_dispatches WHERE artifact_id = $1",
+    )
+    .bind(artifact.artifact_id)
+    .fetch_one(first.store.pool())
+    .await
+    .expect("receipt commits its reserved dispatch with the artifact");
+    assert_eq!(dispatch.get::<Uuid, _>("artifact_id"), artifact.artifact_id);
+    assert_eq!(dispatch.get::<String, _>("state"), "reserved");
+    assert_eq!(dispatch.get::<i64, _>("expected_task_revision"), 1);
+    assert_eq!(dispatch.get::<i64, _>("expected_command_revision"), 0);
+
+    let (first_command, first_reservation, _) = first.cloned_context_pair().await;
+    let (_, terminal_reservation, terminal_artifact) = first.cloned_context_pair().await;
+    let malformed_terminal_id = Uuid::now_v7();
+    let malformed_terminal = sqlx::query(
+        "INSERT INTO context_result_dispatches \
+         (id, reservation_id, artifact_id, task_id, command_id, expected_task_revision, \
+          expected_command_revision, state, completed_at) \
+         SELECT $1, $2, $3, task_id, command_id, expected_task_revision, \
+                expected_command_revision, 'completed', CURRENT_TIMESTAMP \
+         FROM context_command_reservations WHERE id = $2",
+    )
+    .bind(malformed_terminal_id)
+    .bind(terminal_reservation)
+    .bind(terminal_artifact)
+    .execute(first.store.pool())
+    .await
+    .expect_err("a result dispatch must be born reserved with no terminal timestamp");
+    assert_eq!(
+        malformed_terminal
+            .as_database_error()
+            .unwrap()
+            .code()
+            .as_deref(),
+        Some("55000")
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM context_result_dispatches WHERE id = $1",
+        )
+        .bind(malformed_terminal_id)
+        .fetch_one(first.store.pool())
+        .await
+        .unwrap(),
+        0
+    );
+    let Some(second) = ContextFixture::pending().await else {
+        unreachable!("configured database remains available");
+    };
+    second
+        .store
+        .resolve_context(
+            &second.connector,
+            &second.request("context-result-second-pair"),
+        )
+        .await
+        .unwrap();
+    let (_, _, second_artifact) = second.cloned_context_pair().await;
+    let attempted_dispatch = Uuid::now_v7();
+    let cross_pair = sqlx::query(
+        "INSERT INTO context_result_dispatches \
+         (id, reservation_id, artifact_id, task_id, command_id, expected_task_revision, \
+          expected_command_revision) \
+         VALUES ($1, $2, $3, $4, $5, 1, 0)",
+    )
+    .bind(attempted_dispatch)
+    .bind(first_reservation)
+    .bind(second_artifact)
+    .bind(first.task_id.as_uuid())
+    .bind(first_command.as_uuid())
+    .execute(first.store.pool())
+    .await
+    .expect_err("dispatch cannot combine a reservation and artifact from different commands");
+    assert_eq!(
+        cross_pair.as_database_error().unwrap().code().as_deref(),
+        Some("23503")
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM context_result_dispatches WHERE id = $1",
+        )
+        .bind(attempted_dispatch)
+        .fetch_one(first.store.pool())
+        .await
+        .unwrap(),
+        0
+    );
+
+    let illegal = sqlx::query(
+        "UPDATE context_result_dispatches SET state = 'reserved' WHERE artifact_id = $1",
+    )
+    .bind(artifact.artifact_id)
+    .execute(first.store.pool())
+    .await
+    .expect_err("reserved dispatch cannot make a no-op or arbitrary state mutation");
+    assert_eq!(
+        illegal.as_database_error().unwrap().code().as_deref(),
+        Some("55000")
+    );
+}
+
+#[tokio::test]
+async fn context_result_dispatch_advances_the_pinned_context_command_and_replays_after_completion()
+{
+    let Some(fixture) = ContextFixture::pending().await else {
+        eprintln!("SKIP context-result kernel dispatch: DATABASE_URL is not set");
+        return;
+    };
+    let (kernel, task_id, approval) = fixture.start_approval_then_context_task().await;
+    kernel
+        .complete_command(
+            &fixture.owner,
+            CompleteAgentCommand {
+                session_id: fixture.session_id.clone(),
+                task_id: task_id.clone(),
+                command_id: approval.id.clone(),
+                expected_command_revision: approval.revision,
+                idempotency_key: IdempotencyKey::new("open-context-result-dispatch").unwrap(),
+                event: RuntimeEvent::ApprovalResult {
+                    event_id: "open-context-result".to_owned(),
+                    command_key: approval.key,
+                    answer: json!("yes"),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let command_id = AgentCommandId::new(
+        sqlx::query_scalar(
+            "SELECT id FROM agent_commands WHERE task_id = $1 AND runtime_key = 'r2-f0-context'",
+        )
+        .bind(task_id.as_uuid())
+        .fetch_one(fixture.store.pool())
+        .await
+        .unwrap(),
+    );
+    let mut request = fixture.request("complete-context-result-dispatch");
+    request.task_id = task_id.clone();
+    request.command_id = command_id;
+    let artifact = fixture
+        .store
+        .resolve_context(&fixture.connector, &request)
+        .await
+        .unwrap();
+    let after_claim_fault = Arc::new(ContextResultDispatcherTestFault::new(
+        ContextResultDispatcherTestFaultPoint::AfterClaim,
+    ));
+    assert!(
+        ContextResultDispatcher::new(kernel.clone())
+            .with_test_fault(after_claim_fault)
+            .dispatch_artifact(artifact.artifact_id)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT state FROM agent_commands WHERE id = $1")
+            .bind(request.command_id.as_uuid())
+            .fetch_one(fixture.store.pool())
+            .await
+            .unwrap(),
+        "claimed"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "SELECT state FROM context_result_dispatches WHERE artifact_id = $1",
+        )
+        .bind(artifact.artifact_id)
+        .fetch_one(fixture.store.pool())
+        .await
+        .unwrap(),
+        "reserved"
+    );
+    let dispatcher = ContextResultDispatcher::new(kernel);
+    let recovery = dispatcher.clone();
+    let direct = dispatcher.clone();
+    let (recovered, dispatched) = tokio::join!(
+        recovery.recover_for_task(&task_id, 1),
+        direct.dispatch_artifact(artifact.artifact_id),
+    );
+    assert!(recovered.unwrap().resumed <= 1);
+    dispatched.unwrap();
+    dispatcher
+        .dispatch_artifact(artifact.artifact_id)
+        .await
+        .unwrap();
+
+    let execution = fixture
+        .store
+        .get_agent_execution(fixture.session_id.clone(), task_id.clone())
+        .await
+        .unwrap();
+    assert_eq!(execution.task_revision, 3);
+    assert_eq!(
+        execution.operational_status,
+        kiteframe::OperationalStatus::WaitingForApproval
+    );
+    let state = sqlx::query_scalar::<_, String>(
+        "SELECT state FROM context_result_dispatches WHERE artifact_id = $1",
+    )
+    .bind(artifact.artifact_id)
+    .fetch_one(fixture.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(state, "completed");
+}
+
+#[tokio::test]
+async fn receipt_commit_recovers_once_with_a_fresh_store_kernel_and_dispatcher() {
+    let Some(fixture) = ContextFixture::pending().await else {
+        eprintln!("SKIP context-result receipt recovery: DATABASE_URL is not set");
+        return;
+    };
+    let (kernel, task_id, approval) = fixture.start_approval_then_context_task().await;
+    kernel
+        .complete_command(
+            &fixture.owner,
+            CompleteAgentCommand {
+                session_id: fixture.session_id.clone(),
+                task_id: task_id.clone(),
+                command_id: approval.id.clone(),
+                expected_command_revision: approval.revision,
+                idempotency_key: IdempotencyKey::new("open-context-receipt-recovery").unwrap(),
+                event: RuntimeEvent::ApprovalResult {
+                    event_id: "open-context-receipt-recovery".to_owned(),
+                    command_key: approval.key,
+                    answer: json!("yes"),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let command_id = AgentCommandId::new(
+        sqlx::query_scalar(
+            "SELECT id FROM agent_commands WHERE task_id = $1 AND runtime_key = 'r2-f0-context'",
+        )
+        .bind(task_id.as_uuid())
+        .fetch_one(fixture.store.pool())
+        .await
+        .unwrap(),
+    );
+    let mut request = fixture.request("receipt-commit-recovery");
+    request.task_id = task_id.clone();
+    request.command_id = command_id.clone();
+    let artifact = fixture
+        .store
+        .resolve_context(&fixture.connector, &request)
+        .await
+        .unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "SELECT state FROM context_result_dispatches WHERE artifact_id = $1",
+        )
+        .bind(artifact.artifact_id)
+        .fetch_one(fixture.store.pool())
+        .await
+        .unwrap(),
+        "reserved"
+    );
+    let database_url = std::env::var("DATABASE_URL").unwrap();
+    let reopened_store = Arc::new(PostgresStore::connect(&database_url).await.unwrap());
+    let reopened_kernel = Arc::new(AgentKernel::with_test_runtime(
+        reopened_store.clone(),
+        Arc::new(ApprovalThenContextRuntime {
+            evidence_type: fixture.evidence_type.clone(),
+        }),
+        Arc::new(TaskOwnerAuthorizer::new(reopened_store.clone())),
+    ));
+    let dispatcher = ContextResultDispatcher::new(reopened_kernel);
+    assert_eq!(
+        dispatcher
+            .recover_for_task(&task_id, 1)
+            .await
+            .unwrap()
+            .resumed,
+        1
+    );
+    assert_eq!(
+        dispatcher
+            .recover_for_task(&task_id, 1)
+            .await
+            .unwrap()
+            .resumed,
+        0
+    );
+
+    let command = sqlx::query(
+        "SELECT state, revision, completion_idempotency_key FROM agent_commands WHERE id = $1",
+    )
+    .bind(command_id.as_uuid())
+    .fetch_one(reopened_store.pool())
+    .await
+    .unwrap();
+    assert_eq!(command.get::<String, _>("state"), "completed");
+    assert_eq!(command.get::<i64, _>("revision"), 2);
+    assert_eq!(
+        command.get::<Option<String>, _>("completion_idempotency_key"),
+        Some(format!("context-result:{}", artifact.artifact_id))
+    );
+    let execution = reopened_store
+        .get_agent_execution(fixture.session_id.clone(), task_id)
+        .await
+        .unwrap();
+    assert_eq!(execution.task_revision, 3);
+    assert_eq!(
+        execution.operational_status,
+        kiteframe::OperationalStatus::WaitingForApproval
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM context_artifacts WHERE id = $1",)
+            .bind(artifact.artifact_id)
+            .fetch_one(reopened_store.pool())
+            .await
+            .unwrap(),
+        1,
+        "recovery consumes the receipt and never replays the connector"
+    );
+}
+
+#[tokio::test]
+async fn cancelled_context_result_is_audited_late_without_advancing_the_task() {
+    let Some(fixture) = ContextFixture::pending().await else {
+        eprintln!("SKIP context-result late audit: DATABASE_URL is not set");
+        return;
+    };
+    let artifact = fixture
+        .store
+        .resolve_context(&fixture.connector, &fixture.request("late-context-result"))
+        .await
+        .unwrap();
+    let kernel = Arc::new(AgentKernel::with_test_runtime(
+        fixture.store.clone(),
+        Arc::new(ContextRequestRuntime {
+            evidence_type: fixture.evidence_type.clone(),
+        }),
+        Arc::new(TaskOwnerAuthorizer::new(fixture.store.clone())),
+    ));
+    let cancelled = kernel
+        .cancel_task(
+            &fixture.owner,
+            CancelUserTask {
+                session_id: fixture.session_id.clone(),
+                task_id: fixture.task_id.clone(),
+                expected_task_revision: 1,
+                expected_goal_revision: 0,
+                reason: Some("operator cancellation wins".to_owned()),
+                idempotency_key: IdempotencyKey::new("cancel-late-context-result").unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+    ContextResultDispatcher::new(kernel)
+        .dispatch_artifact(artifact.artifact_id)
+        .await
+        .unwrap();
+    let state = sqlx::query_scalar::<_, String>(
+        "SELECT state FROM context_result_dispatches WHERE artifact_id = $1",
+    )
+    .bind(artifact.artifact_id)
+    .fetch_one(fixture.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(state, "late");
+    let execution = fixture
+        .store
+        .get_agent_execution(fixture.session_id.clone(), fixture.task_id.clone())
+        .await
+        .unwrap();
+    assert_eq!(execution.task_revision, cancelled.task_revision);
+    assert_eq!(execution.lifecycle, kiteframe::TaskLifecycle::Cancelled);
+}
+
+#[tokio::test]
+async fn request_context_start_pins_one_immutable_context_reservation() {
+    let Some(fixture) = ContextFixture::pending().await else {
+        eprintln!("SKIP context reservation start: DATABASE_URL is not set");
+        return;
+    };
+
+    let reservation = sqlx::query(
+        "SELECT id, connector_id, configuration_version, context_role_id, evidence_type, \
+                request_context_digest, expected_task_revision, expected_command_revision \
+         FROM context_command_reservations WHERE task_id = $1 AND command_id = $2",
+    )
+    .bind(fixture.task_id.as_uuid())
+    .bind(fixture.command_id.as_uuid())
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("RequestContext creation has one pinned reservation");
+    assert_eq!(
+        reservation.get::<String, _>("connector_id"),
+        fixture.connector_id.as_str()
+    );
+    assert_eq!(reservation.get::<i64, _>("configuration_version"), 1);
+    assert_eq!(
+        reservation.get::<String, _>("context_role_id"),
+        "review-context"
+    );
+    assert_eq!(
+        reservation.get::<String, _>("evidence_type"),
+        fixture.evidence_type
+    );
+    assert_eq!(reservation.get::<i64, _>("expected_task_revision"), 1);
+    assert_eq!(reservation.get::<i64, _>("expected_command_revision"), 0);
+    assert_eq!(
+        reservation.get::<String, _>("request_context_digest"),
+        canonical_sha256(&json!({
+            "evidenceType": fixture.evidence_type,
+            "subject": {"repository": "acme/widgets", "pullRequest": 142}
+        }))
+        .unwrap()
+    );
+    let mutation = sqlx::query(
+        "UPDATE context_command_reservations SET evidence_type = 'changed.v1' WHERE id = $1",
+    )
+    .bind(reservation.get::<Uuid, _>("id"))
+    .execute(fixture.store.pool())
+    .await
+    .expect_err("context reservations are immutable");
+    assert_eq!(
+        mutation.as_database_error().unwrap().code().as_deref(),
+        Some("55000")
+    );
+}
+
+#[tokio::test]
+async fn context_receipts_use_the_creation_time_reservation_after_configuration_drift() {
+    let Some(fixture) = ContextFixture::pending().await else {
+        eprintln!("SKIP context reservation receipt: DATABASE_URL is not set");
+        return;
+    };
+    let mut reregistered =
+        context_registration(fixture.connector_id.clone(), &fixture.evidence_type);
+    reregistered.idempotency_key = IdempotencyKey::new("register-context-role-v2").unwrap();
+    assert_eq!(
+        fixture
+            .store
+            .register_connector_configuration(&fixture.connector, &reregistered)
+            .await
+            .unwrap()
+            .version,
+        2
+    );
+
+    let mut drifted_resolution = fixture.request("context-reservation-drift-resolution");
+    drifted_resolution.configuration_version = 2;
+    assert!(matches!(
+        fixture
+            .store
+            .resolve_context(&fixture.connector, &drifted_resolution)
+            .await,
+        Err(kiteframe::StoreError::AgentTransitionInvalid(message))
+            if message == "context receipt does not match the pinned reservation"
+    ));
+    let mut drifted_unavailable = fixture.unavailable("context-reservation-drift-unavailable", 30);
+    drifted_unavailable.configuration_version = 2;
+    assert!(matches!(
+        fixture
+            .store
+            .record_context_plugin_unavailable(&fixture.connector, &drifted_unavailable)
+            .await,
+        Err(kiteframe::StoreError::AgentTransitionInvalid(message))
+            if message == "context receipt does not match the pinned reservation"
+    ));
+
+    let exact = fixture.request("context-reservation-exact");
+    let first = fixture
+        .store
+        .resolve_context(&fixture.connector, &exact)
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture
+            .store
+            .resolve_context(&fixture.connector, &exact)
+            .await
+            .unwrap(),
+        first
+    );
+}
+
+#[tokio::test]
+async fn zero_or_ambiguous_current_context_definitions_roll_back_request_context_creation() {
+    let Some(zero_fixture) = ContextFixture::pending().await else {
+        eprintln!("SKIP context reservation selection: DATABASE_URL is not set");
+        return;
+    };
+    let mut no_longer_applicable = context_registration(
+        zero_fixture.connector_id.clone(),
+        &format!("unrelated.x{}.v1", Uuid::now_v7().simple()),
+    );
+    no_longer_applicable.idempotency_key =
+        IdempotencyKey::new("register-context-role-no-match").unwrap();
+    assert_eq!(
+        zero_fixture
+            .store
+            .register_connector_configuration(&zero_fixture.connector, &no_longer_applicable)
+            .await
+            .unwrap()
+            .version,
+        2
+    );
+    let (zero_task, zero_start) = zero_fixture.start_additional_context_task().await;
+    assert!(matches!(
+        zero_start,
+        Err(kiteframe::StoreError::AgentTransitionInvalid(message))
+            if message == "RequestContext must resolve to exactly one current applicable Context definition"
+    ));
+    assert_no_context_command_or_reservation(&zero_fixture, &zero_task).await;
+
+    let Some(ambiguous_fixture) = ContextFixture::pending().await else {
+        unreachable!("configured database remains available");
+    };
+    let second_connector =
+        ConnectorId::new(format!("review-context-{}", Uuid::now_v7().simple())).unwrap();
+    let second_principal =
+        PrincipalId::new(format!("context-connector-{}", Uuid::now_v7())).unwrap();
+    ambiguous_fixture
+        .store
+        .register_connector_configuration(
+            &second_principal,
+            &context_registration(second_connector, &ambiguous_fixture.evidence_type),
+        )
+        .await
+        .unwrap();
+    let (ambiguous_task, ambiguous_start) = ambiguous_fixture.start_additional_context_task().await;
+    assert!(matches!(
+        ambiguous_start,
+        Err(kiteframe::StoreError::AgentTransitionInvalid(message))
+            if message == "RequestContext must resolve to exactly one current applicable Context definition"
+    ));
+    assert_no_context_command_or_reservation(&ambiguous_fixture, &ambiguous_task).await;
+}
+
+#[tokio::test]
+async fn completion_created_request_context_is_reserved_in_its_transition() {
+    let Some(fixture) = ContextFixture::pending().await else {
+        eprintln!("SKIP context reservation completion: DATABASE_URL is not set");
+        return;
+    };
+    let (kernel, task_id, approval) = fixture.start_approval_then_context_task().await;
+    kernel
+        .complete_command(
+            &fixture.owner,
+            CompleteAgentCommand {
+                session_id: fixture.session_id.clone(),
+                task_id: task_id.clone(),
+                command_id: approval.id.clone(),
+                expected_command_revision: approval.revision,
+                idempotency_key: IdempotencyKey::new("complete-approval-then-context").unwrap(),
+                event: RuntimeEvent::ApprovalResult {
+                    event_id: "approval-result".to_owned(),
+                    command_key: approval.key,
+                    answer: json!("yes"),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let row = sqlx::query(
+        "SELECT reservations.expected_task_revision, reservations.expected_command_revision \
+         FROM context_command_reservations AS reservations \
+         JOIN agent_commands AS commands \
+           ON commands.task_id = reservations.task_id AND commands.id = reservations.command_id \
+         WHERE reservations.task_id = $1 AND commands.runtime_key = 'r2-f0-context'",
+    )
+    .bind(task_id.as_uuid())
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("completion-created RequestContext has a reservation");
+    assert_eq!(row.get::<i64, _>("expected_task_revision"), 2);
+    assert_eq!(row.get::<i64, _>("expected_command_revision"), 0);
+}
+
+#[tokio::test]
+async fn blocked_resume_created_request_context_is_reserved_in_its_transition() {
+    let Some(fixture) = ContextFixture::pending().await else {
+        eprintln!("SKIP context reservation blocked resume: DATABASE_URL is not set");
+        return;
+    };
+    let (kernel, task_id, approval) = fixture.start_approval_then_context_task().await;
+    let blocker_id = Uuid::now_v7();
+    sqlx::query(
+        "INSERT INTO goal_blockers \
+         (id, task_id, blocked_when_index, reason_code, explanation, evidence_ids, \
+          unlock_conditions, goal_revision) \
+         VALUES ($1, $2, 0, 'context_wait', 'fixture setup', '[]'::jsonb, '[]'::jsonb, 1)",
+    )
+    .bind(blocker_id)
+    .bind(task_id.as_uuid())
+    .execute(fixture.store.pool())
+    .await
+    .unwrap();
+    sqlx::query(
+        "UPDATE goal_states SET phase = 'blocked', revision = 1, current_blocker_id = $1 \
+         WHERE task_id = $2",
+    )
+    .bind(blocker_id)
+    .bind(task_id.as_uuid())
+    .execute(fixture.store.pool())
+    .await
+    .unwrap();
+    sqlx::query("UPDATE agent_commands SET state = 'cancelled' WHERE id = $1")
+        .bind(approval.id.as_uuid())
+        .execute(fixture.store.pool())
+        .await
+        .unwrap();
+    let blocked_snapshot = context_runtime_snapshot(
+        RuntimeDisposition::Blocked,
+        KiteFrameState::Returned {
+            result: json!({"blocked": true}),
+        },
+    )
+    .unwrap();
+    let blocked_bytes = blocked_snapshot
+        .canonical_bytes(&RuntimeCeilings::default())
+        .unwrap();
+    sqlx::query(
+        "UPDATE agent_runtime_snapshots SET disposition = 'blocked', payload = $1, \
+                ceiling_bytes = $2, canonical_bytes = $3, snapshot_digest = $4 \
+         WHERE task_id = $5",
+    )
+    .bind(&blocked_snapshot.payload)
+    .bind(i32::try_from(blocked_snapshot.ceiling_bytes).unwrap())
+    .bind(i32::try_from(blocked_bytes.len()).unwrap())
+    .bind(&blocked_snapshot.snapshot_digest)
+    .bind(task_id.as_uuid())
+    .execute(fixture.store.pool())
+    .await
+    .unwrap();
+    sqlx::query("UPDATE user_tasks SET operational_status = 'blocked' WHERE id = $1")
+        .bind(task_id.as_uuid())
+        .execute(fixture.store.pool())
+        .await
+        .unwrap();
+
+    kernel
+        .resume_task(
+            &fixture.owner,
+            ResumeUserTask {
+                session_id: fixture.session_id.clone(),
+                task_id: task_id.clone(),
+                expected_task_revision: 1,
+                expected_goal_revision: 1,
+                idempotency_key: IdempotencyKey::new("resume-context-reservation").unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+    let row = sqlx::query(
+        "SELECT reservations.expected_task_revision, reservations.expected_command_revision \
+         FROM context_command_reservations AS reservations \
+         JOIN agent_commands AS commands \
+           ON commands.task_id = reservations.task_id AND commands.id = reservations.command_id \
+         WHERE reservations.task_id = $1 AND commands.runtime_key = 'r2-f0-context'",
+    )
+    .bind(task_id.as_uuid())
+    .fetch_one(fixture.store.pool())
+    .await
+    .expect("blocked-resume RequestContext has a reservation");
+    assert_eq!(row.get::<i64, _>("expected_task_revision"), 2);
+    assert_eq!(row.get::<i64, _>("expected_command_revision"), 0);
+}
+
+async fn assert_no_context_command_or_reservation(
+    fixture: &ContextFixture,
+    task_id: &kiteframe::UserTaskId,
+) {
+    let command_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM agent_commands WHERE task_id = $1 AND command_kind = 'request_context'",
+    )
+    .bind(task_id.as_uuid())
+    .fetch_one(fixture.store.pool())
+    .await
+    .unwrap();
+    let reservation_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM context_command_reservations WHERE task_id = $1")
+            .bind(task_id.as_uuid())
+            .fetch_one(fixture.store.pool())
+            .await
+            .unwrap();
+    assert_eq!(command_count, 0);
+    assert_eq!(reservation_count, 0);
+}
+
 #[tokio::test]
 async fn authenticated_context_resolution_is_idempotent_immutable_and_metadata_only() {
     let Some(fixture) = ContextFixture::pending().await else {
@@ -305,13 +1412,14 @@ async fn authenticated_context_resolution_is_idempotent_immutable_and_metadata_o
     let mut fresh_command = request.clone();
     fresh_command.command_id = new_command_id.clone();
     fresh_command.idempotency_key = IdempotencyKey::new("context-receipt-new-command").unwrap();
-    let fresh_artifact = fixture
-        .store
-        .resolve_context(&fixture.connector, &fresh_command)
-        .await
-        .unwrap();
-    assert_ne!(fresh_artifact.artifact_id, first.artifact_id);
-    assert_eq!(fresh_artifact.command_id, new_command_id);
+    assert!(matches!(
+        fixture
+            .store
+            .resolve_context(&fixture.connector, &fresh_command)
+            .await,
+        Err(kiteframe::StoreError::AgentTransitionInvalid(message))
+            if message == "context command reservation is absent"
+    ));
 
     let mut changed = request.clone();
     changed.artifact.metadata = json!({"text": "changed"});
@@ -370,6 +1478,43 @@ async fn authenticated_context_resolution_is_idempotent_immutable_and_metadata_o
         update.as_database_error().unwrap().code().as_deref(),
         Some("55000")
     );
+}
+
+#[tokio::test]
+async fn context_receipt_rejects_a_foreign_session_without_persisting_artifact_or_dispatch() {
+    let Some(fixture) = ContextFixture::pending().await else {
+        eprintln!("SKIP context_resolution: DATABASE_URL is not set");
+        return;
+    };
+    let mut request = fixture.request("context-receipt-foreign-session");
+    request.session_id = kiteframe::SessionId::new(Uuid::now_v7());
+
+    assert!(matches!(
+        fixture
+            .store
+            .resolve_context(&fixture.connector, &request)
+            .await,
+        Err(kiteframe::StoreError::RevisionConflict)
+    ));
+
+    let artifact_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM context_artifacts WHERE task_id = $1 AND command_id = $2",
+    )
+    .bind(fixture.task_id.as_uuid())
+    .bind(fixture.command_id.as_uuid())
+    .fetch_one(fixture.store.pool())
+    .await
+    .unwrap();
+    let dispatch_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM context_result_dispatches WHERE task_id = $1 AND command_id = $2",
+    )
+    .bind(fixture.task_id.as_uuid())
+    .bind(fixture.command_id.as_uuid())
+    .fetch_one(fixture.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(artifact_count, 0);
+    assert_eq!(dispatch_count, 0);
 }
 
 #[tokio::test]
@@ -560,7 +1705,10 @@ async fn context_bundle_is_owner_authorized_expiry_checked_and_capability_free()
     ));
 }
 
-fn context_registration(connector_id: ConnectorId) -> RegisterConnectorConfiguration {
+fn context_registration(
+    connector_id: ConnectorId,
+    evidence_type: &str,
+) -> RegisterConnectorConfiguration {
     RegisterConnectorConfiguration {
         connector_id,
         idempotency_key: IdempotencyKey::new("register-context-role").unwrap(),
@@ -576,7 +1724,7 @@ fn context_registration(connector_id: ConnectorId) -> RegisterConnectorConfigura
             roles: vec![ConnectorRole::Context(ContextRole {
                 role_id: "review-context".to_owned(),
                 context_definitions: vec![ContextDefinition {
-                    evidence_type: "review.thread.v1".to_owned(),
+                    evidence_type: evidence_type.to_owned(),
                     subject_schema: ClosedSchema::object(
                         "review.thread.v1 subject",
                         BTreeMap::from([
@@ -595,13 +1743,13 @@ fn context_registration(connector_id: ConnectorId) -> RegisterConnectorConfigura
     }
 }
 
-fn compiled_agent(catalog: &ToolCatalogSnapshot) -> CompiledDefinition {
+fn compiled_agent(catalog: &ToolCatalogSnapshot, evidence_type: &str) -> CompiledDefinition {
     let name = format!("context_agent_{}", Uuid::now_v7().simple());
     compile(
         &format!(
             r#"agent {name}(repository: string, pull_request: integer) -> string {{
   entry inspect(repository = repository, pull_request = pull_request)
-  events ["review.thread.v1"]
+  events ["{evidence_type}"]
   limits {{ steps: 20 active_execution_seconds: 30 elapsed_seconds: 60 }}
   task inspect(repository: string, pull_request: integer) -> string {{
     model reasoning
