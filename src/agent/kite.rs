@@ -4,8 +4,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::dsl::{
-    CompiledCall, CompiledDefinition, CompiledStatement, CompiledTask, CompiledToolBinding,
-    CompiledType, CompiledValue, CompletionContract, ContextMode, DefinitionKind,
+    CompiledCall, CompiledContextDeclaration, CompiledDefinition, CompiledStatement, CompiledTask,
+    CompiledToolBinding, CompiledType, CompiledValue, CompiledWaitDeclaration, CompletionContract,
+    ContextMode, DefinitionKind,
 };
 use crate::{
     AcceptedUserTask, ClosedSchema, CriterionAssertion, EvidenceId, GoalContract, GoalPhase,
@@ -15,9 +16,9 @@ use crate::{
 use super::{
     AgentRuntime, AgentRuntimeError, BlockGoal, CompleteGoal, FailTask, GoalProjection,
     HarnessStructuralLimits, HarnessTool, InvokeHarness, KernelCommand, KernelCommandPayload,
-    RequestApproval, RuntimeCeilings, RuntimeCommandKey, RuntimeDisposition, RuntimeEvent,
-    RuntimeHandle, RuntimeHistoryItem, RuntimeHistoryKind, RuntimeStart, RuntimeStateSnapshot,
-    RuntimeTransition,
+    RequestApproval, RequestContext, RuntimeCeilings, RuntimeCommandKey, RuntimeDisposition,
+    RuntimeEvent, RuntimeHandle, RuntimeHistoryItem, RuntimeHistoryKind, RuntimeStart,
+    RuntimeStateSnapshot, RuntimeTransition, WaitForEvent,
 };
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]
@@ -38,10 +39,21 @@ impl KiteFrameId {
 #[serde(rename_all = "snake_case", tag = "state", deny_unknown_fields)]
 pub enum KiteFrameState {
     Ready,
+    WaitingForContext {
+        command_key: RuntimeCommandKey,
+    },
     WaitingForHarness {
         command_key: RuntimeCommandKey,
     },
+    WaitingForEvent {
+        command_key: RuntimeCommandKey,
+    },
     WaitingForApproval {
+        command_key: RuntimeCommandKey,
+        binding: String,
+        answer_type: CompiledType,
+    },
+    WaitingForFinalApproval {
         command_key: RuntimeCommandKey,
         binding: String,
         answer_type: CompiledType,
@@ -122,8 +134,11 @@ impl KiteAgentRuntime {
         }
         for frame in state.frames.values() {
             let invalid_wait = match &frame.state {
-                KiteFrameState::WaitingForHarness { command_key }
-                | KiteFrameState::WaitingForApproval { command_key, .. } => {
+                KiteFrameState::WaitingForContext { command_key }
+                | KiteFrameState::WaitingForHarness { command_key }
+                | KiteFrameState::WaitingForEvent { command_key }
+                | KiteFrameState::WaitingForApproval { command_key, .. }
+                | KiteFrameState::WaitingForFinalApproval { command_key, .. } => {
                     RuntimeCommandKey::new(command_key.as_str()).is_err()
                 }
                 _ => false,
@@ -185,6 +200,7 @@ impl AgentRuntime for KiteAgentRuntime {
                 "agent entry is invalid".into(),
             ));
         }
+        validate_ingress_declarations(definition)?;
         validate_tools(&definition.tool_bindings)?;
         for task in definition.tasks.values() {
             if task.model_role.is_none() {
@@ -256,16 +272,27 @@ impl AgentRuntime for KiteAgentRuntime {
             task: input.execution.task_revision,
             goal: input.execution.goal_revision,
         };
-        let command = invoke_harness_for(
-            KiteFrameId(0),
-            &state,
-            input.definition,
-            &input.execution.task.goal,
-            revisions,
-        )?;
+        let command = if let Some(context) = &input.definition.context {
+            request_context_for(KiteFrameId(0), &state, context, &projected, revisions)?
+        } else {
+            invoke_harness_for(
+                KiteFrameId(0),
+                &state,
+                input.definition,
+                &input.execution.task.goal,
+                revisions,
+            )?
+        };
         let mut state = state;
-        state.frames.get_mut(&KiteFrameId(0)).unwrap().state = KiteFrameState::WaitingForHarness {
-            command_key: command.key.clone(),
+        state.frames.get_mut(&KiteFrameId(0)).unwrap().state = if input.definition.context.is_some()
+        {
+            KiteFrameState::WaitingForContext {
+                command_key: command.key.clone(),
+            }
+        } else {
+            KiteFrameState::WaitingForHarness {
+                command_key: command.key.clone(),
+            }
         };
         transition(
             state,
@@ -297,6 +324,28 @@ impl AgentRuntime for KiteAgentRuntime {
             goal: input.execution.goal_revision,
         };
         match input.event {
+            RuntimeEvent::ContextResolved { command_key, .. } => {
+                let frame_id = find_waiting_frame(&state, command_key, WaitingKind::Context)?;
+                let command = invoke_harness_for(
+                    frame_id,
+                    &state,
+                    input.definition,
+                    &input.execution.task.goal,
+                    revisions,
+                )?;
+                state.frames.get_mut(&frame_id).unwrap().state =
+                    KiteFrameState::WaitingForHarness {
+                        command_key: command.key.clone(),
+                    };
+                return transition(
+                    state,
+                    RuntimeDisposition::Running,
+                    vec![command],
+                    revisions,
+                    format!("event:{}", input.event.event_id()),
+                    &self.ceilings,
+                );
+            }
             RuntimeEvent::HarnessResult {
                 command_key,
                 outcome,
@@ -304,16 +353,79 @@ impl AgentRuntime for KiteAgentRuntime {
                 evidence_id,
                 history,
                 ..
-            } => handle_harness_result(
-                &mut state,
-                input.definition,
+            } => {
+                let declaration_wait = is_initial_declaration_harness_wait(
+                    &state,
+                    input.definition,
+                    command_key,
+                    revisions,
+                );
+                handle_harness_result(
+                    &mut state,
+                    input.definition,
+                    command_key,
+                    outcome,
+                    fields,
+                    evidence_id,
+                    history,
+                    &self.ceilings,
+                )?;
+                if declaration_wait {
+                    let wait = input.definition.wait.as_ref().ok_or_else(|| {
+                        AgentRuntimeError::InvalidState(
+                            "declared context sequence is missing its event wait".into(),
+                        )
+                    })?;
+                    let frame_id = KiteFrameId(0);
+                    let declaration_inputs = accepted_input(&input.execution.task);
+                    let command =
+                        wait_for_event_for(frame_id, &state, wait, &declaration_inputs, revisions)?;
+                    state.frames.get_mut(&frame_id).unwrap().state =
+                        KiteFrameState::WaitingForEvent {
+                            command_key: command.key.clone(),
+                        };
+                    return transition(
+                        state,
+                        RuntimeDisposition::Running,
+                        vec![command],
+                        revisions,
+                        format!("event:{}", input.event.event_id()),
+                        &self.ceilings,
+                    );
+                }
+            }
+            RuntimeEvent::SemanticEvent {
                 command_key,
-                outcome,
-                fields,
-                evidence_id,
-                history,
-                &self.ceilings,
-            )?,
+                event_type,
+                ..
+            } => {
+                let frame_id = find_waiting_frame(&state, command_key, WaitingKind::Event)?;
+                let wait = input.definition.wait.as_ref().ok_or_else(|| {
+                    AgentRuntimeError::InvalidTransition(
+                        "semantic event requires a declared event wait".into(),
+                    )
+                })?;
+                if event_type != &wait.event_type {
+                    return Err(AgentRuntimeError::InvalidValue(
+                        "semantic event type does not match the declared wait".into(),
+                    ));
+                }
+                let command = request_approval_for(frame_id, wait, revisions)?;
+                state.frames.get_mut(&frame_id).unwrap().state =
+                    KiteFrameState::WaitingForFinalApproval {
+                        command_key: command.key.clone(),
+                        binding: wait.binding.clone(),
+                        answer_type: CompiledType::String,
+                    };
+                return transition(
+                    state,
+                    RuntimeDisposition::Running,
+                    vec![command],
+                    revisions,
+                    format!("event:{}", input.event.event_id()),
+                    &self.ceilings,
+                );
+            }
             RuntimeEvent::ApprovalResult {
                 command_key,
                 answer,
@@ -365,11 +477,6 @@ impl AgentRuntime for KiteAgentRuntime {
                 frame.statement_index = 0;
                 frame.state = KiteFrameState::Ready;
             }
-            _ => {
-                return Err(AgentRuntimeError::InvalidTransition(
-                    "runtime event does not match a waiting command".into(),
-                ));
-            }
         }
         reduce_to_transition(
             state,
@@ -382,6 +489,80 @@ impl AgentRuntime for KiteAgentRuntime {
     }
 }
 
+fn validate_ingress_declarations(definition: &CompiledDefinition) -> Result<(), AgentRuntimeError> {
+    let (Some(context), Some(wait)) = (&definition.context, &definition.wait) else {
+        if definition.context.is_some() || definition.wait.is_some() {
+            return Err(AgentRuntimeError::InvalidDefinition(
+                "context and wait declarations must be present together".into(),
+            ));
+        }
+        return Ok(());
+    };
+    if context.binding.is_empty()
+        || wait.binding.is_empty()
+        || context.binding == wait.binding
+        || !crate::ingress::valid_semantic_name(&context.evidence_type)
+        || !crate::ingress::valid_semantic_name(&wait.event_type)
+        || wait.approval.is_empty()
+        || wait.approval.len() > 512
+        || (!definition.events.is_empty()
+            && !definition
+                .events
+                .iter()
+                .any(|event| event == &wait.event_type))
+    {
+        return Err(AgentRuntimeError::InvalidDefinition(
+            "ingress declarations are invalid".into(),
+        ));
+    }
+    for values in [&context.subject, &wait.correlation] {
+        if values.is_empty() || values.len() > 16 {
+            return Err(AgentRuntimeError::InvalidDefinition(
+                "ingress declaration map is invalid".into(),
+            ));
+        }
+        for binding in values.values() {
+            if !matches!(
+                definition.inputs.get(binding),
+                Some(
+                    CompiledType::String
+                        | CompiledType::Integer
+                        | CompiledType::Number
+                        | CompiledType::Boolean
+                )
+            ) {
+                return Err(AgentRuntimeError::InvalidDefinition(
+                    "ingress declaration binding is invalid".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_initial_declaration_harness_wait(
+    state: &KiteRuntimeState,
+    definition: &CompiledDefinition,
+    command_key: &RuntimeCommandKey,
+    revisions: RuntimeRevisions,
+) -> bool {
+    if definition.context.is_none() || definition.wait.is_none() || state.frames.len() != 1 {
+        return false;
+    }
+    let Some(frame) = state.frames.get(&state.root_frame_id) else {
+        return false;
+    };
+    matches!(
+        &frame.state,
+        KiteFrameState::WaitingForHarness { command_key: waiting }
+            if waiting == command_key
+    ) && frame.outcome.is_none()
+        && frame.statement_index == 0
+        && frame.history.is_empty()
+        && command_key.as_str()
+            == format!("r{}-f{}-harness", revisions.task, state.root_frame_id.get())
+}
+
 #[derive(Clone, Copy)]
 struct RuntimeRevisions {
     task: u64,
@@ -390,7 +571,9 @@ struct RuntimeRevisions {
 
 #[derive(Clone, Copy)]
 enum WaitingKind {
+    Context,
     Harness,
+    Event,
     Approval,
     Any,
 }
@@ -401,8 +584,13 @@ fn validate_waiting_command_keys(
 ) -> Result<(), AgentRuntimeError> {
     for frame in state.frames.values() {
         let waiting = match &frame.state {
+            KiteFrameState::WaitingForContext { command_key } => Some((command_key, "context")),
             KiteFrameState::WaitingForHarness { command_key } => Some((command_key, "harness")),
+            KiteFrameState::WaitingForEvent { command_key } => Some((command_key, "event")),
             KiteFrameState::WaitingForApproval { command_key, .. } => {
+                Some((command_key, "approval"))
+            }
+            KiteFrameState::WaitingForFinalApproval { command_key, .. } => {
                 Some((command_key, "approval"))
             }
             _ => None,
@@ -453,10 +641,22 @@ fn find_waiting_frame(
         .filter_map(|(id, frame)| {
             let matches = match (&frame.state, kind) {
                 (
+                    KiteFrameState::WaitingForContext {
+                        command_key: waiting,
+                    },
+                    WaitingKind::Context | WaitingKind::Any,
+                ) => waiting == command_key,
+                (
                     KiteFrameState::WaitingForHarness {
                         command_key: waiting,
                     },
                     WaitingKind::Harness | WaitingKind::Any,
+                ) => waiting == command_key,
+                (
+                    KiteFrameState::WaitingForEvent {
+                        command_key: waiting,
+                    },
+                    WaitingKind::Event | WaitingKind::Any,
                 ) => waiting == command_key,
                 (
                     KiteFrameState::WaitingForApproval {
@@ -464,6 +664,13 @@ fn find_waiting_frame(
                         ..
                     },
                     WaitingKind::Approval | WaitingKind::Any,
+                ) => waiting == command_key,
+                (
+                    KiteFrameState::WaitingForFinalApproval {
+                        command_key: waiting,
+                        ..
+                    },
+                    WaitingKind::Any,
                 ) => waiting == command_key,
                 _ => false,
             };
@@ -1381,6 +1588,87 @@ fn invoke_harness_for(
             limits: remaining_limits(definition, frame)?,
         }),
     })
+}
+
+fn request_context_for(
+    frame_id: KiteFrameId,
+    state: &KiteRuntimeState,
+    context: &CompiledContextDeclaration,
+    declaration_inputs: &Value,
+    revisions: RuntimeRevisions,
+) -> Result<KernelCommand, AgentRuntimeError> {
+    if !state.frames.contains_key(&frame_id) {
+        return Err(AgentRuntimeError::InvalidState(
+            "runtime frame is absent".into(),
+        ));
+    }
+    Ok(KernelCommand {
+        schema_version: 1,
+        key: command_key(revisions.task + 1, frame_id, "context")?,
+        payload: KernelCommandPayload::RequestContext(RequestContext {
+            evidence_type: context.evidence_type.clone(),
+            subject: resolve_declaration_map(&context.subject, declaration_inputs)?,
+        }),
+    })
+}
+
+fn wait_for_event_for(
+    frame_id: KiteFrameId,
+    state: &KiteRuntimeState,
+    wait: &CompiledWaitDeclaration,
+    declaration_inputs: &Value,
+    revisions: RuntimeRevisions,
+) -> Result<KernelCommand, AgentRuntimeError> {
+    if !state.frames.contains_key(&frame_id) {
+        return Err(AgentRuntimeError::InvalidState(
+            "runtime frame is absent".into(),
+        ));
+    }
+    Ok(KernelCommand {
+        schema_version: 1,
+        key: command_key(revisions.task + 1, frame_id, "event")?,
+        payload: KernelCommandPayload::WaitForEvent(WaitForEvent {
+            event_type: wait.event_type.clone(),
+            correlation: resolve_declaration_map(&wait.correlation, declaration_inputs)?,
+        }),
+    })
+}
+
+fn request_approval_for(
+    frame_id: KiteFrameId,
+    wait: &CompiledWaitDeclaration,
+    revisions: RuntimeRevisions,
+) -> Result<KernelCommand, AgentRuntimeError> {
+    Ok(KernelCommand {
+        schema_version: 1,
+        key: command_key(revisions.task + 1, frame_id, "approval")?,
+        payload: KernelCommandPayload::RequestApproval(RequestApproval {
+            question: wait.approval.clone(),
+            answer_schema: ClosedSchema::string(),
+        }),
+    })
+}
+
+fn resolve_declaration_map(
+    values: &BTreeMap<String, String>,
+    bindings: &Value,
+) -> Result<Value, AgentRuntimeError> {
+    let bindings = bindings.as_object().ok_or_else(|| {
+        AgentRuntimeError::InvalidValue("declaration binding scope must be an object".into())
+    })?;
+    let mut resolved = serde_json::Map::new();
+    for (key, binding) in values {
+        let value = bindings.get(binding).cloned().ok_or_else(|| {
+            AgentRuntimeError::InvalidValue(format!("declaration binding is absent: {binding}"))
+        })?;
+        if !value.is_string() && !value.is_number() && !value.is_boolean() {
+            return Err(AgentRuntimeError::InvalidValue(
+                "declaration binding is not scalar".into(),
+            ));
+        }
+        resolved.insert(key.clone(), value);
+    }
+    Ok(Value::Object(resolved))
 }
 
 fn transition(

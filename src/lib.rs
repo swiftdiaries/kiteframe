@@ -3,6 +3,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 pub mod agent;
 pub mod config;
 pub mod context_bundle;
+pub mod context_result;
 pub mod domain;
 pub mod dsl;
 pub mod engine;
@@ -37,9 +38,15 @@ pub use agent::{
 pub use agent::{AgentRuntime, RuntimeHandle, RuntimeStart};
 pub use config::{ConfigError, HarnessConfig, HarnessMode};
 pub use context_bundle::{
-    ContextArtifactContent, ContextBundle, ContextBundleArtifact, ContextBundleError,
-    ContextBundleLimits, ContextBundleRequest, ContextTruncation, MAX_CONTEXT_BUNDLE_INPUT_BYTES,
+    ContextArtifactContent, ContextArtifactContentLoader, ContextArtifactLoaderError,
+    ContextBundle, ContextBundleArtifact, ContextBundleError, ContextBundleLimits,
+    ContextBundleRequest, ContextTruncation, DenyContextArtifactContentLoader,
+    MAX_CONTEXT_BUNDLE_INPUT_BYTES,
 };
+pub use context_result::{ContextResultDispatcher, ContextResultRecoveryReport};
+#[cfg(feature = "test-support")]
+#[doc(hidden)]
+pub use context_result::{ContextResultDispatcherTestFault, ContextResultDispatcherTestFaultPoint};
 pub use domain::{
     Capability, CatalogEpochId, FrameId, IdempotencyKey, PermissionRequestId, PolicyRevision,
     PrincipalId, RunId, Secret, SessionId, UserTaskId,

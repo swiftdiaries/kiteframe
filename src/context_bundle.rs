@@ -3,9 +3,44 @@ use serde_json::Value;
 use thiserror::Error;
 use uuid::Uuid;
 
+use crate::ingress::OpaqueStorageReference;
 use crate::{ClosedSchema, UserTaskId, canonical_json, canonical_sha256};
 
 pub const MAX_CONTEXT_BUNDLE_INPUT_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Kernel-local byte boundary for an already-authorized context artifact.
+/// Loaders receive neither task nor connector identity and cannot persist or
+/// dispatch anything; production installs the default-deny implementation.
+#[async_trait::async_trait]
+pub trait ContextArtifactContentLoader: Send + Sync {
+    async fn load(
+        &self,
+        reference: OpaqueStorageReference,
+        max_input_bytes: u64,
+    ) -> Result<ContextArtifactContent, ContextArtifactLoaderError>;
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct DenyContextArtifactContentLoader;
+
+#[async_trait::async_trait]
+impl ContextArtifactContentLoader for DenyContextArtifactContentLoader {
+    async fn load(
+        &self,
+        _reference: OpaqueStorageReference,
+        _max_input_bytes: u64,
+    ) -> Result<ContextArtifactContent, ContextArtifactLoaderError> {
+        Err(ContextArtifactLoaderError::Unavailable)
+    }
+}
+
+#[derive(Debug, Error)]
+pub enum ContextArtifactLoaderError {
+    #[error("context content loader is unavailable")]
+    Unavailable,
+    #[error("context content loader failed: {0}")]
+    Failed(String),
+}
 
 /// Transient artifact bytes. This type is deliberately not persisted and is
 /// only permitted in an in-memory, harness-visible `ContextBundle`.

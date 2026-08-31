@@ -100,6 +100,14 @@ durable integration evidence. A skipped or unconfigured database test is not
 evidence that migrations, transactions, recovery, or concurrency behavior is
 correct.
 
+`slice4_cumulative_release_gate` is intentionally ignored by generic Rust
+sweeps. It requires a helper-created PostgreSQL 16 database that is both empty
+and marked with the helper-issued isolation token. CI creates a uniquely named
+database with `tests/ci/isolated_database.py`, passes only its `database_url`
+and `isolation_token` outputs to the exact ignored gate, and always drops that
+same database afterwards. A shared `DATABASE_URL`, a missing token, or a
+migrated database is a deliberate release-gate failure, not a skipped proof.
+
 ## Slice 3 dual-harness release gate
 
 The built-in Responses harness, Codex ACP, and DeepSeek Harness ACP share one
@@ -122,25 +130,19 @@ same authenticated, schema-closed semantic-event path; they are fixture names,
 not provider integrations. Context resolution, bounded `ContextBundle`
 delivery, and restart behavior use the local PostgreSQL authority only.
 
-No live network, provider credential, OAuth flow, provider action, Python host, editor, or worker lease is required for this gate. Run it with a local disposable PostgreSQL URL:
+No live network, provider credential, OAuth flow, provider action, Python host, editor, or worker lease is required for this gate. Create a fresh helper-marked PostgreSQL 16 database, then run the exact ignored entrypoint with both helper outputs:
 
 ```bash
-DATABASE_URL=postgres://postgres:postgres@127.0.0.1:54329/postgres?sslmode=disable \
-  cargo test --all-features --features test-support \
-    --test event_ingress --test event_waits --test context_resolution \
-    --test context_recovery --test context_bundle --test acp_conformance \
-    --test harness_plugin_protocol --test harness_acp_recovery \
-    --test slice4_release_gate
-cargo test --all-features --test repository_shape
-cargo fmt --all -- --check
-cargo check --all-targets --all-features
-git diff --check
+DATABASE_URL=<helper database_url> \
+KITEFRAME_ISOLATED_DATABASE_TOKEN=<helper isolation_token> \
+cargo test --all-features --test slice4_release_gate \
+  slice4_cumulative_release_gate -- --ignored --exact --test-threads=1
 ```
 
-The fixture suite proves durable, provider-neutral admission and correlation;
-the restart suites prove that event, context-artifact, harness, and task
-effects remain single-winner after a fresh store/dispatcher. It is not live
-provider certification and must not be used as such.
+The gate executes authenticated GitHub-shaped and synthetic SLO-shaped
+fixtures through the persisted context/event paths, including crash/restart,
+replay, stale-fence, bounded bundle, builtin, and ACP adapter evidence. It is
+not live-provider certification and must not be used as such.
 
 ### Live ACP certification setup
 

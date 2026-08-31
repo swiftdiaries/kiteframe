@@ -677,6 +677,9 @@ fn parse_ci_workflow(workflow: &str) -> Result<CiWorkflow, yaml_serde::Error> {
 fn assert_ci_isolation(workflow: &CiWorkflow) -> Result<(), String> {
     let rust_steps = &workflow.jobs.get("rust").ok_or("missing rust job")?.steps;
     let rust_tests = required_step(rust_steps, "Test all targets")?;
+    let proof_create = required_step(rust_steps, "Create isolated Slice 4 release-gate database")?;
+    let proof = required_step(rust_steps, "Run isolated Slice 4 cumulative release gate")?;
+    let proof_cleanup = required_step(rust_steps, "Drop isolated Slice 4 release-gate database")?;
     let create = required_step(rust_steps, "Create isolated Python live-smoke database")?;
     let smoke = required_step(
         rust_steps,
@@ -689,6 +692,81 @@ fn assert_ci_isolation(workflow: &CiWorkflow) -> Result<(), String> {
             .position(|candidate| std::ptr::eq(candidate, step))
             .expect("step originates from rust job")
     };
+    if !(position(rust_tests) < position(proof_create)
+        && position(proof_create) < position(proof)
+        && position(proof) < position(proof_cleanup)
+        && position(proof_cleanup) < position(create))
+    {
+        return Err("isolated Slice 4 release-gate CI steps are out of order".to_owned());
+    }
+    let proof_database_name =
+        "kiteframe_ci_slice4_release_gate_${{ github.run_id }}_${{ github.run_attempt }}";
+    assert_step(
+        proof_create,
+        Some("slice4-release-gate-database"),
+        None,
+        None,
+        None,
+    )?;
+    if proof_create
+        .env
+        .get("KITEFRAME_SLICE4_RELEASE_GATE_DATABASE_NAME")
+        .map(String::as_str)
+        != Some(proof_database_name)
+    {
+        return Err(
+            "Slice 4 release-gate creation does not use a distinct database name".to_owned(),
+        );
+    }
+    assert_run_lines(
+        proof_create,
+        &[
+            "python3 tests/ci/isolated_database.py create \\",
+            "  --database-url \"$DATABASE_URL\" \\",
+            "  --database-name \"$KITEFRAME_SLICE4_RELEASE_GATE_DATABASE_NAME\" \\",
+            "  --github-output \"$GITHUB_OUTPUT\"",
+        ],
+    )?;
+    assert_step(
+        proof,
+        None,
+        Some(
+            "cargo test --all-features --test slice4_release_gate slice4_cumulative_release_gate -- --ignored --exact --test-threads=1",
+        ),
+        None,
+        None,
+    )?;
+    if proof.env.get("DATABASE_URL").map(String::as_str)
+        != Some("${{ steps.slice4-release-gate-database.outputs.database_url }}")
+        || proof
+            .env
+            .get("KITEFRAME_ISOLATED_DATABASE_TOKEN")
+            .map(String::as_str)
+            != Some("${{ steps.slice4-release-gate-database.outputs.isolation_token }}")
+    {
+        return Err(
+            "Slice 4 release gate does not consume only helper-issued isolation outputs".to_owned(),
+        );
+    }
+    assert_step(proof_cleanup, None, None, None, Some("${{ always() }}"))?;
+    if proof_cleanup
+        .env
+        .get("KITEFRAME_SLICE4_RELEASE_GATE_DATABASE_NAME")
+        .map(String::as_str)
+        != Some(proof_database_name)
+    {
+        return Err(
+            "Slice 4 release-gate cleanup does not target the creation database".to_owned(),
+        );
+    }
+    assert_run_lines(
+        proof_cleanup,
+        &[
+            "python3 tests/ci/isolated_database.py drop \\",
+            "  --database-url \"$DATABASE_URL\" \\",
+            "  --database-name \"$KITEFRAME_SLICE4_RELEASE_GATE_DATABASE_NAME\"",
+        ],
+    )?;
     if !(position(rust_tests) < position(create)
         && position(create) < position(smoke)
         && position(smoke) < position(cleanup))

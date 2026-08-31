@@ -15,5 +15,6 @@ pub(crate) use builtin::{
 pub(crate) use plugin::postgres_harness_acceptance_barrier;
 pub use plugin::*;
 pub use profile::HarnessProfile;
+pub(crate) use registry::ManagedInvocationRequest;
 pub use registry::{HarnessRegistry, HarnessTerminalJournal, dispatch_with_terminal_journal};
 pub use types::*;

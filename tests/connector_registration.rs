@@ -1,10 +1,11 @@
 use std::collections::BTreeMap;
 
 use kiteframe::{
-    ChannelRole, ClosedSchema, ConnectorConfiguration, ConnectorId, ConnectorLimits, ConnectorRole,
-    EventDefinition, IdempotencyKey, PostgresStore, PrincipalId, RegisterConnectorConfiguration,
-    StoreError,
+    ApplicationCommand, ChannelRole, ClosedSchema, ConnectorConfiguration, ConnectorId,
+    ConnectorLimits, ConnectorRole, EventDefinition, IdempotencyKey, PostgresStore, PrincipalId,
+    ProtocolAdapter, RegisterConnectorConfiguration, StoreError, V1Adapter,
 };
+use serde_json::json;
 use sqlx::Row;
 use uuid::Uuid;
 
@@ -40,6 +41,51 @@ fn registration(idempotency_key: &str) -> RegisterConnectorConfiguration {
             bindings: vec![],
         },
     }
+}
+
+fn public_context_array_registration(idempotency_key: &str) -> RegisterConnectorConfiguration {
+    let connector_id = format!("review-context-{}", Uuid::now_v7().simple());
+    let ApplicationCommand::RegisterConnector(request) = V1Adapter
+        .decode_extension(
+            "_kiteframe/connector/register",
+            json!({
+                "connectorId": connector_id,
+                "idempotencyKey": idempotency_key,
+                "configuration": {
+                    "schemaVersion": 1,
+                    "limits": {
+                        "maxNormalizedEventBytes": 65536,
+                        "maxRejectedMetadataBytes": 4096,
+                        "maxContextRequestBytes": 16384,
+                        "maxArtifactMetadataBytes": 16384,
+                        "maxContextBundleBytes": 65536
+                    },
+                    "roles": [{
+                        "kind": "context",
+                        "roleId": "review-context",
+                        "contextDefinitions": [{
+                            "evidenceType": "review.thread.v1",
+                            "subjectSchema": {
+                                "type": "object",
+                                "additionalProperties": false,
+                                "required": ["repository"],
+                                "properties": {"repository": {"type": "string"}}
+                            },
+                            "artifactSchema": {
+                                "type": "array",
+                                "items": {"type": "string"}
+                            }
+                        }]
+                    }],
+                    "bindings": []
+                }
+            }),
+        )
+        .expect("public Context-role registration accepts the closed array schema")
+    else {
+        panic!("expected connector registration command");
+    };
+    request
 }
 
 #[test]
@@ -133,5 +179,41 @@ async fn connector_registration_replays_exact_content_and_rejects_drift() {
     assert_eq!(
         update.as_database_error().unwrap().code().as_deref(),
         Some("55000")
+    );
+}
+
+#[tokio::test]
+async fn public_context_array_registration_persists_the_normalized_schema_and_replays() {
+    let Some(database_url) = std::env::var("DATABASE_URL").ok() else {
+        eprintln!("SKIP connector_registration: DATABASE_URL is not set");
+        return;
+    };
+    let store = PostgresStore::connect(&database_url).await.unwrap();
+    let principal = PrincipalId::new(format!("connector-owner-{}", Uuid::now_v7())).unwrap();
+    let request = public_context_array_registration("register-context-array-v1");
+
+    let first = store
+        .register_connector_configuration(&principal, &request)
+        .await
+        .unwrap();
+    let replay = store
+        .register_connector_configuration(&principal, &request)
+        .await
+        .unwrap();
+    assert_eq!(replay, first);
+
+    let row = sqlx::query(
+        "SELECT artifact_schema FROM context_definitions \
+         WHERE connector_id = $1 AND configuration_version = $2 \
+           AND role_id = 'review-context' AND evidence_type = 'review.thread.v1'",
+    )
+    .bind(request.connector_id.as_str())
+    .bind(1_i64)
+    .fetch_one(store.pool())
+    .await
+    .unwrap();
+    assert_eq!(
+        row.get::<serde_json::Value, _>("artifact_schema"),
+        json!({"type": "array", "items": {"type": "string"}})
     );
 }

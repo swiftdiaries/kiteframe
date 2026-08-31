@@ -372,6 +372,13 @@ impl PostgresStore {
             .execute(&mut *tx)
             .await?;
         }
+        super::connector::register_context_reservations_for_transition(
+            &mut tx,
+            &commit.request.task_id,
+            transition_id,
+            task_revision,
+        )
+        .await?;
         super::event_wait::register_event_waits_for_transition(
             &mut tx,
             &commit.request.task_id,
@@ -427,6 +434,25 @@ impl PostgresStore {
         &self,
         limit: i64,
     ) -> Result<Vec<AgentCommandView>, StoreError> {
+        self.dispatchable_agent_commands_scoped(None, limit).await
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub async fn dispatchable_agent_commands_for_task(
+        &self,
+        task_id: &UserTaskId,
+        limit: i64,
+    ) -> Result<Vec<AgentCommandView>, StoreError> {
+        self.dispatchable_agent_commands_scoped(Some(*task_id.as_uuid()), limit)
+            .await
+    }
+
+    async fn dispatchable_agent_commands_scoped(
+        &self,
+        task_id: Option<uuid::Uuid>,
+        limit: i64,
+    ) -> Result<Vec<AgentCommandView>, StoreError> {
         let rows = sqlx::query(
             "SELECT c.id, c.task_id, c.runtime_key, c.ordinal, c.schema_version, \
                     c.command_kind, c.payload, c.payload_digest, c.state, c.revision, \
@@ -439,9 +465,11 @@ impl PostgresStore {
              WHERE c.state IN ('pending', 'claimed') AND t.state = 'running' \
                AND t.operational_status NOT IN ('paused', 'blocked', 'finished') \
                AND g.phase = 'active' AND s.state = 'active' \
+               AND ($2::uuid IS NULL OR c.task_id = $2) \
              ORDER BY c.created_at, c.id LIMIT $1",
         )
         .bind(limit.clamp(1, 256))
+        .bind(task_id)
         .fetch_all(self.pool())
         .await?;
         rows.iter()
@@ -476,6 +504,95 @@ impl PostgresStore {
             return Ok(command.view);
         }
         if aggregate.task_lifecycle != TaskLifecycle::Running
+            || aggregate.goal_phase != GoalPhase::Active
+            || matches!(
+                aggregate.operational_status,
+                OperationalStatus::Paused
+                    | OperationalStatus::Blocked
+                    | OperationalStatus::Finished
+            )
+        {
+            return Err(StoreError::RevisionConflict);
+        }
+        if command.view.state != AgentCommandState::Pending
+            || command.view.revision != request.expected_command_revision
+        {
+            return Err(StoreError::RevisionConflict);
+        }
+        let row = sqlx::query(
+            "UPDATE agent_commands SET state = 'claimed', claimant = $1, \
+             claim_idempotency_key = $2, claim_request_digest = $3, \
+             revision = revision + 1, updated_at = CURRENT_TIMESTAMP \
+             WHERE id = $4 AND task_id = $5 AND state = 'pending' AND revision = $6 \
+             RETURNING id, task_id, runtime_key, ordinal, schema_version, command_kind, \
+                       payload, payload_digest, state, revision, claimant, \
+                       claim_idempotency_key, claim_request_digest, \
+                       completion_idempotency_key, completion_request_digest",
+        )
+        .bind(&request.claimant)
+        .bind(request.idempotency_key.as_str())
+        .bind(&request_digest)
+        .bind(request.command_id.as_uuid())
+        .bind(request.task_id.as_uuid())
+        .bind(to_i64(
+            request.expected_command_revision,
+            "command revision is malformed",
+        )?)
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(StoreError::RevisionConflict)?;
+        let claimed = locked_agent_command_from_row(&row)?.view;
+        let aggregate = locked_agent_aggregate_snapshot(&mut tx, &request.task_id).await?;
+        append_agent_task_event(
+            &mut tx,
+            &request.task_id,
+            AgentTaskEventKind::CommandClaimed,
+            json!({
+                "command_id": request.command_id,
+                "command_key": claimed.key,
+                "claimant": request.claimant,
+                "command_revision": claimed.revision,
+            }),
+            aggregate.0,
+            aggregate.1,
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(claimed)
+    }
+
+    /// Claim a context-result command only while the task still has the exact
+    /// revision captured by its immutable receipt reservation.  The aggregate
+    /// lock order is the ordinary session, task, goal order; connectors never
+    /// participate in this transition.
+    pub(crate) async fn claim_context_result_command(
+        &self,
+        request: ClaimAgentCommand,
+        expected_task_revision: u64,
+    ) -> Result<AgentCommandView, StoreError> {
+        if !(1..=128).contains(&request.claimant.len())
+            || !request.claimant.bytes().all(|byte| byte.is_ascii_graphic())
+        {
+            return Err(StoreError::AgentTransitionInvalid(
+                "command claimant is invalid".to_owned(),
+            ));
+        }
+        let request_digest = claim_request_digest(&request)?;
+        let mut tx = self.pool().begin().await?;
+        let aggregate =
+            lock_agent_aggregate(&mut tx, &request.session_id, &request.task_id).await?;
+        let row =
+            select_agent_command_for_update(&mut tx, &request.task_id, &request.command_id).await?;
+        let command = locked_agent_command_from_row(&row)?;
+        if command.claim_idempotency_key.as_deref() == Some(request.idempotency_key.as_str()) {
+            if command.claim_request_digest.as_deref() != Some(request_digest.as_str()) {
+                return Err(StoreError::IdempotencyConflict);
+            }
+            tx.commit().await?;
+            return Ok(command.view);
+        }
+        if aggregate.task_revision != expected_task_revision
+            || aggregate.task_lifecycle != TaskLifecycle::Running
             || aggregate.goal_phase != GoalPhase::Active
             || matches!(
                 aggregate.operational_status,
@@ -1029,6 +1146,13 @@ impl PostgresStore {
             .execute(&mut *tx)
             .await?;
         }
+        super::connector::register_context_reservations_for_transition(
+            &mut tx,
+            &completion.task_id,
+            transition_id,
+            next_task_revision,
+        )
+        .await?;
         super::event_wait::register_event_waits_for_transition(
             &mut tx,
             &completion.task_id,
@@ -1433,6 +1557,13 @@ impl PostgresStore {
                 .await?;
                 insert_prepared_commands(&mut tx, &request.task_id, transition_id, prepared)
                     .await?;
+                super::connector::register_context_reservations_for_transition(
+                    &mut tx,
+                    &request.task_id,
+                    transition_id,
+                    next_task_revision,
+                )
+                .await?;
                 transition_task_state(transition, ceilings)?.1
             }
             GoalPhase::Active => {
@@ -2536,36 +2667,21 @@ fn reconcile_transition_commands(
     let source_kind = external_command_kind(&source.view.payload).ok_or_else(|| {
         StoreError::AgentTransitionInvalid("source command is not external work".to_owned())
     })?;
-    // Slice 4 owns `WaitForEvent` outside the frozen kite.v1 snapshot. The
-    // durable wait row already binds this command to one event cursor and the
-    // normal command claim/revision checks protect the handoff. Do not require
-    // a new kite.v1 frame variant merely to replay that kernel-owned boundary.
-    if source_kind == "wait_for_event" {
-        if event_command_kind(event, source_kind)? != source_kind {
-            return Err(StoreError::AgentTransitionInvalid(
-                "event kind does not match persisted command".to_owned(),
-            ));
-        }
-        if transition
-            .commands
-            .iter()
-            .any(|command| command.key == source.view.key)
-        {
-            return Err(StoreError::AgentTransitionInvalid(
-                "consumed source wait remains in replacement transition".to_owned(),
-            ));
-        }
-        return Ok(());
-    }
     let replacement_task_revision = current_task_revision
         .checked_add(1)
         .ok_or_else(|| StoreError::InvalidData("user task revision is malformed".to_owned()))?;
-    let current_state = KiteAgentRuntime::new(*ceilings)
-        .decode_snapshot_for_task_revision(current_snapshot, current_task_revision)
-        .map_err(|error| StoreError::RuntimeStateInvalid(error.to_string()))?;
-    let replacement_state = KiteAgentRuntime::new(*ceilings)
-        .decode_snapshot_for_task_revision(&transition.snapshot, replacement_task_revision)
-        .map_err(|error| StoreError::AgentTransitionInvalid(error.to_string()))?;
+    let runtime = KiteAgentRuntime::new(*ceilings);
+    let current_state =
+        runtime.decode_snapshot_for_task_revision(current_snapshot, current_task_revision);
+    let replacement_state =
+        runtime.decode_snapshot_for_task_revision(&transition.snapshot, replacement_task_revision);
+    if source_kind == "wait_for_event" && current_state.is_err() && replacement_state.is_err() {
+        return reconcile_opaque_event_wait(event, transition, &source.view.key, source_kind);
+    }
+    let current_state =
+        current_state.map_err(|error| StoreError::RuntimeStateInvalid(error.to_string()))?;
+    let replacement_state =
+        replacement_state.map_err(|error| StoreError::AgentTransitionInvalid(error.to_string()))?;
     let current_waits = runtime_waits(&current_state)?;
     let replacement_waits = runtime_waits(&replacement_state)?;
     if current_waits.get(source.view.key.as_str()) != Some(&source_kind) {
@@ -2657,6 +2773,29 @@ fn reconcile_transition_commands(
     Ok(())
 }
 
+fn reconcile_opaque_event_wait(
+    event: &RuntimeEvent,
+    transition: &RuntimeTransition,
+    source_key: &RuntimeCommandKey,
+    source_kind: &'static str,
+) -> Result<(), StoreError> {
+    if event_command_kind(event, source_kind)? != source_kind {
+        return Err(StoreError::AgentTransitionInvalid(
+            "event kind does not match persisted command".to_owned(),
+        ));
+    }
+    if transition
+        .commands
+        .iter()
+        .any(|command| command.key == *source_key)
+    {
+        return Err(StoreError::AgentTransitionInvalid(
+            "consumed source wait remains in replacement transition".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 fn event_command_kind(
     event: &RuntimeEvent,
     source_kind: &'static str,
@@ -2677,10 +2816,19 @@ fn runtime_waits(state: &KiteRuntimeState) -> Result<BTreeMap<String, &'static s
     let mut waits = BTreeMap::new();
     for frame in state.frames.values() {
         let waiting = match &frame.state {
+            KiteFrameState::WaitingForContext { command_key } => {
+                Some((command_key, "request_context"))
+            }
             KiteFrameState::WaitingForHarness { command_key } => {
                 Some((command_key, "invoke_harness"))
             }
+            KiteFrameState::WaitingForEvent { command_key } => {
+                Some((command_key, "wait_for_event"))
+            }
             KiteFrameState::WaitingForApproval { command_key, .. } => {
+                Some((command_key, "request_approval"))
+            }
+            KiteFrameState::WaitingForFinalApproval { command_key, .. } => {
                 Some((command_key, "request_approval"))
             }
             _ => None,
@@ -3722,4 +3870,301 @@ fn to_i64(value: u64, message: &str) -> Result<i64, StoreError> {
 
 fn snapshot_integrity_error() -> StoreError {
     StoreError::RuntimeStateInvalid(SNAPSHOT_INTEGRITY_ERROR.to_owned())
+}
+
+#[cfg(test)]
+mod reconciliation_tests {
+    use super::*;
+    use crate::dsl::CompiledType;
+    use crate::{
+        AgentCommandId, ClosedSchema, KiteFrameId, KiteFrameSnapshot, RequestApproval,
+        RuntimeStateSnapshot, WaitForEvent,
+    };
+    use serde_json::json;
+    use uuid::Uuid;
+
+    fn snapshot(state: KiteFrameState, ceilings: &RuntimeCeilings) -> RuntimeStateSnapshot {
+        RuntimeStateSnapshot::new(
+            RuntimeDisposition::Running,
+            serde_json::to_value(KiteRuntimeState {
+                definition_hash: "sha256:test".to_owned(),
+                root_frame_id: KiteFrameId::new(0),
+                next_frame_id: 1,
+                next_history_sequence: 0,
+                steps_consumed: 0,
+                frames: BTreeMap::from([(
+                    KiteFrameId::new(0),
+                    KiteFrameSnapshot {
+                        id: KiteFrameId::new(0),
+                        parent_id: None,
+                        parent_binding: None,
+                        branch_index: 0,
+                        task_name: "inspect".to_owned(),
+                        bindings: BTreeMap::new(),
+                        outcome: None,
+                        statement_index: 0,
+                        history: Vec::new(),
+                        state,
+                    },
+                )]),
+            })
+            .unwrap(),
+            ceilings,
+        )
+        .unwrap()
+    }
+
+    fn source_wait(command_key: RuntimeCommandKey) -> LockedAgentCommand {
+        LockedAgentCommand {
+            view: AgentCommandView {
+                id: AgentCommandId::new(Uuid::from_u128(1)),
+                task_id: UserTaskId::new(Uuid::from_u128(2)),
+                key: command_key,
+                ordinal: 0,
+                schema_version: 1,
+                payload: KernelCommandPayload::WaitForEvent(WaitForEvent {
+                    event_type: "github.pull_request.changed.v1".to_owned(),
+                    correlation: json!({"repository": "acme/widgets"}),
+                }),
+                payload_digest: "sha256:test".to_owned(),
+                state: AgentCommandState::Claimed,
+                revision: 1,
+                claimant: Some("event-dispatcher".to_owned()),
+            },
+            claim_idempotency_key: None,
+            claim_request_digest: None,
+            completion_idempotency_key: None,
+            completion_request_digest: None,
+        }
+    }
+
+    fn semantic_event(command_key: RuntimeCommandKey) -> RuntimeEvent {
+        RuntimeEvent::SemanticEvent {
+            event_id: "event-received".to_owned(),
+            command_key,
+            event_type: "github.pull_request.changed.v1".to_owned(),
+            data: json!({"repository": "acme/widgets"}),
+        }
+    }
+
+    fn approval_transition(
+        approval_key: RuntimeCommandKey,
+        commands: Vec<KernelCommand>,
+        ceilings: &RuntimeCeilings,
+    ) -> RuntimeTransition {
+        RuntimeTransition {
+            idempotency_key: "event:event-received".to_owned(),
+            expected_task_revision: 3,
+            expected_goal_revision: 0,
+            snapshot: snapshot(
+                KiteFrameState::WaitingForFinalApproval {
+                    command_key: approval_key,
+                    binding: "pull_request_changed".to_owned(),
+                    answer_type: CompiledType::String,
+                },
+                ceilings,
+            ),
+            commands,
+        }
+    }
+
+    fn opaque_snapshot(
+        disposition: RuntimeDisposition,
+        payload: serde_json::Value,
+        ceilings: &RuntimeCeilings,
+    ) -> RuntimeStateSnapshot {
+        RuntimeStateSnapshot::new(disposition, payload, ceilings).unwrap()
+    }
+
+    fn opaque_transition(
+        commands: Vec<KernelCommand>,
+        ceilings: &RuntimeCeilings,
+    ) -> RuntimeTransition {
+        RuntimeTransition {
+            idempotency_key: "event:event-received".to_owned(),
+            expected_task_revision: 3,
+            expected_goal_revision: 0,
+            snapshot: opaque_snapshot(
+                RuntimeDisposition::Returned,
+                json!({"complete": true}),
+                ceilings,
+            ),
+            commands,
+        }
+    }
+
+    #[test]
+    fn semantic_event_replaces_a_persisted_wait_with_one_persisted_approval() {
+        let ceilings = RuntimeCeilings::default();
+        let event_key = RuntimeCommandKey::new("r3-f0-event").unwrap();
+        let approval_key = RuntimeCommandKey::new("r4-f0-approval").unwrap();
+        let source = source_wait(event_key.clone());
+        let current = snapshot(
+            KiteFrameState::WaitingForEvent {
+                command_key: event_key.clone(),
+            },
+            &ceilings,
+        );
+        let approval = KernelCommand {
+            schema_version: 1,
+            key: approval_key.clone(),
+            payload: KernelCommandPayload::RequestApproval(RequestApproval {
+                question: "Approve?".to_owned(),
+                answer_schema: ClosedSchema::string(),
+            }),
+        };
+        let transition = approval_transition(approval_key, vec![approval], &ceilings);
+
+        reconcile_transition_commands(
+            &current,
+            &semantic_event(event_key),
+            &transition,
+            &source,
+            std::slice::from_ref(&source),
+            3,
+            &ceilings,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn semantic_event_cannot_replace_a_wait_with_a_phantom_final_approval() {
+        let ceilings = RuntimeCeilings::default();
+        let event_key = RuntimeCommandKey::new("r3-f0-event").unwrap();
+        let approval_key = RuntimeCommandKey::new("r4-f0-approval").unwrap();
+        let source = source_wait(event_key.clone());
+        let current = snapshot(
+            KiteFrameState::WaitingForEvent {
+                command_key: event_key.clone(),
+            },
+            &ceilings,
+        );
+        let transition = approval_transition(approval_key, Vec::new(), &ceilings);
+
+        assert!(matches!(
+            reconcile_transition_commands(
+                &current,
+                &semantic_event(event_key),
+                &transition,
+                &source,
+                std::slice::from_ref(&source),
+                3,
+                &ceilings,
+            ),
+            Err(StoreError::AgentTransitionInvalid(message))
+                if message.contains("replacement snapshot wait")
+        ));
+    }
+
+    #[test]
+    fn semantic_event_requires_the_source_wait_to_match_the_current_snapshot() {
+        let ceilings = RuntimeCeilings::default();
+        let event_key = RuntimeCommandKey::new("r3-f0-event").unwrap();
+        let approval_key = RuntimeCommandKey::new("r4-f0-approval").unwrap();
+        let source = source_wait(event_key.clone());
+        let current = snapshot(
+            KiteFrameState::WaitingForHarness {
+                command_key: RuntimeCommandKey::new("r3-f0-harness").unwrap(),
+            },
+            &ceilings,
+        );
+        let approval = KernelCommand {
+            schema_version: 1,
+            key: approval_key.clone(),
+            payload: KernelCommandPayload::RequestApproval(RequestApproval {
+                question: "Approve?".to_owned(),
+                answer_schema: ClosedSchema::string(),
+            }),
+        };
+        let transition = approval_transition(approval_key, vec![approval], &ceilings);
+
+        assert!(matches!(
+            reconcile_transition_commands(
+                &current,
+                &semantic_event(event_key),
+                &transition,
+                &source,
+                std::slice::from_ref(&source),
+                3,
+                &ceilings,
+            ),
+            Err(StoreError::AgentTransitionInvalid(message))
+                if message.contains("source command does not match the current snapshot wait")
+        ));
+    }
+
+    #[test]
+    fn opaque_runtime_wait_reconciliation_preserves_the_bounded_kernel_handoff() {
+        let ceilings = RuntimeCeilings::default();
+        let event_key = RuntimeCommandKey::new("r3-f0-event").unwrap();
+        let source = source_wait(event_key.clone());
+        let current = opaque_snapshot(
+            RuntimeDisposition::Running,
+            json!({"waiting": "event"}),
+            &ceilings,
+        );
+        let transition = opaque_transition(Vec::new(), &ceilings);
+
+        reconcile_transition_commands(
+            &current,
+            &semantic_event(event_key),
+            &transition,
+            &source,
+            std::slice::from_ref(&source),
+            3,
+            &ceilings,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn opaque_runtime_wait_reconciliation_requires_the_matching_event_and_consumes_the_source() {
+        let ceilings = RuntimeCeilings::default();
+        let event_key = RuntimeCommandKey::new("r3-f0-event").unwrap();
+        let source = source_wait(event_key.clone());
+        let current = opaque_snapshot(
+            RuntimeDisposition::Running,
+            json!({"waiting": "event"}),
+            &ceilings,
+        );
+        let wrong_event = RuntimeEvent::ContextResolved {
+            event_id: "context-received".to_owned(),
+            command_key: event_key.clone(),
+            evidence_ids: Vec::new(),
+        };
+        assert!(matches!(
+            reconcile_transition_commands(
+                &current,
+                &wrong_event,
+                &opaque_transition(Vec::new(), &ceilings),
+                &source,
+                std::slice::from_ref(&source),
+                3,
+                &ceilings,
+            ),
+            Err(StoreError::AgentTransitionInvalid(message)) if message.contains("event kind")
+        ));
+
+        let replayed_source = KernelCommand {
+            schema_version: 1,
+            key: event_key.clone(),
+            payload: KernelCommandPayload::WaitForEvent(WaitForEvent {
+                event_type: "github.pull_request.changed.v1".to_owned(),
+                correlation: json!({"repository": "acme/widgets"}),
+            }),
+        };
+        assert!(matches!(
+            reconcile_transition_commands(
+                &current,
+                &semantic_event(event_key),
+                &opaque_transition(vec![replayed_source], &ceilings),
+                &source,
+                std::slice::from_ref(&source),
+                3,
+                &ceilings,
+            ),
+            Err(StoreError::AgentTransitionInvalid(message))
+                if message.contains("consumed source wait")
+        ));
+    }
 }

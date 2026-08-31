@@ -11,6 +11,7 @@ use serde_json::json;
 use uuid::Uuid;
 
 const SUPPORT: &str = include_str!("fixtures/dsl/support.kite");
+const AGENT_BABYSIT_PR: &str = include_str!("fixtures/dsl/agent_babysit_pr.kite");
 
 fn ceilings() -> Limits {
     Limits {
@@ -331,4 +332,76 @@ fn legacy_workflow_identity_and_json_remain_version_one() {
             .values()
             .all(|task| task.get("model_role").is_none())
     );
+}
+
+#[test]
+fn paired_context_and_wait_declarations_compile_to_closed_optional_ir() {
+    let source = r#"
+agent ingress_agent(repository: string, pull_request: integer) -> string {
+  entry inspect(repository = repository, pull_request = pull_request)
+  context pull_request_context {
+    evidence_type: "github.pull_request.context.v1"
+    subject: { repository: repository pull_request: pull_request }
+  }
+  wait pull_request_changed {
+    event_type: "github.pull_request.changed.v1"
+    correlation: { repository: repository pull_request: pull_request }
+    approval: "Approve the next pull-request action?"
+  }
+  task inspect(repository: string, pull_request: integer) -> string {
+    model reasoning prompt """Inspect.""" tools []
+    on ok(answer: string) { done answer }
+  }
+}
+
+"#;
+
+    let compiled = compile(source, &catalog([]), &ceilings()).expect("paired declarations compile");
+    let context = compiled.context.expect("context is present");
+    let wait = compiled.wait.expect("wait is present");
+    assert_eq!(context.binding, "pull_request_context");
+    assert_eq!(context.subject["repository"], "repository");
+    assert_eq!(wait.binding, "pull_request_changed");
+    assert_eq!(wait.correlation["pull_request"], "pull_request");
+    assert_eq!(wait.approval, "Approve the next pull-request action?");
+
+    for orphan in [
+        source.replace(
+            r#"  wait pull_request_changed {
+    event_type: "github.pull_request.changed.v1"
+    correlation: { repository: repository pull_request: pull_request }
+    approval: "Approve the next pull-request action?"
+  }
+"#,
+            "",
+        ),
+        source.replace(
+            r#"  context pull_request_context {
+    evidence_type: "github.pull_request.context.v1"
+    subject: { repository: repository pull_request: pull_request }
+  }
+"#,
+            "",
+        ),
+    ] {
+        assert!(compile(&orphan, &catalog([]), &ceilings()).is_err());
+    }
+}
+
+#[test]
+fn legacy_agent_serialization_and_digest_omit_ingress_declarations() {
+    let compiled = compile(
+        AGENT_BABYSIT_PR,
+        &catalog([tool("github/context")]),
+        &Limits::default(),
+    )
+    .expect("legacy agent compiles");
+    let expected: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/dsl/agent_babysit_pr.compiled.json"))
+            .expect("agent golden fixture is valid JSON");
+
+    assert_eq!(compiled.definition_hash, expected["definition_hash"]);
+    let serialized = serde_json::to_value(compiled).expect("legacy agent serializes");
+    assert!(serialized.get("context").is_none());
+    assert!(serialized.get("wait").is_none());
 }

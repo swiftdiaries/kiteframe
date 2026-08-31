@@ -820,13 +820,25 @@ fn parse_closed_schema(value: &Value, name: &str) -> Result<ClosedSchema, Ingres
         "number" => primitive_schema(object, name, ClosedSchema::number),
         "string" => primitive_schema(object, name, ClosedSchema::string),
         "object" => parse_closed_object_schema(object, name),
-        "array" => Err(IngressError::Invalid(format!(
-            "{name} schema arrays are unavailable until an item bound is defined"
-        ))),
+        "array" => parse_closed_array_schema(object, name),
         _ => Err(IngressError::Invalid(format!(
             "{name} schema type {kind:?} is unsupported"
         ))),
     }
+}
+
+fn parse_closed_array_schema(
+    object: &serde_json::Map<String, Value>,
+    name: &str,
+) -> Result<ClosedSchema, IngressError> {
+    require_exact_schema_keys(object, &["type", "items"], name)?;
+    let items = object
+        .get("items")
+        .ok_or_else(|| IngressError::Invalid(format!("{name} array items are required")))?;
+    Ok(ClosedSchema::array(parse_closed_schema(
+        items,
+        &format!("{name}[]"),
+    )?))
 }
 
 fn primitive_schema(
@@ -954,24 +966,34 @@ fn validate_identifier(kind: &str, value: &str) -> Result<(), IngressError> {
 }
 
 fn validate_semantic_type(kind: &str, value: &str) -> Result<(), IngressError> {
-    if value.len() > MAX_CONNECTOR_IDENTIFIER_LENGTH
-        || !value.contains('.')
-        || !value.rsplit_once('.').is_some_and(|(_, version)| {
-            version.strip_prefix('v').is_some_and(|number| {
-                !number.is_empty()
-                    && number.bytes().all(|byte| byte.is_ascii_digit())
-                    && number.parse::<u32>().is_ok_and(|value| value > 0)
-            })
-        })
-        || !value.bytes().all(|byte| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'-' | b'_')
-        })
-    {
+    if !valid_semantic_name(value) {
         return Err(IngressError::Invalid(format!(
             "{kind} must be a lowercase dotted semantic name ending in .v<positive integer>"
         )));
     }
     Ok(())
+}
+
+pub(crate) fn valid_semantic_name(value: &str) -> bool {
+    value.len() <= MAX_CONNECTOR_IDENTIFIER_LENGTH
+        && value.rsplit_once('.').is_some_and(|(prefix, version)| {
+            !prefix.is_empty()
+                && prefix.split('.').all(valid_semantic_component)
+                && version.strip_prefix('v').is_some_and(|number| {
+                    !number.is_empty()
+                        && !number.starts_with('0')
+                        && number.bytes().all(|byte| byte.is_ascii_digit())
+                        && number.parse::<u32>().is_ok_and(|number| number > 0)
+                })
+        })
+}
+
+fn valid_semantic_component(value: &str) -> bool {
+    let mut bytes = value.bytes();
+    matches!(bytes.next(), Some(byte) if byte.is_ascii_lowercase())
+        && bytes.all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
+        })
 }
 
 fn validate_classification(value: &str) -> Result<(), IngressError> {

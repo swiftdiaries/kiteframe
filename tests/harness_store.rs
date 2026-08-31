@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::sync::Arc;
 
 use kiteframe::{
-    AgentCommandId, CreateSession, PostgresStore, PrincipalId, StoreError,
+    AgentCommandId, CreateSession, PostgresStore, PrincipalId, SessionId, StoreError, UserTaskId,
     harness::{
         HarnessApprovalDecision, HarnessEventEnvelope, HarnessInvocationEvent, HarnessInvocationId,
         HarnessProfileId, HarnessTransport,
@@ -89,6 +89,8 @@ impl IsolatedMigrationDatabase {
 struct HarnessStoreFixture {
     store: Arc<PostgresStore>,
     pool: PgPool,
+    session_id: SessionId,
+    task_id: UserTaskId,
     command_id: AgentCommandId,
     transition_id: Uuid,
     profile_id: HarnessProfileId,
@@ -103,6 +105,7 @@ impl HarnessStoreFixture {
         };
         let store = Arc::new(PostgresStore::connect(&database_url).await.unwrap());
         let principal = PrincipalId::new(format!("harness-store-{}", Uuid::now_v7())).unwrap();
+        let task_principal = principal.as_str().to_owned();
         let session = store
             .create_session(CreateSession {
                 principal,
@@ -130,10 +133,11 @@ impl HarnessStoreFixture {
         sqlx::query(
             "INSERT INTO user_tasks \
              (id, session_id, principal, definition_id, submission_idempotency_key, request_digest, target, preferences) \
-             VALUES ($1, $2, 'harness-store', $3, $4, 'sha256:task', '{}'::jsonb, '{}'::jsonb)",
+             VALUES ($1, $2, $3, $4, $5, 'sha256:task', '{}'::jsonb, '{}'::jsonb)",
         )
         .bind(task_id)
         .bind(session.id.as_uuid())
+        .bind(task_principal)
         .bind(definition_id)
         .bind(format!("submit-{}", Uuid::now_v7()))
         .execute(&pool)
@@ -170,6 +174,19 @@ impl HarnessStoreFixture {
         .execute(&pool)
         .await
         .unwrap();
+        sqlx::query(
+            "UPDATE user_tasks SET state = 'running', operational_status = 'runnable', revision = 1 \
+             WHERE id = $1",
+        )
+        .bind(task_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO goal_states (task_id, phase) VALUES ($1, 'active')")
+            .bind(task_id)
+            .execute(&pool)
+            .await
+            .unwrap();
         let profile_id = HarnessProfileId::new(format!("test-harness-{}", Uuid::now_v7())).unwrap();
         let profile_digest = "sha256:profile-a".to_owned();
         store
@@ -186,6 +203,8 @@ impl HarnessStoreFixture {
         Some(Self {
             store,
             pool,
+            session_id: session.id,
+            task_id: UserTaskId::new(task_id),
             command_id,
             transition_id,
             profile_id,
@@ -354,6 +373,25 @@ impl HarnessStoreFixture {
     }
 }
 
+async fn invocation_and_command_snapshot(
+    fixture: &HarnessStoreFixture,
+    invocation_id: &HarnessInvocationId,
+) -> serde_json::Value {
+    sqlx::query_scalar::<_, serde_json::Value>(
+        "SELECT json_build_object(\
+            'invocation', row_to_json(i), \
+            'command', row_to_json(c)\
+         ) \
+         FROM harness_invocations i \
+         JOIN agent_commands c ON c.id = i.command_id \
+         WHERE i.invocation_id = $1",
+    )
+    .bind(invocation_id.as_uuid())
+    .fetch_one(&fixture.pool)
+    .await
+    .unwrap()
+}
+
 #[test]
 fn harness_migration_has_closed_state_and_identity_guards() {
     let sql = std::fs::read_to_string("migrations/0014_harness_plugins.sql")
@@ -450,11 +488,21 @@ fn gate_a_migration_backfills_v1_event_identity_and_removes_zero_attestation() {
 
 #[tokio::test]
 async fn harness_receipt_closure_migrates_fresh_and_upgrades_through_0019() {
+    let through_0019 = sqlx::migrate::Migrator {
+        migrations: Cow::Owned(
+            MIGRATOR
+                .iter()
+                .filter(|migration| migration.version <= 19)
+                .cloned()
+                .collect(),
+        ),
+        ..sqlx::migrate::Migrator::DEFAULT
+    };
     let Some(fresh) = IsolatedMigrationDatabase::new().await else {
         eprintln!("SKIP harness receipt closure migration: DATABASE_URL is not set");
         return;
     };
-    MIGRATOR
+    through_0019
         .run(&fresh.pool)
         .await
         .expect("fresh migrations through 0019 succeed");
@@ -637,7 +685,7 @@ async fn harness_receipt_closure_migrates_fresh_and_upgrades_through_0019() {
             .await
             .unwrap();
     assert_eq!(through_0018_versions, (1..=18).collect::<Vec<_>>());
-    MIGRATOR
+    through_0019
         .run(&upgrade.pool)
         .await
         .expect("upgrade from populated 0018 through 0019 succeeds");
@@ -682,6 +730,17 @@ async fn harness_receipt_closure_migrates_fresh_and_upgrades_through_0019() {
             _ => panic!("unexpected migrated state: {state}"),
         }
     }
+    MIGRATOR
+        .run(&upgrade.pool)
+        .await
+        .expect("later migrations remain compatible with populated 0019 receipts");
+    let current_versions: Vec<i64> = MIGRATOR.iter().map(|migration| migration.version).collect();
+    let migrated_versions: Vec<i64> =
+        sqlx::query_scalar("SELECT version FROM _sqlx_migrations ORDER BY version")
+            .fetch_all(&upgrade.pool)
+            .await
+            .unwrap();
+    assert_eq!(migrated_versions, current_versions);
     let store = PostgresStore::connect(&upgrade.database_url).await.unwrap();
     for invocation_id in invocation_ids {
         let stored_limit: i64 = sqlx::query_scalar(
@@ -764,6 +823,84 @@ async fn default_attempt_limit_has_exact_prepared_started_retry_sequence() {
             (HarnessInvocationState::Started, 2, false),
             (HarnessInvocationState::Started, 2, true),
         ]
+    );
+}
+
+#[tokio::test]
+async fn atomic_harness_start_rejects_cross_task_and_revision_drift_without_mutation() {
+    let Some(first) = HarnessStoreFixture::new().await else {
+        return;
+    };
+    let Some(second) = HarnessStoreFixture::new().await else {
+        return;
+    };
+    let own = first.prepare("sha256:atomic-own").await.unwrap();
+    let foreign = second.prepare("sha256:atomic-foreign").await.unwrap();
+
+    let own_before = invocation_and_command_snapshot(&first, &own.invocation_id).await;
+    let foreign_before = invocation_and_command_snapshot(&second, &foreign.invocation_id).await;
+
+    let revision_error = first
+        .store
+        .mark_agent_harness_invocation_started_for_test(
+            &first.session_id,
+            &first.task_id,
+            &own.invocation_id,
+            own.attempt,
+            2,
+            own.command_revision,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(revision_error, StoreError::RevisionConflict),
+        "unexpected revision-drift error: {revision_error:?}"
+    );
+    assert_eq!(
+        invocation_and_command_snapshot(&first, &own.invocation_id).await,
+        own_before
+    );
+
+    let command_revision_error = first
+        .store
+        .mark_agent_harness_invocation_started_for_test(
+            &first.session_id,
+            &first.task_id,
+            &own.invocation_id,
+            own.attempt,
+            1,
+            own.command_revision + 1,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(command_revision_error, StoreError::RevisionConflict),
+        "unexpected command-revision error: {command_revision_error:?}"
+    );
+    assert_eq!(
+        invocation_and_command_snapshot(&first, &own.invocation_id).await,
+        own_before
+    );
+
+    let cross_task_error = first
+        .store
+        .mark_agent_harness_invocation_started_for_test(
+            &first.session_id,
+            &first.task_id,
+            &foreign.invocation_id,
+            foreign.attempt,
+            1,
+            foreign.command_revision,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(cross_task_error, StoreError::RevisionConflict),
+        "unexpected cross-task error: {cross_task_error:?}"
+    );
+    assert_eq!(
+        invocation_and_command_snapshot(&second, &foreign.invocation_id).await,
+        foreign_before
     );
 }
 

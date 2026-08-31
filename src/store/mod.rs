@@ -1,6 +1,7 @@
 mod agent;
 mod connector;
 mod context_bundle;
+pub(crate) mod context_result;
 mod event_ingress;
 mod event_wait;
 mod harness;

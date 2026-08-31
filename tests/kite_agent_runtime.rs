@@ -367,6 +367,368 @@ fn start_is_deterministic_and_emits_one_complete_harness_payload() {
 }
 
 #[test]
+fn explicit_context_and_wait_declarations_drive_the_slice_four_runtime_sequence() {
+    let fixture = RuntimeFixture::from_source(
+        r#"agent declared_sequence(repository: string, pull_request: integer) -> string {
+  entry inspect(repository = repository, pull_request = pull_request)
+  events ["github.pull_request.changed.v1"]
+  context pull_request_context {
+    evidence_type: "github.pull_request.context.v1"
+    subject: { repository: repository pull_request: pull_request }
+  }
+  wait pull_request_changed {
+    event_type: "github.pull_request.changed.v1"
+    correlation: { repository: repository pull_request: pull_request }
+    approval: "Approve the next pull-request action?"
+  }
+  limits { steps: 20 model_turns_per_task: 5 tool_calls_per_response: 2 parallel_branches: 2 response_item_bytes: 4096 active_execution_seconds: 30 elapsed_seconds: 60 }
+  task inspect(repository: string, pull_request: integer) -> string {
+    model reasoning prompt """Inspect.""" tools []
+    on ok(answer: string) { done answer }
+  }
+}"#,
+        RuntimeCeilings::default(),
+    );
+
+    let start = fixture.runtime.start(fixture.start_input()).unwrap();
+    assert_eq!(
+        (start.expected_task_revision, start.expected_goal_revision),
+        (0, 0)
+    );
+    let [context] = start.commands.as_slice() else {
+        panic!("start emits one context command");
+    };
+    assert_eq!(context.key.as_str(), "r1-f0-context");
+    assert!(matches!(
+        context.payload,
+        KernelCommandPayload::RequestContext(_)
+    ));
+    assert_eq!(
+        fixture.decode(&start.snapshot).frames[&KiteFrameId::new(0)].state,
+        KiteFrameState::WaitingForContext {
+            command_key: context.key.clone(),
+        }
+    );
+
+    let wrong_key = RuntimeEvent::ContextResolved {
+        event_id: "context-wrong-key".into(),
+        command_key: RuntimeCommandKey::new("r1-f0-harness").unwrap(),
+        evidence_ids: Vec::new(),
+    };
+    assert!(
+        fixture
+            .handle_event(
+                start.snapshot.clone(),
+                1,
+                OperationalStatus::WaitingForContext,
+                &wrong_key,
+            )
+            .is_err()
+    );
+    let wrong_type = RuntimeEvent::HarnessResult {
+        event_id: "context-wrong-type".into(),
+        command_key: context.key.clone(),
+        outcome: "ok".into(),
+        fields: json!({"answer": "ignored"}),
+        evidence_id: EvidenceId::new(Uuid::from_u128(101)),
+        history: Vec::new(),
+    };
+    assert!(
+        fixture
+            .handle_event(
+                start.snapshot.clone(),
+                1,
+                OperationalStatus::WaitingForContext,
+                &wrong_type,
+            )
+            .is_err()
+    );
+    let wrong_order = RuntimeEvent::SemanticEvent {
+        event_id: "context-wrong-order".into(),
+        command_key: context.key.clone(),
+        event_type: "github.pull_request.changed.v1".into(),
+        data: json!({"repository": "acme/payments", "pull_request": 142}),
+    };
+    assert!(
+        fixture
+            .handle_event(
+                start.snapshot.clone(),
+                1,
+                OperationalStatus::WaitingForContext,
+                &wrong_order,
+            )
+            .is_err()
+    );
+
+    let context_event = RuntimeEvent::ContextResolved {
+        event_id: "context-resolved".into(),
+        command_key: context.key.clone(),
+        evidence_ids: vec![EvidenceId::new(Uuid::from_u128(100))],
+    };
+    let after_context = fixture
+        .handle_event(
+            start.snapshot,
+            1,
+            OperationalStatus::WaitingForContext,
+            &context_event,
+        )
+        .unwrap();
+    assert_eq!(
+        (
+            after_context.expected_task_revision,
+            after_context.expected_goal_revision
+        ),
+        (1, 0)
+    );
+    let [harness] = after_context.commands.as_slice() else {
+        panic!("context resolution emits one harness command");
+    };
+    assert_eq!(harness.key.as_str(), "r2-f0-harness");
+    assert!(matches!(
+        harness.payload,
+        KernelCommandPayload::InvokeHarness(_)
+    ));
+    let wrong_harness_frame = RuntimeEvent::HarnessResult {
+        event_id: "harness-wrong-frame".into(),
+        command_key: RuntimeCommandKey::new("r2-f1-harness").unwrap(),
+        outcome: "ok".into(),
+        fields: json!({"answer": "ignored"}),
+        evidence_id: EvidenceId::new(Uuid::from_u128(103)),
+        history: Vec::new(),
+    };
+    assert!(
+        fixture
+            .handle_event(
+                after_context.snapshot.clone(),
+                2,
+                OperationalStatus::WaitingForHarness,
+                &wrong_harness_frame,
+            )
+            .is_err()
+    );
+    assert_eq!(
+        fixture.decode(&after_context.snapshot).frames[&KiteFrameId::new(0)].state,
+        KiteFrameState::WaitingForHarness {
+            command_key: harness.key.clone(),
+        }
+    );
+
+    let after_harness = fixture
+        .handle_harness_at(
+            after_context.snapshot,
+            harness,
+            "ok",
+            json!({"answer": "inspected"}),
+            2,
+            "harness-succeeded",
+            Uuid::from_u128(102),
+            history(0, "inspected"),
+        )
+        .unwrap();
+    assert_eq!(
+        (
+            after_harness.expected_task_revision,
+            after_harness.expected_goal_revision
+        ),
+        (2, 0)
+    );
+    let [wait] = after_harness.commands.as_slice() else {
+        panic!("successful harness emits one event wait");
+    };
+    assert_eq!(wait.key.as_str(), "r3-f0-event");
+    assert!(matches!(
+        wait.payload,
+        KernelCommandPayload::WaitForEvent(_)
+    ));
+    assert_eq!(
+        fixture.decode(&after_harness.snapshot).frames[&KiteFrameId::new(0)].state,
+        KiteFrameState::WaitingForEvent {
+            command_key: wait.key.clone(),
+        }
+    );
+
+    let semantic_event = RuntimeEvent::SemanticEvent {
+        event_id: "event-received".into(),
+        command_key: wait.key.clone(),
+        event_type: "github.pull_request.changed.v1".into(),
+        data: json!({"repository": "acme/payments", "pull_request": 142}),
+    };
+    let after_event = fixture
+        .handle_event(
+            after_harness.snapshot,
+            3,
+            OperationalStatus::WaitingForEvent,
+            &semantic_event,
+        )
+        .unwrap();
+    assert_eq!(
+        (
+            after_event.expected_task_revision,
+            after_event.expected_goal_revision
+        ),
+        (3, 0)
+    );
+    let [approval] = after_event.commands.as_slice() else {
+        panic!("matching event emits one pending approval");
+    };
+    assert_eq!(approval.key.as_str(), "r4-f0-approval");
+    assert!(matches!(
+        approval.payload,
+        KernelCommandPayload::RequestApproval(_)
+    ));
+    assert_eq!(
+        fixture.decode(&after_event.snapshot).frames[&KiteFrameId::new(0)].state,
+        KiteFrameState::WaitingForFinalApproval {
+            command_key: approval.key.clone(),
+            binding: "pull_request_changed".into(),
+            answer_type: CompiledType::String,
+        }
+    );
+    let pending_snapshot = after_event.snapshot.clone();
+    let approval_result = RuntimeEvent::ApprovalResult {
+        event_id: "approval-must-stay-pending".into(),
+        command_key: approval.key.clone(),
+        answer: json!("approved"),
+    };
+    assert!(
+        fixture
+            .handle_event(
+                pending_snapshot.clone(),
+                4,
+                OperationalStatus::WaitingForApproval,
+                &approval_result,
+            )
+            .is_err()
+    );
+    assert_eq!(
+        fixture.decode(&pending_snapshot).frames[&KiteFrameId::new(0)].state,
+        KiteFrameState::WaitingForFinalApproval {
+            command_key: approval.key.clone(),
+            binding: "pull_request_changed".into(),
+            answer_type: CompiledType::String,
+        }
+    );
+
+    let failed_approval = RuntimeEvent::CommandFailed {
+        event_id: "approval-provider-failed".into(),
+        command_key: approval.key.clone(),
+        code: "approval_provider_unavailable".into(),
+    };
+    let failure = fixture
+        .handle_event(
+            pending_snapshot,
+            4,
+            OperationalStatus::WaitingForApproval,
+            &failed_approval,
+        )
+        .unwrap();
+    assert_eq!(
+        failure.snapshot.disposition,
+        RuntimeDisposition::Terminating
+    );
+    assert_eq!(failure.commands.len(), 1);
+    assert!(matches!(
+        failure.commands[0].payload,
+        KernelCommandPayload::FailTask(_)
+    ));
+}
+
+#[test]
+fn declarations_resolve_definition_inputs_when_entry_arguments_are_renamed() {
+    let fixture = RuntimeFixture::from_source(
+        r#"agent declared_alias(repository: string, pull_request: integer) -> string {
+  entry inspect(repo = repository, number = pull_request)
+  events ["github.pull_request.changed.v1"]
+  context pull_request_context {
+    evidence_type: "github.pull_request.context.v1"
+    subject: { repository: repository pull_request: pull_request }
+  }
+  wait pull_request_changed {
+    event_type: "github.pull_request.changed.v1"
+    correlation: { repository: repository pull_request: pull_request }
+    approval: "Approve the next pull-request action?"
+  }
+  limits { steps: 20 model_turns_per_task: 5 tool_calls_per_response: 2 parallel_branches: 2 response_item_bytes: 4096 active_execution_seconds: 30 elapsed_seconds: 60 }
+  task inspect(repo: string, number: integer) -> string {
+    model reasoning prompt """Inspect.""" tools []
+    on ok(answer: string) { done answer }
+  }
+}"#,
+        RuntimeCeilings::default(),
+    );
+
+    let start = fixture.runtime.start(fixture.start_input()).unwrap();
+    assert!(
+        start.snapshot.payload["frames"]["0"]
+            .get("definitionInputBindings")
+            .is_none(),
+        "kite.v1 snapshots retain their exact frame shape"
+    );
+    let [context] = start.commands.as_slice() else {
+        panic!("start emits one context command");
+    };
+    let KernelCommandPayload::RequestContext(context_payload) = &context.payload else {
+        panic!("start emits RequestContext");
+    };
+    assert_eq!(
+        context_payload.subject,
+        json!({"repository": "acme/payments", "pull_request": 142})
+    );
+
+    let context_event = RuntimeEvent::ContextResolved {
+        event_id: "context-resolved".into(),
+        command_key: context.key.clone(),
+        evidence_ids: vec![EvidenceId::new(Uuid::from_u128(104))],
+    };
+    let after_context = fixture
+        .handle_event(
+            start.snapshot,
+            1,
+            OperationalStatus::WaitingForContext,
+            &context_event,
+        )
+        .unwrap();
+    let [harness] = after_context.commands.as_slice() else {
+        panic!("context resolution emits one harness command");
+    };
+    let after_harness = fixture
+        .handle_harness_at(
+            after_context.snapshot,
+            harness,
+            "ok",
+            json!({"answer": "inspected"}),
+            2,
+            "harness-succeeded",
+            Uuid::from_u128(105),
+            history(0, "inspected"),
+        )
+        .unwrap();
+    let [wait] = after_harness.commands.as_slice() else {
+        panic!("successful root harness emits one event wait");
+    };
+    let KernelCommandPayload::WaitForEvent(wait_payload) = &wait.payload else {
+        panic!("successful root harness emits WaitForEvent");
+    };
+    assert_eq!(
+        wait_payload.correlation,
+        json!({"repository": "acme/payments", "pull_request": 142})
+    );
+}
+
+#[test]
+fn legacy_definitions_still_start_with_a_harness_command() {
+    let fixture = RuntimeFixture::simple("on ok(answer: string) { done answer }");
+    let start = fixture.runtime.start(fixture.start_input()).unwrap();
+
+    assert_eq!(start.commands.len(), 1);
+    assert_eq!(start.commands[0].key.as_str(), "r1-f0-harness");
+    assert!(matches!(
+        start.commands[0].payload,
+        KernelCommandPayload::InvokeHarness(_)
+    ));
+}
+
+#[test]
 fn harness_result_schema_preserves_each_outcomes_exact_field_contract() {
     let fixture = RuntimeFixture::simple(
         r#"on ok(answer: string) { done answer }

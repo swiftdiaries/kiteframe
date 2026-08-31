@@ -1,6 +1,6 @@
 #![cfg(feature = "test-support")]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
@@ -8,14 +8,16 @@ use std::time::Duration;
 use kiteframe::dsl::{Limits, compile};
 use kiteframe::{
     AgentKernel, AgentRuntime, AgentRuntimeError, AgentSelector, CancelUserTask, CatalogTool,
-    ClaimAgentCommand, ClosedSchema, CompleteAgentCommand, CreateSession, EffectKind, EvidenceId,
-    FrameCommand, FrameId, GoalContract, GoalPhase, IdempotencyKey, KernelCommand,
+    ClaimAgentCommand, ClosedSchema, CompleteAgentCommand, ConnectorConfiguration, ConnectorId,
+    ConnectorLimits, ConnectorRole, ContextDefinition, ContextRole, CreateSession, EffectKind,
+    EvidenceId, FrameCommand, FrameId, GoalContract, GoalPhase, IdempotencyKey, KernelCommand,
     KernelCommandPayload, NewChild, NewPermissionRequest, OperationalStatus, PauseUserTask,
     PermissionRequestId, PolicyRevision, PolicyUpdate, PostgresStore, PrincipalId, RecoverySupport,
-    RequestContext, ResumeUserTask, RunId, RuntimeCeilings, RuntimeCommandKey, RuntimeDisposition,
-    RuntimeEvent, RuntimeStart, RuntimeStateSnapshot, RuntimeTransition, SessionId, StartAgent,
-    StartRun, StoreError, SubmitUserTask, SuccessCriterion, TaskLifecycle, TaskOwnerAuthorizer,
-    TaskPreferences, TaskTarget, ToolCatalogSnapshot, UserTaskId,
+    RegisterConnectorConfiguration, RequestContext, ResumeUserTask, RunId, RuntimeCeilings,
+    RuntimeCommandKey, RuntimeDisposition, RuntimeEvent, RuntimeStart, RuntimeStateSnapshot,
+    RuntimeTransition, SessionId, StartAgent, StartRun, StoreError, SubmitUserTask,
+    SuccessCriterion, TaskLifecycle, TaskOwnerAuthorizer, TaskPreferences, TaskTarget,
+    ToolCatalogSnapshot, UserTaskId,
 };
 use serde_json::json;
 use sqlx::Row;
@@ -32,6 +34,7 @@ struct ChildRun {
     child_id: FrameId,
     sibling_id: FrameId,
     descriptor_digest: String,
+    context_evidence_type: String,
 }
 
 #[test]
@@ -67,6 +70,43 @@ async fn child_run(application_name: &str) -> ChildRun {
     );
     let principal =
         PrincipalId::new(format!("lock-test-{}", Uuid::now_v7())).expect("valid principal");
+    let context_evidence_type = format!("lock.context.{}.v1", Uuid::now_v7().simple());
+    let context_connector =
+        PrincipalId::new(format!("lock-context-{}", Uuid::now_v7())).expect("valid connector");
+    store
+        .register_connector_configuration(
+            &context_connector,
+            &RegisterConnectorConfiguration {
+                connector_id: ConnectorId::new(format!("lock-context-{}", Uuid::now_v7().simple()))
+                    .expect("valid connector id"),
+                idempotency_key: IdempotencyKey::new(format!(
+                    "lock-context-registration-{}",
+                    Uuid::now_v7()
+                ))
+                .expect("valid context registration idempotency key"),
+                configuration: ConnectorConfiguration {
+                    schema_version: 1,
+                    limits: ConnectorLimits {
+                        max_normalized_event_bytes: 1_024,
+                        max_rejected_metadata_bytes: 1_024,
+                        max_context_request_bytes: 1_024,
+                        max_artifact_metadata_bytes: 1_024,
+                        max_context_bundle_bytes: 1_024,
+                    },
+                    roles: vec![ConnectorRole::Context(ContextRole {
+                        role_id: "lock-context".to_owned(),
+                        context_definitions: vec![ContextDefinition {
+                            evidence_type: context_evidence_type.clone(),
+                            subject_schema: ClosedSchema::object("subject", BTreeMap::new()),
+                            artifact_schema: ClosedSchema::object("artifact", BTreeMap::new()),
+                        }],
+                    })],
+                    bindings: vec![],
+                },
+            },
+        )
+        .await
+        .expect("register unique lock-test context definition");
     let session = store
         .create_session(CreateSession {
             principal: principal.clone(),
@@ -166,6 +206,7 @@ async fn child_run(application_name: &str) -> ChildRun {
         descriptor_digest: catalog.tools()["docs/search"]
             .descriptor_digest()
             .to_owned(),
+        context_evidence_type,
     }
 }
 
@@ -300,7 +341,9 @@ async fn accepted_fork_agent_task(child: &ChildRun) -> UserTaskId {
         .id
 }
 
-struct LockStartRuntime;
+struct LockStartRuntime {
+    context_evidence_type: String,
+}
 
 impl AgentRuntime for LockStartRuntime {
     fn validate_agent(
@@ -324,7 +367,7 @@ impl AgentRuntime for LockStartRuntime {
                 schema_version: 1,
                 key: RuntimeCommandKey::new("context-1")?,
                 payload: KernelCommandPayload::RequestContext(RequestContext {
-                    evidence_type: "github.review_thread".to_owned(),
+                    evidence_type: self.context_evidence_type.clone(),
                     subject: json!({}),
                 }),
             }],
@@ -342,7 +385,9 @@ impl AgentRuntime for LockStartRuntime {
 fn agent_kernel(child: &ChildRun) -> Arc<AgentKernel> {
     Arc::new(AgentKernel::with_test_runtime(
         Arc::clone(&child.store),
-        Arc::new(LockStartRuntime),
+        Arc::new(LockStartRuntime {
+            context_evidence_type: child.context_evidence_type.clone(),
+        }),
         Arc::new(TaskOwnerAuthorizer::new(Arc::clone(&child.store))),
     ))
 }
@@ -906,7 +951,7 @@ async fn pause_winning_the_aggregate_lock_prevents_a_stale_pending_claim() {
         .expect("start agent");
     let pending = child
         .store
-        .dispatchable_agent_commands(256)
+        .dispatchable_agent_commands_for_task(&task_id, 256)
         .await
         .expect("list pending command")
         .into_iter()
@@ -986,7 +1031,7 @@ async fn pause_winning_the_aggregate_lock_prevents_a_stale_pending_claim() {
     assert!(
         child
             .store
-            .dispatchable_agent_commands(256)
+            .dispatchable_agent_commands_for_task(&task_id, 256)
             .await
             .expect("dispatch after pause")
             .into_iter()
@@ -1120,7 +1165,7 @@ async fn command_completion_and_session_close_share_ordered_command_locks() {
         .expect("start fork agent");
     let pending_root = child
         .store
-        .dispatchable_agent_commands(256)
+        .dispatchable_agent_commands_for_task(&task_id, 256)
         .await
         .expect("dispatch root")
         .into_iter()
@@ -1162,7 +1207,7 @@ async fn command_completion_and_session_close_share_ordered_command_locks() {
         .expect("split root");
     let pending_source = child
         .store
-        .dispatchable_agent_commands(256)
+        .dispatchable_agent_commands_for_task(&task_id, 256)
         .await
         .expect("dispatch children")
         .into_iter()

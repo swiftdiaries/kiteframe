@@ -73,6 +73,20 @@ impl PostgresStore {
             .bind(&request.data)
             .execute(&mut *tx)
             .await?;
+            sqlx::query(
+                "INSERT INTO semantic_event_dispatches \
+                 (connector_id, configuration_version, binding_id, provider_delivery_id, event_cursor) \
+                 VALUES ($1, $2, $3, $4, $5)",
+            )
+            .bind(request.connector_id.as_str())
+            .bind(configuration_version)
+            .bind(&request.binding_id)
+            .bind(&request.provider_delivery_id)
+            .bind(i64::try_from(cursor).map_err(|_| {
+                StoreError::InvalidData("semantic event cursor is malformed".to_owned())
+            })?)
+            .execute(&mut *tx)
+            .await?;
             ConnectorEventReceipt::Accepted(AcceptedSemanticEvent {
                 connector_id: request.connector_id.clone(),
                 configuration_version: request.configuration_version,

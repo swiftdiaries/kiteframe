@@ -297,6 +297,89 @@ impl PostgresStore {
         Ok(view)
     }
 
+    /// Dispatcher-only start fence. The aggregate is locked before the
+    /// invocation/command row so a pause, cancellation, or task-revision drift
+    /// cannot admit a plugin after context loading.
+    pub(crate) async fn mark_agent_harness_invocation_started(
+        &self,
+        session_id: &crate::SessionId,
+        task_id: &crate::UserTaskId,
+        invocation_id: &HarnessInvocationId,
+        expected_attempt: u64,
+        expected_task_revision: u64,
+        expected_command_revision: u64,
+    ) -> Result<HarnessInvocationView, StoreError> {
+        let mut tx = self.pool().begin().await?;
+        let aggregate = super::agent::lock_agent_aggregate(&mut tx, session_id, task_id).await?;
+        if aggregate.task_revision != expected_task_revision
+            || aggregate.task_lifecycle != crate::TaskLifecycle::Running
+            || aggregate.goal_phase != crate::GoalPhase::Active
+            || matches!(
+                aggregate.operational_status,
+                crate::OperationalStatus::Paused
+                    | crate::OperationalStatus::Blocked
+                    | crate::OperationalStatus::Finished
+            )
+        {
+            return Err(StoreError::RevisionConflict);
+        }
+        let (command_state, view) =
+            lock_harness_invocation_with_command(&mut tx, invocation_id).await?;
+        let revision: Option<i64> = sqlx::query_scalar(
+            "SELECT revision FROM agent_commands WHERE id = $1 AND task_id = $2 FOR UPDATE",
+        )
+        .bind(view.command_id.as_uuid())
+        .bind(task_id.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await?;
+        if revision.is_none()
+            || view.command_revision != expected_command_revision
+            || command_state != "claimed"
+            || u64::try_from(revision.unwrap_or(-1)).ok() != Some(expected_command_revision)
+            || view.state != HarnessInvocationState::Prepared
+            || view.attempt != expected_attempt
+        {
+            return Err(StoreError::RevisionConflict);
+        }
+        let view = update_invocation_state(
+            &mut tx,
+            invocation_id,
+            HarnessInvocationStateUpdate {
+                state: HarnessInvocationState::Started,
+                attempt: expected_attempt,
+                prompt_accepted: false,
+                terminal: false,
+                terminal_request_digest: None,
+                terminal_payload: None,
+            },
+        )
+        .await?;
+        tx.commit().await?;
+        Ok(view)
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub async fn mark_agent_harness_invocation_started_for_test(
+        &self,
+        session_id: &crate::SessionId,
+        task_id: &crate::UserTaskId,
+        invocation_id: &HarnessInvocationId,
+        expected_attempt: u64,
+        expected_task_revision: u64,
+        expected_command_revision: u64,
+    ) -> Result<HarnessInvocationView, StoreError> {
+        self.mark_agent_harness_invocation_started(
+            session_id,
+            task_id,
+            invocation_id,
+            expected_attempt,
+            expected_task_revision,
+            expected_command_revision,
+        )
+        .await
+    }
+
     pub async fn record_harness_retryable_failure(
         &self,
         invocation_id: &HarnessInvocationId,

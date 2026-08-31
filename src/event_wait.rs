@@ -9,22 +9,22 @@ use std::{
 use serde_json::Value;
 
 use crate::{
-    AcceptedSemanticEvent, AgentCommandId, AgentCommandState, AgentCommandView, AgentKernel,
-    ClaimAgentCommand, CompleteAgentCommand, ConnectorEventReceipt, IdempotencyKey,
-    KernelCommandPayload, PrincipalId, ReceiveConnectorEvent, RuntimeEvent, SessionId, StoreError,
-    UserTaskId,
+    AgentCommandId, AgentCommandState, AgentCommandView, AgentKernel, CompleteAgentCommand,
+    ConnectorEventReceipt, ConnectorId, IdempotencyKey, KernelCommandPayload, PrincipalId,
+    ReceiveConnectorEvent, RuntimeEvent, SessionId, StoreError, UserTaskId,
 };
-
-const EVENT_WAIT_CLAIMANT: &str = "event-wait-dispatcher";
 
 /// One kernel-owned reservation of an accepted semantic event for a durable
 /// `WaitForEvent` command. It is intentionally opaque to connectors: only
 /// the kernel turns this record into a task transition.
 #[derive(Clone, Debug)]
 pub(crate) struct MatchedEventWait {
+    pub wait_id: uuid::Uuid,
+    pub dispatch: MatchedEventDispatch,
     pub session_id: SessionId,
     pub task_id: UserTaskId,
     pub command_id: AgentCommandId,
+    pub expected_task_revision: u64,
     pub expected_command_revision: u64,
     pub task_owner: PrincipalId,
     pub command_key: crate::RuntimeCommandKey,
@@ -33,10 +33,32 @@ pub(crate) struct MatchedEventWait {
     pub event_id: String,
 }
 
+/// The immutable accepted-delivery identity that owns one dispatch reservation.
+#[derive(Clone, Debug)]
+pub(crate) struct MatchedEventDispatch {
+    pub connector_id: ConnectorId,
+    pub configuration_version: u64,
+    pub binding_id: String,
+    pub provider_delivery_id: String,
+    pub cursor: u64,
+}
+
+/// Result of the dispatch-first reservation fence.  The late-audit path is
+/// deliberately separate from stale active work: cancellation remains an
+/// immutable command audit, not a retryable or stale event handoff.
+pub(crate) enum MatchedEventWaitClaim {
+    Claimed(Box<AgentCommandView>),
+    LateAudit,
+    Noop,
+}
+
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 /// Bounded recovery result for matches that were durably reserved before a
 /// process boundary but had not yet completed their kernel transition.
 pub struct EventWaitRecoveryReport {
+    /// Accepted dispatches reconciled from the unreserved state before the
+    /// normal reserved-wait recovery pass.
+    pub reconciled: u64,
     pub resumed: u64,
 }
 
@@ -99,6 +121,7 @@ impl EventWaitDispatcherTestBarrier {
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 #[doc(hidden)]
 pub enum EventWaitDispatcherTestFaultPoint {
+    AfterAcceptance,
     AfterReservation,
     AfterClaim,
 }
@@ -199,64 +222,134 @@ impl EventWaitDispatcher {
             .store()
             .receive_connector_event(connector, request)
             .await?;
-        if let ConnectorEventReceipt::Accepted(accepted) = &receipt
-            && let Some(wait) = self.kernel.store().match_event_wait(accepted).await?
-        {
+        if let ConnectorEventReceipt::Accepted(accepted) = &receipt {
             #[cfg(feature = "test-support")]
-            {
-                self.pause_test_barrier(EventWaitDispatcherTestBarrierPoint::AfterReservation)
-                    .await;
-                self.fail_test_fault(EventWaitDispatcherTestFaultPoint::AfterReservation)?;
+            self.fail_test_fault(EventWaitDispatcherTestFaultPoint::AfterAcceptance)?;
+            if let Some(wait) = self.kernel.store().match_event_wait(accepted).await? {
+                #[cfg(feature = "test-support")]
+                {
+                    self.pause_test_barrier(EventWaitDispatcherTestBarrierPoint::AfterReservation)
+                        .await;
+                    self.fail_test_fault(EventWaitDispatcherTestFaultPoint::AfterReservation)?;
+                }
+                self.resume(wait).await?;
             }
-            self.resume(wait).await?;
         }
         Ok(receipt)
     }
 
-    /// Reopens only committed reservations. It never replays a connector
-    /// delivery: the immutable accepted semantic event supplies the original
-    /// event identity and normalized data to the ordinary kernel path.
+    /// Reconciles committed but unreserved deliveries before reopening already
+    /// reserved waits. It never replays a connector delivery: the immutable
+    /// accepted semantic event supplies the original identity and normalized
+    /// data to the ordinary kernel path.
     pub async fn recover(&self, limit: i64) -> Result<EventWaitRecoveryReport, StoreError> {
+        self.recover_scoped(None, None, limit).await
+    }
+
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub async fn recover_for_connector(
+        &self,
+        connector_id: &ConnectorId,
+        configuration_version: u64,
+        limit: i64,
+    ) -> Result<EventWaitRecoveryReport, StoreError> {
+        self.recover_scoped(Some(connector_id), Some(configuration_version), limit)
+            .await
+    }
+
+    async fn recover_scoped(
+        &self,
+        connector_id: Option<&ConnectorId>,
+        configuration_version: Option<u64>,
+        limit: i64,
+    ) -> Result<EventWaitRecoveryReport, StoreError> {
         if limit <= 0 {
             return Ok(EventWaitRecoveryReport::default());
         }
-        let waits = self
-            .kernel
-            .store()
-            .recover_matched_event_waits(limit)
-            .await?;
-        let mut report = EventWaitRecoveryReport::default();
+        #[cfg(feature = "test-support")]
+        let (unreserved, waits) = match (connector_id, configuration_version) {
+            (Some(connector_id), Some(configuration_version)) => (
+                self.kernel
+                    .store()
+                    .recover_unreserved_event_dispatches_for_connector(
+                        connector_id,
+                        configuration_version,
+                        limit,
+                    )
+                    .await?,
+                self.kernel
+                    .store()
+                    .recover_matched_event_waits_for_connector(
+                        connector_id,
+                        configuration_version,
+                        limit,
+                    )
+                    .await?,
+            ),
+            (None, None) => (
+                self.kernel
+                    .store()
+                    .recover_unreserved_event_dispatches(limit)
+                    .await?,
+                self.kernel
+                    .store()
+                    .recover_matched_event_waits(limit)
+                    .await?,
+            ),
+            _ => {
+                return Err(StoreError::InvalidData(
+                    "event recovery scope is malformed".to_owned(),
+                ));
+            }
+        };
+        #[cfg(not(feature = "test-support"))]
+        let (unreserved, waits) = match (connector_id, configuration_version) {
+            (None, None) => (
+                self.kernel
+                    .store()
+                    .recover_unreserved_event_dispatches(limit)
+                    .await?,
+                self.kernel
+                    .store()
+                    .recover_matched_event_waits(limit)
+                    .await?,
+            ),
+            _ => {
+                return Err(StoreError::InvalidData(
+                    "event recovery scope is malformed".to_owned(),
+                ));
+            }
+        };
+        let mut report = EventWaitRecoveryReport {
+            reconciled: u64::try_from(unreserved.processed).map_err(|_| {
+                StoreError::InvalidData("event-wait recovery count is malformed".to_owned())
+            })?,
+            resumed: 0,
+        };
         for wait in waits {
-            self.resume(wait).await?;
-            report.resumed = report.resumed.checked_add(1).ok_or_else(|| {
-                StoreError::InvalidData("event-wait recovery count overflowed".to_owned())
-            })?;
+            if self.resume(wait).await? {
+                report.resumed = report.resumed.checked_add(1).ok_or_else(|| {
+                    StoreError::InvalidData("event-wait recovery count overflowed".to_owned())
+                })?;
+            }
         }
         Ok(report)
     }
 
-    async fn resume(&self, wait: MatchedEventWait) -> Result<(), StoreError> {
+    async fn resume(&self, wait: MatchedEventWait) -> Result<bool, StoreError> {
         let claimed = match self
             .kernel
             .store()
-            .claim_agent_command(ClaimAgentCommand {
-                session_id: wait.session_id.clone(),
-                task_id: wait.task_id.clone(),
-                command_id: wait.command_id.clone(),
-                expected_command_revision: wait.expected_command_revision,
-                claimant: EVENT_WAIT_CLAIMANT.to_owned(),
-                idempotency_key: idempotency_key(&format!(
-                    "{EVENT_WAIT_CLAIMANT}:{}",
-                    wait.event_id
-                ))?,
-            })
-            .await
+            .claim_matched_event_wait_or_mark_stale(&wait)
+            .await?
         {
-            Ok(claimed) => claimed,
-            Err(StoreError::RevisionConflict | StoreError::AgentTaskAlreadyTerminal) => {
-                return self.audit_cancelled_event(wait).await;
+            MatchedEventWaitClaim::Claimed(claimed) => *claimed,
+            MatchedEventWaitClaim::LateAudit => {
+                self.audit_cancelled_event(wait).await?;
+                return Ok(false);
             }
-            Err(error) => return Err(error),
+            MatchedEventWaitClaim::Noop => return Ok(false),
         };
         if !matches!(claimed.payload, KernelCommandPayload::WaitForEvent(_))
             || claimed.key != wait.command_key
@@ -271,18 +364,22 @@ impl EventWaitDispatcher {
             .complete_command(&wait.task_owner, completion.clone())
             .await
         {
-            Ok(_) => Ok(()),
+            Ok(_) => Ok(true),
             Err(StoreError::RevisionConflict | StoreError::AgentTaskAlreadyTerminal) => {
+                if self.audit_cancelled_event(wait.clone()).await? {
+                    return Ok(false);
+                }
                 self.kernel
                     .store()
-                    .audit_late_agent_command_completion(&wait.task_owner, &completion)
-                    .await
+                    .mark_matched_event_dispatch_stale(&wait, "completion_revision_conflict")
+                    .await?;
+                Ok(false)
             }
             Err(error) => Err(error),
         }
     }
 
-    async fn audit_cancelled_event(&self, wait: MatchedEventWait) -> Result<(), StoreError> {
+    async fn audit_cancelled_event(&self, wait: MatchedEventWait) -> Result<bool, StoreError> {
         let context = self
             .kernel
             .store()
@@ -296,15 +393,18 @@ impl EventWaitDispatcher {
             context.command.payload,
             KernelCommandPayload::WaitForEvent(_)
         ) || context.command.key != wait.command_key
-            || context.command.state != AgentCommandState::Cancelled
         {
             return Err(StoreError::RevisionConflict);
+        }
+        if context.command.state != AgentCommandState::Cancelled {
+            return Ok(false);
         }
         let completion = completion_for_wait(&wait, &context.command)?;
         self.kernel
             .store()
             .audit_late_agent_command_completion(&wait.task_owner, &completion)
-            .await
+            .await?;
+        Ok(true)
     }
 
     #[cfg(feature = "test-support")]
@@ -355,8 +455,4 @@ fn completion_for_wait(
 fn idempotency_key(value: &str) -> Result<IdempotencyKey, StoreError> {
     IdempotencyKey::new(value)
         .map_err(|error| StoreError::AgentTransitionInvalid(error.to_string()))
-}
-
-pub(crate) fn semantic_event_id(event: &AcceptedSemanticEvent) -> String {
-    format!("semantic-event:{}", event.event_digest)
 }

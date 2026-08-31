@@ -7,13 +7,15 @@ use kiteframe::dsl::{CompiledDefinition, Limits, compile};
 use kiteframe::{
     AcceptedUserTask, AgentExecutionView, AgentKernel, AgentLifecycleAction,
     AgentLifecycleAuthorizer, AgentPolicyDecision, AgentRuntime, AgentRuntimeError, AgentSelector,
-    AgentStartCommit, CatalogTool, ClosedSchema, CreateSession, EffectKind, GoalContract,
-    GoalPhase, IdempotencyKey, KernelCommand, KernelCommandPayload, OperationalStatus,
-    PolicyRevision, PolicyUpdate, PostgresStore, PrincipalId, PublishedDefinition, RecoverySupport,
-    RequestContext, RuntimeCeilings, RuntimeCommandKey, RuntimeDisposition, RuntimeStart,
-    RuntimeStateSnapshot, RuntimeTransition, SessionView, StartAgent, StoreError, StoreLimits,
-    SubmitUserTask, SuccessCriterion, TaskLifecycle, TaskOwnerAuthorizer, TaskPreferences,
-    TaskTarget, ToolCatalogSnapshot,
+    AgentStartCommit, CatalogTool, ClosedSchema, ConnectorConfiguration, ConnectorId,
+    ConnectorLimits, ConnectorRole, ContextDefinition, ContextRole, CreateSession, EffectKind,
+    GoalContract, GoalPhase, IdempotencyKey, KernelCommand, KernelCommandPayload,
+    OperationalStatus, PolicyRevision, PolicyUpdate, PostgresStore, PrincipalId,
+    PublishedDefinition, RecoverySupport, RegisterConnectorConfiguration, RequestContext,
+    RuntimeCeilings, RuntimeCommandKey, RuntimeDisposition, RuntimeStart, RuntimeStateSnapshot,
+    RuntimeTransition, SessionView, StartAgent, StoreError, StoreLimits, SubmitUserTask,
+    SuccessCriterion, TaskLifecycle, TaskOwnerAuthorizer, TaskPreferences, TaskTarget,
+    ToolCatalogSnapshot,
 };
 use serde_json::json;
 use sqlx::PgPool;
@@ -69,6 +71,55 @@ impl StartFixture {
         )
         .unwrap();
         store.append_catalog_epoch(&catalog).await.unwrap();
+        let evidence_type = format!("agent.start.context.{}.v1", Uuid::now_v7().simple());
+        let connector =
+            PrincipalId::new(format!("agent-start-context-{}", Uuid::now_v7())).unwrap();
+        store
+            .register_connector_configuration(
+                &connector,
+                &RegisterConnectorConfiguration {
+                    connector_id: ConnectorId::new(format!(
+                        "agent-start-context-{}",
+                        Uuid::now_v7().simple()
+                    ))
+                    .unwrap(),
+                    idempotency_key: IdempotencyKey::new(format!(
+                        "context-register-{}",
+                        Uuid::now_v7()
+                    ))
+                    .unwrap(),
+                    configuration: ConnectorConfiguration {
+                        schema_version: 1,
+                        limits: ConnectorLimits {
+                            max_normalized_event_bytes: 1024,
+                            max_rejected_metadata_bytes: 1024,
+                            max_context_request_bytes: 1024,
+                            max_artifact_metadata_bytes: 1024,
+                            max_context_bundle_bytes: 1024,
+                        },
+                        roles: vec![ConnectorRole::Context(ContextRole {
+                            role_id: "review-context".to_owned(),
+                            context_definitions: vec![ContextDefinition {
+                                evidence_type: evidence_type.clone(),
+                                subject_schema: ClosedSchema::object(
+                                    "subject",
+                                    std::collections::BTreeMap::from([
+                                        ("repository".to_owned(), ClosedSchema::string()),
+                                        ("number".to_owned(), ClosedSchema::integer()),
+                                    ]),
+                                ),
+                                artifact_schema: ClosedSchema::object(
+                                    "artifact",
+                                    Default::default(),
+                                ),
+                            }],
+                        })],
+                        bindings: vec![],
+                    },
+                },
+            )
+            .await
+            .unwrap();
         let definition = compiled_agent(&catalog, None);
         let published = store
             .publish(session.id.clone(), &definition, &definition.source)
@@ -105,7 +156,11 @@ impl StartFixture {
             )
             .await
             .unwrap();
-        let runtime = Arc::new(RecordingRuntime::default());
+        let runtime = Arc::new(RecordingRuntime {
+            validated_hashes: Mutex::new(Vec::new()),
+            starts: Mutex::new(0),
+            evidence_type,
+        });
         let authorizer = Arc::new(TaskOwnerAuthorizer::new(Arc::clone(&store)));
         let kernel = Arc::new(AgentKernel::with_test_runtime(
             Arc::clone(&store),
@@ -182,10 +237,10 @@ impl StartFixture {
     }
 }
 
-#[derive(Default)]
 struct RecordingRuntime {
     validated_hashes: Mutex<Vec<String>>,
     starts: Mutex<u64>,
+    evidence_type: String,
 }
 
 impl RecordingRuntime {
@@ -222,7 +277,7 @@ impl AgentRuntime for RecordingRuntime {
                 schema_version: 1,
                 key: RuntimeCommandKey::new("context-1")?,
                 payload: KernelCommandPayload::RequestContext(RequestContext {
-                    evidence_type: "github.review_thread".to_owned(),
+                    evidence_type: self.evidence_type.clone(),
                     subject: json!({"repository": "acme/widgets", "number": 142}),
                 }),
             }],
@@ -617,7 +672,7 @@ async fn start_persists_the_exact_policy_and_runtime_receipt() {
     .await
     .unwrap();
     let expected_payload = json!({
-        "evidenceType": "github.review_thread",
+        "evidenceType": fixture.runtime.evidence_type.clone(),
         "subject": {"repository": "acme/widgets", "number": 142}
     });
     assert_eq!(command.0, "request_context");
