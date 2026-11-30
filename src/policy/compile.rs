@@ -3,7 +3,11 @@ use std::str::FromStr;
 
 use crate::{Capability, ClosedSchema, PrimitiveValue, ToolCatalogSnapshot};
 
-use super::{PolicyEffect, PolicyError, PolicyTarget, SessionPolicy};
+use super::{PolicyEffect, PolicyError, PolicyRule, PolicyTarget, Primitive, SessionPolicy};
+
+pub(super) const RULE_ID_ANNOTATION: &str = "rule_id";
+pub(super) const INPUT_CONTEXT_KEY: &str = "input";
+pub(super) const UNCOMPARABLE_CONTEXT_KEY: &str = "uncomparable";
 
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct CompiledPolicy {
@@ -23,27 +27,52 @@ pub fn compile(
             PolicyEffect::Permit => "permit",
             PolicyEffect::Forbid => "forbid",
         };
+        let annotation = format!("@{RULE_ID_ANNOTATION}({})", cedar_string(&rule.rule_id));
         match &rule.target {
+            PolicyTarget::Tool { names } if rule.effect == PolicyEffect::Forbid => {
+                let set = names
+                    .iter()
+                    .map(|name| cedar_string(name))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                writeln!(
+                    &mut cedar,
+                    "{annotation}\nforbid(principal, action, resource) when {{ [{set}].contains(context.tool){} }};",
+                    input_clauses(rule).map(|clauses| format!(" && {clauses}")).unwrap_or_default()
+                )
+                .expect("write to string");
+            }
             PolicyTarget::Tool { names } => {
                 for name in names {
                     let tool = catalog
                         .tools()
                         .get(name)
                         .ok_or_else(|| PolicyError::InvisibleTool(name.clone()))?;
-                    let identity =
-                        format!("{}#{}", tool.qualified_name(), tool.descriptor_digest());
-                    writeln!(&mut cedar, "{effect}(principal, action == Action::\"{identity}\", resource == Kiteframe::Tool::\"{identity}\");").expect("write to string");
+                    let identity = cedar_string(&format!(
+                        "{}#{}",
+                        tool.qualified_name(),
+                        tool.descriptor_digest()
+                    ));
+                    writeln!(&mut cedar, "{annotation}\n{effect}(principal, action == Action::{identity}, resource == Kiteframe::Tool::{identity}){};", input_clauses(rule).map(|clauses| format!(" when {{ {clauses} }}")).unwrap_or_default()).expect("write to string");
                 }
             }
             PolicyTarget::Capability { names } => {
-                for capability in names {
-                    writeln!(
-                        &mut cedar,
-                        "{effect}(principal, action == Action::\"capability:{}\", resource);",
-                        capability_name(capability)
-                    )
-                    .expect("write to string");
-                }
+                let set = names
+                    .iter()
+                    .map(|capability| cedar_string(capability_name(capability)))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let condition = match rule.effect {
+                    PolicyEffect::Forbid => format!("context.capabilities.containsAny([{set}])"),
+                    PolicyEffect::Permit => format!(
+                        "!context.capabilities.isEmpty() && [{set}].containsAll(context.capabilities)"
+                    ),
+                };
+                writeln!(
+                    &mut cedar,
+                    "{annotation}\n{effect}(principal, action, resource) when {{ {condition} }};"
+                )
+                .expect("write to string");
             }
         }
     }
@@ -107,7 +136,49 @@ fn primitive_json(value: &PrimitiveValue) -> serde_json::Value {
     }
 }
 
-fn capability_name(capability: &Capability) -> &'static str {
+fn input_clauses(rule: &PolicyRule) -> Option<String> {
+    if rule.input.is_empty() {
+        return None;
+    }
+    let clauses = rule
+        .input
+        .iter()
+        .map(|(pointer, allowed)| {
+            let key = cedar_string(pointer);
+            let present = format!("context.{INPUT_CONTEXT_KEY} has {key}");
+            let values = allowed
+                .0
+                .iter()
+                .filter_map(|value| match value {
+                    Primitive::String(value) => Some(cedar_string(value)),
+                    Primitive::Integer(value) => Some(value.to_string()),
+                    Primitive::Boolean(value) => Some(value.to_string()),
+                    Primitive::Number(_) | Primitive::Null => None,
+                })
+                .map(|literal| format!("context.{INPUT_CONTEXT_KEY}[{key}] == {literal}"))
+                .collect::<Vec<_>>();
+            let listed = if values.is_empty() {
+                "false".to_owned()
+            } else {
+                format!("({present} && ({}))", values.join(" || "))
+            };
+            match rule.effect {
+                PolicyEffect::Forbid => format!("(!({present}) || {listed})"),
+                PolicyEffect::Permit if allowed.0.contains(&Primitive::Null) => format!(
+                    "((!({present}) && !context.{UNCOMPARABLE_CONTEXT_KEY}.contains({key})) || {listed})"
+                ),
+                PolicyEffect::Permit => listed,
+            }
+        })
+        .collect::<Vec<_>>();
+    Some(clauses.join(" && "))
+}
+
+pub(super) fn cedar_string(value: &str) -> String {
+    format!("\"{}\"", value.escape_default())
+}
+
+pub(super) fn capability_name(capability: &Capability) -> &'static str {
     match capability {
         Capability::McpUnknown => "mcp_unknown",
         Capability::ReadData => "read_data",
