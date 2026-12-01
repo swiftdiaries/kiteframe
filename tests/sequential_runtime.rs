@@ -1244,6 +1244,19 @@ impl PolicyFixture {
     /// A run whose only tool call reaches a tool that never returns when
     /// `tool_hangs`, under the workflow `limits` clause given.
     async fn with(database_url: &str, limits: &str, tool_hangs: bool) -> Self {
+        Self::with_workflow(database_url, tool_hangs, |name| format!(
+            "workflow {name}() -> string {{ {limits} start t() }} task t() -> string {{ prompt \"\"\"x\"\"\" tools [search] on ok(answer: string) {{ done answer }} }}"
+        ))
+        .await
+    }
+
+    /// A run of the workflow `source` builds from a unique workflow name,
+    /// with `docs/search` in its catalog.
+    async fn with_workflow(
+        database_url: &str,
+        tool_hangs: bool,
+        source: impl FnOnce(&str) -> String,
+    ) -> Self {
         let store = Arc::new(PostgresStore::connect(database_url).await.unwrap());
         let session = store
             .create_session(CreateSession {
@@ -1286,9 +1299,7 @@ impl PolicyFixture {
             .unwrap();
         store.append_catalog_epoch(&catalog).await.unwrap();
         let name = format!("policy{}", Uuid::now_v7().simple());
-        let source = format!(
-            "workflow {name}() -> string {{ {limits} start t() }} task t() -> string {{ prompt \"\"\"x\"\"\" tools [search] on ok(answer: string) {{ done answer }} }}"
-        );
+        let source = source(&name);
         let workflow = compile(&source, &catalog, &Limits::default()).unwrap();
         let definition = store
             .publish(session.id.clone(), &workflow, &source)
@@ -1481,7 +1492,10 @@ async fn approved_call_finishes_when_its_policy_recheck_fails() {
         choice: PermissionChoice::AllowOnce,
         idempotency_key: IdempotencyKey::new(format!("approve-{}", Uuid::now_v7())).unwrap(),
     };
-    assert!(engine.resolve_permission(approval).await.is_err());
+    engine
+        .resolve_permission(approval)
+        .await
+        .expect("the resolution committed and the call has its outcome");
     assert!(fixture.invocations.lock().unwrap().is_empty());
     assert_eq!(
         fixture.tool_error().await.unwrap()["code"],
@@ -1619,7 +1633,13 @@ async fn tool_call_finishes_when_its_policy_evaluation_fails() {
     let fixture = PolicyFixture::new(&database_url).await;
     let engine = fixture.engine(Arc::new(EvaluationFails));
 
-    assert!(engine.tick_run(fixture.run.id.clone()).await.is_err());
+    assert_eq!(
+        engine
+            .tick_run(fixture.run.id.clone())
+            .await
+            .expect("a durably failed call is a tick result, not a tick error"),
+        1
+    );
 
     assert!(fixture.invocations.lock().unwrap().is_empty());
     assert_eq!(fixture.tool_call_states().await, vec!["failed".to_owned()]);
@@ -1627,4 +1647,207 @@ async fn tool_call_finishes_when_its_policy_evaluation_fails() {
         fixture.tool_error().await.unwrap()["code"],
         "policy_evaluation_failed"
     );
+}
+
+/// Fails the first evaluation it sees and allows every later one.
+struct FirstEvaluationFails(std::sync::atomic::AtomicBool);
+
+#[async_trait]
+impl SessionAuthorizer for FirstEvaluationFails {
+    async fn authorize(
+        &self,
+        _request: &PolicyRequest,
+    ) -> Result<kiteframe::PolicyEvaluation, kiteframe::PolicyError> {
+        if self.0.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            Ok(kiteframe::PolicyEvaluation {
+                decision: PolicyDecision::Allow,
+                policy_revision: kiteframe::PolicyRevision::new(0),
+            })
+        } else {
+            Err(kiteframe::PolicyError::Cedar(
+                "evaluation failed".to_owned(),
+            ))
+        }
+    }
+}
+
+#[tokio::test]
+async fn policy_evaluation_failure_on_one_frame_does_not_stall_its_sibling() {
+    let Ok(database_url) = std::env::var("DATABASE_URL") else {
+        return;
+    };
+    let fixture = PolicyFixture::with_workflow(&database_url, false, |name| format!(
+        "workflow {name}() -> string {{ start root() }} \
+         task root() -> string {{ prompt \"\"\"x\"\"\" tools [] on split() {{ parallel {{ left = call leaf() right = call leaf() }} done \"joined\" }} }} \
+         task leaf() -> string {{ prompt \"\"\"x\"\"\" tools [search] on ok(answer: string) {{ done answer }} }}"
+    ))
+    .await;
+    let search = || {
+        vec![json!({"type":"function_call","call_id":"call-1","name":"docs/search","arguments":{}})]
+    };
+    let engine = Engine {
+        model: Arc::new(ScriptedModel(Mutex::new(VecDeque::from([
+            vec![
+                json!({"type":"function_call","call_id":"root","name":"complete_task","arguments":{"outcome":"split","fields":{}}}),
+            ],
+            search(),
+            search(),
+        ])))),
+        ..fixture.engine(Arc::new(FirstEvaluationFails(Default::default())))
+    };
+    engine.tick_run(fixture.run.id.clone()).await.unwrap();
+    engine.tick_run(fixture.run.id.clone()).await.unwrap();
+    assert_eq!(
+        engine
+            .tick_run(fixture.run.id.clone())
+            .await
+            .expect("one frame's failed call must not fail the tick"),
+        2,
+        "both leaf frames take their turn in one tick"
+    );
+
+    let calls = sqlx::query(
+        "SELECT t.state, t.error FROM tool_calls t JOIN frames f ON f.id = t.frame_id WHERE f.run_id = $1 ORDER BY t.state",
+    )
+    .bind(*fixture.run.id.as_uuid())
+    .fetch_all(fixture.store.pool())
+    .await
+    .unwrap()
+    .into_iter()
+    .map(|row| {
+        let error: Option<Value> = row.get("error");
+        (row.get::<String, _>("state"), error.map(|error| error["code"].clone()))
+    })
+    .collect::<Vec<_>>();
+    assert_eq!(
+        calls,
+        vec![
+            ("completed".to_owned(), None),
+            ("failed".to_owned(), Some(json!("policy_evaluation_failed"))),
+        ]
+    );
+    assert_eq!(fixture.invocations.lock().unwrap().len(), 1);
+}
+
+struct UnreachableResolver;
+
+#[async_trait]
+impl ToolResolver for UnreachableResolver {
+    fn bound_tool(
+        &self,
+        session: kiteframe::SessionId,
+        _qualified_name: &str,
+        _descriptor_digest: &str,
+    ) -> Result<Arc<dyn kiteframe::BoundTool>, ToolError> {
+        Err(ToolError::UnknownSession(session))
+    }
+
+    async fn invoke(
+        &self,
+        _session: kiteframe::SessionId,
+        _qualified_name: &str,
+        _descriptor_digest: &str,
+        _call: ToolCall,
+    ) -> Result<Value, ToolError> {
+        unreachable!("scheduler resolves before invoking")
+    }
+}
+
+#[tokio::test]
+async fn tool_call_finishes_when_its_tool_is_unreachable() {
+    let Ok(database_url) = std::env::var("DATABASE_URL") else {
+        return;
+    };
+    let fixture = PolicyFixture::new(&database_url).await;
+    let engine = Engine {
+        tools: Arc::new(UnreachableResolver),
+        ..fixture.engine(Arc::new(AllowAll))
+    };
+
+    assert_eq!(
+        engine
+            .tick_run(fixture.run.id.clone())
+            .await
+            .expect("a durably failed call is a tick result, not a tick error"),
+        1
+    );
+
+    assert_eq!(fixture.tool_call_states().await, vec!["failed".to_owned()]);
+    assert_eq!(
+        fixture.tool_error().await.unwrap()["code"],
+        "tool_unavailable"
+    );
+}
+
+/// Asks for permission, and cancels the run when it re-checks an approval:
+/// the window between the approval committing and the call starting.
+struct CancelOnRecheck {
+    store: Arc<PostgresStore>,
+    session: kiteframe::SessionId,
+    run: kiteframe::RunId,
+    asked: std::sync::atomic::AtomicBool,
+}
+
+#[async_trait]
+impl SessionAuthorizer for CancelOnRecheck {
+    async fn authorize(
+        &self,
+        _request: &PolicyRequest,
+    ) -> Result<kiteframe::PolicyEvaluation, kiteframe::PolicyError> {
+        if self.asked.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            let revision = self
+                .store
+                .run_revision(self.session.clone(), self.run.clone())
+                .await
+                .unwrap();
+            self.store
+                .cancel_run(
+                    self.run.clone(),
+                    revision,
+                    None,
+                    format!("cancel-{}", Uuid::now_v7()),
+                )
+                .await
+                .unwrap();
+        }
+        Ok(kiteframe::PolicyEvaluation {
+            decision: PolicyDecision::NeedsPermission,
+            policy_revision: kiteframe::PolicyRevision::new(0),
+        })
+    }
+}
+
+#[tokio::test]
+async fn approved_call_on_a_run_cancelled_before_it_starts_is_finished_without_running() {
+    let Ok(database_url) = std::env::var("DATABASE_URL") else {
+        return;
+    };
+    let fixture = PolicyFixture::with(&database_url, ONE_SECOND_ACTIVE_BUDGET, false).await;
+    let engine = fixture.engine(Arc::new(CancelOnRecheck {
+        store: fixture.store.clone(),
+        session: fixture.session.clone(),
+        run: fixture.run.id.clone(),
+        asked: Default::default(),
+    }));
+    engine.tick_run(fixture.run.id.clone()).await.unwrap();
+    let approval = fixture.pending_permission_request().await;
+
+    engine
+        .resolve_permission(approval)
+        .await
+        .expect("the resolution committed and the call has its outcome");
+
+    assert!(
+        fixture.invocations.lock().unwrap().is_empty(),
+        "an approved call ran on a cancelled run"
+    );
+    assert_eq!(
+        fixture.tool_call_states().await,
+        vec!["failed".to_owned()],
+        "the call's intent was left open on a cancelled run, where recovery never finds it"
+    );
+    assert_eq!(fixture.tool_error().await.unwrap()["code"], "run_ended");
+    let (state, _, active_executions) = fixture.run_outcome().await;
+    assert_eq!(state, "cancelled");
+    assert_eq!(active_executions, 0);
 }
