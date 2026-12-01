@@ -722,6 +722,24 @@ impl PostgresStore {
             .collect()
     }
 
+    /// The limits of the workflow definition a run was started from.
+    pub async fn run_limits(
+        &self,
+        run_id: crate::RunId,
+    ) -> Result<std::collections::BTreeMap<String, u64>, StoreError> {
+        let row = sqlx::query("SELECT d.compiled_definition -> 'limits' AS limits FROM runs r JOIN workflow_definitions d ON d.id = r.definition_id WHERE r.id = $1")
+            .bind(*run_id.as_uuid())
+            .fetch_optional(&self.pool)
+            .await?
+            .ok_or(StoreError::FrameNotFound)?;
+        row.get::<Option<Value>, _>("limits")
+            .ok_or_else(|| StoreError::InvalidData("run definition has no limits".to_owned()))
+            .and_then(|limits| {
+                serde_json::from_value(limits)
+                    .map_err(|error| StoreError::InvalidData(error.to_string()))
+            })
+    }
+
     pub async fn policy_revision(
         &self,
         session_id: crate::SessionId,

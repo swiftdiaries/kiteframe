@@ -1,5 +1,6 @@
 mod harness;
 mod recovery;
+mod tool_call;
 mod transition;
 
 pub use crate::harness::{HarnessExecutionError, HarnessExecutionResult};
@@ -20,12 +21,12 @@ use serde_json::{Value, json};
 use thiserror::Error;
 
 use crate::{
-    IdempotencyKey, ModelClient, ModelRequest, NewPermissionRequest, PermissionRequestId,
-    PolicyDecision, PolicyRequest, PolicyRevision, PostgresStore, RecoverySupport,
-    SessionAuthorizer, StoreError, ToolCall, ToolError, ToolResolver, ToolStatus, canonical_sha256,
+    ModelClient, ModelRequest, PolicyDecision, PolicyRequest, PolicyRevision, PostgresStore,
+    RecoverySupport, SessionAuthorizer, StoreError, ToolResolver, ToolStatus,
 };
 
 use crate::harness::{completion_tool, parse_completion_item, validate_completion};
+use tool_call::{Approval, Metered, OpenCall, active_execution_limit_millis, metered};
 
 pub struct Engine {
     pub store: Arc<PostgresStore>,
@@ -177,12 +178,16 @@ impl Engine {
                 arguments: call.arguments.clone(),
             })
             .await?;
-        if decision != PolicyDecision::Allow {
-            return Err(StoreError::InvalidData(
-                "recovery retry is not currently authorized by session policy".to_owned(),
-            )
-            .into());
+        match decision {
+            PolicyDecision::Allow => {}
+            PolicyDecision::Forbid { .. } | PolicyDecision::NeedsPermission => {
+                return Err(StoreError::InvalidData(
+                    "recovery retry is not currently authorized by session policy".to_owned(),
+                )
+                .into());
+            }
         }
+        let limits = self.store.run_limits(call.run_id.clone()).await?;
         let Some(revision) = self
             .store
             .claim_tool_recovery_retry(
@@ -197,24 +202,23 @@ impl Engine {
                 StoreError::InvalidData("recovery retry budget is exhausted".to_owned()).into(),
             );
         };
-        let invocation = ToolCall::new(
-            call.session_id,
-            call.run_id,
-            call.frame_id.clone(),
+        self.invoke_bound(
+            OpenCall {
+                session_id: call.session_id,
+                run_id: call.run_id,
+                frame_id: call.frame_id,
+                tool_call_id: call.id,
+                revision,
+                qualified_name: call.qualified_name,
+                descriptor_digest: call.descriptor_digest,
+                arguments: call.arguments,
+                idempotency_key: call.idempotency_key.as_str().to_owned(),
+                active_limit_millis: active_execution_limit_millis(&limits),
+            },
+            tool,
             policy_revision,
-            tool.descriptor(),
-            call.arguments,
-            call.idempotency_key,
         )
-        .map_err(|error| StoreError::InvalidData(error.to_string()))?;
-        let outcome = tool
-            .invoke(invocation)
-            .await
-            .map_err(|error| json!({"code":"tool_failed","message":error.to_string()}));
-        self.store
-            .finish_tool_call(call.frame_id, call.id, revision, outcome)
-            .await?;
-        Ok(())
+        .await
     }
 
     async fn evaluate_policy(
@@ -251,10 +255,12 @@ impl Engine {
                 Err(StoreError::IdempotencyConflict.into())
             };
         }
-        let policy_update = if matches!(
-            request.choice,
-            PermissionChoice::AllowToolForSession | PermissionChoice::DenyToolForSession
-        ) {
+        let session_rule_effect = match request.choice {
+            PermissionChoice::AllowToolForSession => Some(crate::PolicyEffect::Permit),
+            PermissionChoice::DenyToolForSession => Some(crate::PolicyEffect::Forbid),
+            PermissionChoice::AllowOnce | PermissionChoice::DenyOnce => None,
+        };
+        let policy_update = if let Some(effect) = session_rule_effect {
             let catalog = self
                 .store
                 .current_catalog(request.session_id.clone())
@@ -286,11 +292,7 @@ impl Engine {
             }
             policy.rules.push(crate::PolicyRule {
                 rule_id,
-                effect: match request.choice {
-                    PermissionChoice::AllowToolForSession => crate::PolicyEffect::Permit,
-                    PermissionChoice::DenyToolForSession => crate::PolicyEffect::Forbid,
-                    _ => unreachable!(),
-                },
+                effect,
                 target: crate::PolicyTarget::Tool {
                     names: BTreeSet::from([pending.qualified_name.clone()]),
                 },
@@ -310,6 +312,18 @@ impl Engine {
         } else {
             None
         };
+        // Read what an approved call needs before the resolution commits: a
+        // failed read then leaves the request pending and retryable, not
+        // resolved with its tool call still open.
+        let approved = match request.choice {
+            PermissionChoice::AllowOnce | PermissionChoice::AllowToolForSession => Some((
+                self.store
+                    .run_tool_binding(request.run_id.clone(), &pending.qualified_name)
+                    .await?,
+                self.store.run_limits(request.run_id.clone()).await?,
+            )),
+            PermissionChoice::DenyOnce | PermissionChoice::DenyToolForSession => None,
+        };
         let applied = self.store.resolve_permission_with_policy(
             pending.frame_id.clone(), request.permission_request_id, pending.revision,
             json!({"choice": match request.choice { PermissionChoice::AllowOnce => "allow_once", PermissionChoice::AllowToolForSession => "allow_tool_for_session", PermissionChoice::DenyOnce => "deny_once", PermissionChoice::DenyToolForSession => "deny_tool_for_session" }}),
@@ -320,53 +334,38 @@ impl Engine {
             return Ok(());
         }
         let revision = pending.revision + 1;
-        match request.choice {
-            PermissionChoice::AllowOnce | PermissionChoice::AllowToolForSession => {
-                let binding = self.store.run_tool_binding(request.run_id.clone(), &pending.qualified_name).await?;
-                let evaluated = self
-                    .evaluate_policy(PolicyRequest {
-                        session: request.session_id.clone(),
-                        qualified_name: binding.qualified_name.clone(),
-                        descriptor_digest: binding.descriptor_digest.clone(),
-                        capabilities: binding.capabilities.clone(),
-                        arguments: pending.arguments.clone(),
-                    })
-                    .await;
-                let (decision, policy_revision) = match evaluated {
-                    Ok(evaluated) => evaluated,
-                    Err(error) => {
-                        self.store.finish_tool_call(pending.frame_id, pending.tool_call_id, revision, Err(json!({"code":"policy_evaluation_failed","message":error.to_string()}))).await?;
-                        return Err(error);
-                    }
-                };
-                if let PolicyDecision::Forbid { .. } = decision {
-                    self.store.finish_tool_call(pending.frame_id, pending.tool_call_id, revision, Err(policy_denied())).await?;
-                    return Ok(());
-                }
-                let tool = match self.tools.bound_tool(
-                    request.session_id.clone(),
-                    &binding.qualified_name,
-                    &binding.descriptor_digest,
-                ) {
-                    Ok(tool) => tool,
-                    Err(ToolError::ToolContractChanged { .. } | ToolError::UnknownTool(_)) => {
-                        self.store.finish_tool_call(
-                            pending.frame_id,
-                            pending.tool_call_id,
-                            revision,
-                            Err(json!({"code":"tool_contract_changed"})),
-                        ).await?;
-                        return Ok(());
-                    }
-                    Err(error) => return Err(StoreError::InvalidData(error.to_string()).into()),
-                };
-                let call = ToolCall::new(request.session_id, request.run_id, pending.frame_id.clone(), policy_revision, tool.descriptor(), pending.arguments, IdempotencyKey::new(format!("{}:{}", pending.frame_id.as_uuid(), pending.provider_call_id)).map_err(|error| StoreError::InvalidData(error.to_string()))?).map_err(|error| StoreError::InvalidData(error.to_string()))?;
-                let result = tool.invoke(call).await.map_err(|error| json!({"code":"tool_failed","message":error.to_string()}));
-                self.store.finish_tool_call(pending.frame_id, pending.tool_call_id, revision, result).await?;
-            }
-            PermissionChoice::DenyOnce | PermissionChoice::DenyToolForSession => self.store.finish_tool_call(pending.frame_id, pending.tool_call_id, revision, Err(json!({"code":"permission_denied","message":"Tool invocation denied by user"}))).await?,
-        }
-        Ok(())
+        let Some((binding, limits)) = approved else {
+            self.store
+                .finish_tool_call(
+                    pending.frame_id,
+                    pending.tool_call_id,
+                    revision,
+                    Err(json!({"code":"permission_denied","message":"Tool invocation denied by user"})),
+                )
+                .await?;
+            return Ok(());
+        };
+        self.authorize_and_run(
+            OpenCall {
+                idempotency_key: format!(
+                    "{}:{}",
+                    pending.frame_id.as_uuid(),
+                    pending.provider_call_id
+                ),
+                session_id: request.session_id,
+                run_id: request.run_id,
+                frame_id: pending.frame_id,
+                tool_call_id: pending.tool_call_id,
+                revision,
+                qualified_name: binding.qualified_name,
+                descriptor_digest: binding.descriptor_digest,
+                arguments: pending.arguments,
+                active_limit_millis: active_execution_limit_millis(&limits),
+            },
+            binding.capabilities,
+            Approval::Granted,
+        )
+        .await
     }
 
     pub async fn answer_question(&self, request: AnswerQuestion) -> Result<(), EngineError> {
@@ -468,28 +467,6 @@ impl Engine {
             .await?;
         let mut input = self.store.frame_history(frame.id.clone()).await?;
         input.insert(0, json!({"bindings": frame.bindings}));
-        let active_limit = active_execution_limit_millis(&frame.workflow);
-        let remaining = if active_limit == u64::MAX {
-            None
-        } else {
-            match self
-                .store
-                .begin_active_execution(frame.run_id.clone(), active_limit)
-                .await?
-            {
-                Some(remaining) => Some(remaining),
-                None => {
-                    self.store
-                        .fail_frame_with_code(
-                            frame.id,
-                            attempt.revision,
-                            "active_execution_limit_exceeded",
-                        )
-                        .await?;
-                    return Ok(());
-                }
-            }
-        };
         let run_tools = match self.store.run_tool_bindings(frame.run_id.clone()).await {
             Ok(bindings) => bindings,
             Err(StoreError::InvalidData(message)) if message == "run tool descriptor is absent" => {
@@ -507,36 +484,27 @@ impl Engine {
                 .chain(run_tools.into_iter().map(model_tool))
                 .collect(),
         };
-        let response = match remaining {
-            Some(remaining) => {
-                let result = tokio::time::timeout(
-                    std::time::Duration::from_millis(remaining.max(1)),
-                    self.model.respond(request),
-                )
-                .await;
-                let exhausted = self
-                    .store
-                    .finish_active_execution(frame.run_id.clone(), active_limit)
+        let metered = metered(
+            &self.store,
+            &frame.run_id,
+            active_execution_limit_millis(&frame.workflow.limits),
+            self.model.respond(request),
+        )
+        .await?;
+        let response = match metered {
+            Metered::Done {
+                value,
+                exhausted: false,
+            } => value.map_err(|error| StoreError::InvalidData(error.to_string()))?,
+            Metered::Exhausted
+            | Metered::TimedOut
+            | Metered::Done {
+                exhausted: true, ..
+            } => {
+                self.fail_active_execution_limit(frame.id, attempt.revision)
                     .await?;
-                if exhausted || result.is_err() {
-                    self.store
-                        .fail_frame_with_code(
-                            frame.id,
-                            attempt.revision,
-                            "active_execution_limit_exceeded",
-                        )
-                        .await?;
-                    return Ok(());
-                }
-                result
-                    .expect("timeout checked")
-                    .map_err(|error| StoreError::InvalidData(error.to_string()))?
+                return Ok(());
             }
-            None => self
-                .model
-                .respond(request)
-                .await
-                .map_err(|error| StoreError::InvalidData(error.to_string()))?,
         };
         let item_limit = frame
             .workflow
@@ -605,7 +573,7 @@ impl Engine {
                     .await?;
             }
             ModelAction::ToolCall(provider_call_id, qualified_name, arguments) => {
-                self.invoke_authorized_tool(
+                self.dispatch_tool_call(
                     &frame,
                     attempt.revision + 1,
                     provider_call_id.clone(),
@@ -618,7 +586,9 @@ impl Engine {
         Ok(())
     }
 
-    async fn invoke_authorized_tool(
+    /// Persists the intent for a model-requested tool call, then hands it
+    /// to the path that owes that intent an outcome.
+    async fn dispatch_tool_call(
         &self,
         frame: &crate::RunnableFrame,
         expected_revision: u64,
@@ -630,197 +600,37 @@ impl Engine {
             .store
             .run_tool_binding(frame.run_id.clone(), &qualified_name)
             .await?;
+        let idempotency_key = format!("{}:{}", frame.id.as_uuid(), provider_call_id);
         let intent = self
             .store
             .begin_tool_call(
                 frame.id.clone(),
                 expected_revision,
                 provider_call_id.clone(),
-                qualified_name.clone(),
+                qualified_name,
                 binding.descriptor_digest.clone(),
                 arguments.clone(),
-                format!("{}:{}", frame.id.as_uuid(), provider_call_id),
+                idempotency_key.clone(),
             )
-            .await
-            .map_err(|error| StoreError::InvalidData(format!("persist tool intent: {error}")))?;
-        let (decision, policy_revision) = self
-            .evaluate_policy(PolicyRequest {
-                session: frame.session_id.clone(),
-                qualified_name: binding.qualified_name.clone(),
-                descriptor_digest: binding.descriptor_digest.clone(),
-                capabilities: binding.capabilities,
-                arguments: arguments.clone(),
-            })
             .await?;
-        match decision {
-            PolicyDecision::Allow => {
-                let tool = match self.tools.bound_tool(
-                    frame.session_id.clone(),
-                    &binding.qualified_name,
-                    &binding.descriptor_digest,
-                ) {
-                    Ok(tool) => tool,
-                    Err(ToolError::ToolContractChanged { .. } | ToolError::UnknownTool(_)) => {
-                        self.store
-                            .finish_tool_call(
-                                frame.id.clone(),
-                                intent.id,
-                                intent.revision,
-                                Err(json!({"code":"tool_contract_changed"})),
-                            )
-                            .await
-                            .map_err(|error| {
-                                StoreError::InvalidData(format!(
-                                    "persist changed tool contract result: {error}"
-                                ))
-                            })?;
-                        return Ok(());
-                    }
-                    Err(error) => return Err(StoreError::InvalidData(error.to_string()).into()),
-                };
-                let call = ToolCall::new(
-                    frame.session_id.clone(),
-                    frame.run_id.clone(),
-                    frame.id.clone(),
-                    policy_revision,
-                    tool.descriptor(),
-                    arguments,
-                    IdempotencyKey::new(format!("{}:{}", frame.id.as_uuid(), provider_call_id))
-                        .map_err(|error| StoreError::InvalidData(error.to_string()))?,
-                )
-                .map_err(|error| StoreError::InvalidData(error.to_string()))?;
-                let active_limit = active_execution_limit_millis(&frame.workflow);
-                let remaining = if active_limit == u64::MAX {
-                    None
-                } else {
-                    match self
-                        .store
-                        .begin_active_execution(frame.run_id.clone(), active_limit)
-                        .await?
-                    {
-                        Some(remaining) => Some(remaining),
-                        None => {
-                            self.store
-                                .finish_tool_call(
-                                    frame.id.clone(),
-                                    intent.id,
-                                    intent.revision,
-                                    Err(json!({"code":"active_execution_limit_exceeded"})),
-                                )
-                                .await?;
-                            self.store
-                                .fail_frame_with_code(
-                                    frame.id.clone(),
-                                    intent.revision + 1,
-                                    "active_execution_limit_exceeded",
-                                )
-                                .await?;
-                            return Ok(());
-                        }
-                    }
-                };
-                let outcome = match remaining {
-                    Some(remaining) => {
-                        let result = tokio::time::timeout(
-                            std::time::Duration::from_millis(remaining.max(1)),
-                            tool.invoke(call),
-                        )
-                        .await;
-                        let exhausted = self
-                            .store
-                            .finish_active_execution(frame.run_id.clone(), active_limit)
-                            .await?;
-                        if result.is_err() {
-                            self.store
-                                .mark_tool_call_outcome_unknown(
-                                    frame.id.clone(),
-                                    intent.id,
-                                    intent.revision,
-                                )
-                                .await?;
-                            return Ok(());
-                        }
-                        let outcome = result.expect("timeout checked").map_err(
-                            |error| json!({"code":"tool_failed","message":error.to_string()}),
-                        );
-                        if exhausted {
-                            self.store
-                                .finish_tool_call(
-                                    frame.id.clone(),
-                                    intent.id,
-                                    intent.revision,
-                                    outcome,
-                                )
-                                .await?;
-                            self.store
-                                .fail_frame_with_code(
-                                    frame.id.clone(),
-                                    intent.revision + 1,
-                                    "active_execution_limit_exceeded",
-                                )
-                                .await?;
-                            return Ok(());
-                        }
-                        outcome
-                    }
-                    None => tool
-                        .invoke(call)
-                        .await
-                        .map_err(|error| json!({"code":"tool_failed","message":error.to_string()})),
-                };
-                self.store
-                    .finish_tool_call(frame.id.clone(), intent.id, intent.revision, outcome)
-                    .await
-                    .map_err(|error| {
-                        StoreError::InvalidData(format!("persist tool result: {error}"))
-                    })?;
-            }
-            PolicyDecision::Forbid { .. } => {
-                self.store
-                    .finish_tool_call(
-                        frame.id.clone(),
-                        intent.id,
-                        intent.revision,
-                        Err(policy_denied()),
-                    )
-                    .await
-                    .map_err(|error| {
-                        StoreError::InvalidData(format!("persist denied tool result: {error}"))
-                    })?;
-            }
-            PolicyDecision::NeedsPermission => {
-                self.store
-                    .create_permission_request(
-                        frame.id.clone(),
-                        intent.revision,
-                        NewPermissionRequest {
-                            id: PermissionRequestId::new(uuid::Uuid::now_v7()),
-                            provider_call_id,
-                            qualified_tool: binding.qualified_name,
-                            descriptor_digest: binding.descriptor_digest,
-                            input_digest: canonical_sha256(&arguments)
-                                .map_err(|error| StoreError::InvalidData(error.to_string()))?,
-                            policy_revision,
-                        },
-                    )
-                    .await?;
-            }
-        }
-        Ok(())
+        self.authorize_and_run(
+            OpenCall {
+                session_id: frame.session_id.clone(),
+                run_id: frame.run_id.clone(),
+                frame_id: frame.id.clone(),
+                tool_call_id: intent.id,
+                revision: intent.revision,
+                qualified_name: binding.qualified_name,
+                descriptor_digest: binding.descriptor_digest,
+                arguments,
+                idempotency_key,
+                active_limit_millis: active_execution_limit_millis(&frame.workflow.limits),
+            },
+            binding.capabilities,
+            Approval::Ask { provider_call_id },
+        )
+        .await
     }
-}
-
-fn policy_denied() -> Value {
-    json!({"code":"policy_denied","message":"Tool invocation denied by session policy"})
-}
-
-fn active_execution_limit_millis(definition: &crate::dsl::CompiledDefinition) -> u64 {
-    definition
-        .limits
-        .get("active_execution_seconds")
-        .copied()
-        .unwrap_or(u64::MAX)
-        .saturating_mul(1_000)
 }
 
 fn permission_resolution_key(

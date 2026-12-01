@@ -1121,6 +1121,7 @@ async fn scoped_answer_resumes_a_durable_question() {
 struct RecordingTool {
     descriptor: CatalogTool,
     invocations: Arc<Mutex<Vec<kiteframe::PolicyRevision>>>,
+    hangs: bool,
 }
 
 #[async_trait]
@@ -1130,6 +1131,9 @@ impl TrustedTool for RecordingTool {
     }
     async fn invoke(&self, call: ToolCall) -> Result<Value, ToolError> {
         self.invocations.lock().unwrap().push(call.policy_revision);
+        if self.hangs {
+            std::future::pending::<()>().await;
+        }
         Ok(json!({"result":"found"}))
     }
     async fn status(&self, _key: &IdempotencyKey) -> Result<ToolStatus, ToolError> {
@@ -1204,6 +1208,12 @@ struct PolicyFixture {
 
 impl PolicyFixture {
     async fn new(database_url: &str) -> Self {
+        Self::with(database_url, "", false).await
+    }
+
+    /// A run whose only tool call reaches a tool that never returns when
+    /// `tool_hangs`, under the workflow `limits` clause given.
+    async fn with(database_url: &str, limits: &str, tool_hangs: bool) -> Self {
         let store = Arc::new(PostgresStore::connect(database_url).await.unwrap());
         let session = store
             .create_session(CreateSession {
@@ -1230,6 +1240,7 @@ impl PolicyFixture {
             .register(bind_tool(Arc::new(RecordingTool {
                 descriptor: descriptor.clone(),
                 invocations: invocations.clone(),
+                hangs: tool_hangs,
             })))
             .unwrap();
         let catalog = registry
@@ -1246,7 +1257,7 @@ impl PolicyFixture {
         store.append_catalog_epoch(&catalog).await.unwrap();
         let name = format!("policy{}", Uuid::now_v7().simple());
         let source = format!(
-            "workflow {name}() -> string {{ start t() }} task t() -> string {{ prompt \"\"\"x\"\"\" tools [search] on ok(answer: string) {{ done answer }} }}"
+            "workflow {name}() -> string {{ {limits} start t() }} task t() -> string {{ prompt \"\"\"x\"\"\" tools [search] on ok(answer: string) {{ done answer }} }}"
         );
         let workflow = compile(&source, &catalog, &Limits::default()).unwrap();
         let definition = store
@@ -1287,6 +1298,52 @@ impl PolicyFixture {
 
     async fn set_policy(&self, expected: u64, effect: kiteframe::PolicyEffect) {
         append_search_policy(&self.store, &self.session, &self.catalog, expected, effect).await;
+    }
+
+    async fn pending_permission_request(&self) -> ResolvePermission {
+        let request_id: Uuid =
+            sqlx::query_scalar("SELECT id FROM permission_requests WHERE run_id = $1")
+                .bind(*self.run.id.as_uuid())
+                .fetch_one(self.store.pool())
+                .await
+                .unwrap();
+        ResolvePermission {
+            session_id: self.session.clone(),
+            run_id: self.run.id.clone(),
+            permission_request_id: kiteframe::PermissionRequestId::new(request_id),
+            choice: PermissionChoice::AllowOnce,
+            idempotency_key: IdempotencyKey::new(format!("approve-{}", Uuid::now_v7())).unwrap(),
+        }
+    }
+
+    async fn spend_active_execution_budget(&self) {
+        sqlx::query("UPDATE runs SET active_execution_millis = 1000 WHERE id = $1")
+            .bind(*self.run.id.as_uuid())
+            .execute(self.store.pool())
+            .await
+            .unwrap();
+    }
+
+    async fn run_outcome(&self) -> (String, Option<Value>, i32) {
+        let row =
+            sqlx::query("SELECT state, failure, active_execution_count FROM runs WHERE id = $1")
+                .bind(*self.run.id.as_uuid())
+                .fetch_one(self.store.pool())
+                .await
+                .unwrap();
+        (
+            row.get("state"),
+            row.get("failure"),
+            row.get("active_execution_count"),
+        )
+    }
+
+    async fn tool_call_states(&self) -> Vec<String> {
+        sqlx::query_scalar("SELECT state FROM tool_calls WHERE frame_id = $1")
+            .bind(*self.run.root_frame_id.as_uuid())
+            .fetch_all(self.store.pool())
+            .await
+            .unwrap()
     }
 
     async fn tool_error(&self) -> Option<Value> {
@@ -1393,6 +1450,146 @@ async fn approved_call_finishes_when_its_policy_recheck_fails() {
     };
     assert!(engine.resolve_permission(approval).await.is_err());
     assert!(fixture.invocations.lock().unwrap().is_empty());
+    assert_eq!(
+        fixture.tool_error().await.unwrap()["code"],
+        "policy_evaluation_failed"
+    );
+}
+
+const ONE_SECOND_ACTIVE_BUDGET: &str = "limits { active_execution_seconds: 1 }";
+
+#[tokio::test]
+async fn approved_call_whose_tool_hangs_is_cut_off_at_the_active_execution_limit() {
+    let Ok(database_url) = std::env::var("DATABASE_URL") else {
+        return;
+    };
+    let fixture = PolicyFixture::with(&database_url, ONE_SECOND_ACTIVE_BUDGET, true).await;
+    let engine = fixture.engine(Arc::new(RequirePermission));
+    engine.tick_run(fixture.run.id.clone()).await.unwrap();
+    let approval = fixture.pending_permission_request().await;
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        engine.resolve_permission(approval),
+    )
+    .await
+    .expect("an approved call must not outlive the run's active-execution limit")
+    .unwrap();
+
+    assert_eq!(fixture.invocations.lock().unwrap().len(), 1);
+    let (state, _, active_executions) = fixture.run_outcome().await;
+    assert_eq!(
+        state, "outcome_unknown",
+        "a tool cut off mid-call may or may not have taken effect"
+    );
+    assert_eq!(active_executions, 0, "the active-execution lease leaked");
+}
+
+#[tokio::test]
+async fn approved_call_does_not_run_once_the_active_execution_budget_is_spent() {
+    let Ok(database_url) = std::env::var("DATABASE_URL") else {
+        return;
+    };
+    let fixture = PolicyFixture::with(&database_url, ONE_SECOND_ACTIVE_BUDGET, false).await;
+    let engine = fixture.engine(Arc::new(RequirePermission));
+    engine.tick_run(fixture.run.id.clone()).await.unwrap();
+    let approval = fixture.pending_permission_request().await;
+    fixture.spend_active_execution_budget().await;
+
+    engine.resolve_permission(approval).await.unwrap();
+
+    assert!(
+        fixture.invocations.lock().unwrap().is_empty(),
+        "approval let a call run past the run's active-execution limit"
+    );
+    assert_eq!(
+        fixture.tool_error().await.unwrap()["code"],
+        "active_execution_limit_exceeded"
+    );
+    let (state, failure, _) = fixture.run_outcome().await;
+    assert_eq!(state, "failed");
+    assert_eq!(failure.unwrap()["code"], "active_execution_limit_exceeded");
+}
+
+#[tokio::test]
+async fn recovery_retry_does_not_run_once_the_active_execution_budget_is_spent() {
+    let Ok(database_url) = std::env::var("DATABASE_URL") else {
+        return;
+    };
+    let fixture = PolicyFixture::with(&database_url, ONE_SECOND_ACTIVE_BUDGET, false).await;
+    let frame = fixture.run.root_frame_id.clone();
+    let attempt = fixture
+        .store
+        .begin_model_attempt(frame.clone(), 0, json!({}))
+        .await
+        .unwrap();
+    fixture
+        .store
+        .commit_model_attempt(frame.clone(), attempt.attempt, attempt.revision, vec![])
+        .await
+        .unwrap();
+    let intent = fixture
+        .store
+        .begin_tool_call(
+            frame,
+            attempt.revision + 1,
+            "call-1".to_owned(),
+            "docs/search".to_owned(),
+            fixture.catalog.tools()["docs/search"]
+                .descriptor_digest()
+                .to_owned(),
+            json!({}),
+            "original-effect-key".to_owned(),
+        )
+        .await
+        .unwrap();
+    fixture.spend_active_execution_budget().await;
+
+    fixture
+        .engine(Arc::new(AllowAll))
+        .retry_recovery(kiteframe::RetryRecovery {
+            session_id: fixture.session.clone(),
+            run_id: fixture.run.id.clone(),
+            tool_call_id: intent.id,
+        })
+        .await
+        .unwrap();
+
+    assert!(
+        fixture.invocations.lock().unwrap().is_empty(),
+        "a recovery retry ran past the run's active-execution limit"
+    );
+    let (state, failure, _) = fixture.run_outcome().await;
+    assert_eq!(state, "failed");
+    assert_eq!(failure.unwrap()["code"], "active_execution_limit_exceeded");
+}
+
+struct EvaluationFails;
+
+#[async_trait]
+impl SessionAuthorizer for EvaluationFails {
+    async fn authorize(
+        &self,
+        _request: &PolicyRequest,
+    ) -> Result<kiteframe::PolicyEvaluation, kiteframe::PolicyError> {
+        Err(kiteframe::PolicyError::Cedar(
+            "evaluation failed".to_owned(),
+        ))
+    }
+}
+
+#[tokio::test]
+async fn tool_call_finishes_when_its_policy_evaluation_fails() {
+    let Ok(database_url) = std::env::var("DATABASE_URL") else {
+        return;
+    };
+    let fixture = PolicyFixture::new(&database_url).await;
+    let engine = fixture.engine(Arc::new(EvaluationFails));
+
+    assert!(engine.tick_run(fixture.run.id.clone()).await.is_err());
+
+    assert!(fixture.invocations.lock().unwrap().is_empty());
+    assert_eq!(fixture.tool_call_states().await, vec!["failed".to_owned()]);
     assert_eq!(
         fixture.tool_error().await.unwrap()["code"],
         "policy_evaluation_failed"
