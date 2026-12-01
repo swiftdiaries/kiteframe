@@ -428,8 +428,9 @@ pub enum RunState {
 /// Whether a run may start a durable active-execution interval.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ActiveExecution {
-    /// The interval started with this much of the run's budget left.
-    Started { remaining_millis: u64 },
+    /// The interval started with this much of the run's budget left, or
+    /// with no deadline when the run has no budget.
+    Started { remaining_millis: Option<u64> },
     /// The run's budget is already spent.
     Exhausted,
     /// The run is no longer live (cancelled, completed, failed, or

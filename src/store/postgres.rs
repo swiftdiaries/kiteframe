@@ -1208,11 +1208,12 @@ impl PostgresStore {
         })
     }
 
-    /// Starts a durable run-wide active-I/O interval on a live run.
+    /// Starts a durable run-wide active-I/O interval on a live run, against
+    /// the run's budget when it has one.
     pub async fn begin_active_execution(
         &self,
         run_id: crate::RunId,
-        limit_millis: u64,
+        limit_millis: Option<u64>,
     ) -> Result<super::ActiveExecution, StoreError> {
         let mut tx = self.pool.begin().await?;
         lock_run(&mut tx, *run_id.as_uuid()).await?;
@@ -1227,7 +1228,7 @@ impl PostgresStore {
             return Ok(super::ActiveExecution::RunEnded);
         }
         let consumed = run.get::<i64, _>("active_execution_millis") as u64;
-        if consumed >= limit_millis {
+        if limit_millis.is_some_and(|limit| consumed >= limit) {
             tx.commit().await?;
             return Ok(super::ActiveExecution::Exhausted);
         }
@@ -1237,7 +1238,7 @@ impl PostgresStore {
             .await?;
         tx.commit().await?;
         Ok(super::ActiveExecution::Started {
-            remaining_millis: limit_millis - consumed,
+            remaining_millis: limit_millis.map(|limit| limit - consumed),
         })
     }
 
@@ -1245,7 +1246,7 @@ impl PostgresStore {
     pub async fn finish_active_execution(
         &self,
         run_id: crate::RunId,
-        limit_millis: u64,
+        limit_millis: Option<u64>,
     ) -> Result<bool, StoreError> {
         let mut tx = self.pool.begin().await?;
         lock_run(&mut tx, *run_id.as_uuid()).await?;
@@ -1283,7 +1284,7 @@ impl PostgresStore {
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
-        Ok(total >= limit_millis)
+        Ok(limit_millis.is_some_and(|limit| total >= limit))
     }
 
     pub async fn fail_frame_with_code(

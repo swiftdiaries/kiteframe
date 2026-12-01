@@ -39,7 +39,7 @@ pub(super) struct OpenCall {
     pub descriptor_digest: String,
     pub arguments: Value,
     pub idempotency_key: String,
-    pub active_limit_millis: u64,
+    pub active_limit_millis: Option<u64>,
 }
 
 /// What a `NeedsPermission` decision means for a call.
@@ -66,20 +66,14 @@ pub(super) enum Metered<T> {
     },
 }
 
-/// Runs `work` inside one durable active-execution interval of the run and
-/// cuts it off when the run's remaining budget runs out.
+/// Runs `work` inside one durable active-execution interval of a live run and
+/// cuts it off when the run's remaining budget, if it has one, runs out.
 pub(super) async fn metered<T>(
     store: &PostgresStore,
     run_id: &RunId,
-    limit_millis: u64,
+    limit_millis: Option<u64>,
     work: impl Future<Output = T>,
 ) -> Result<Metered<T>, StoreError> {
-    if limit_millis == u64::MAX {
-        return Ok(Metered::Done {
-            value: work.await,
-            exhausted: false,
-        });
-    }
     let remaining = match store
         .begin_active_execution(run_id.clone(), limit_millis)
         .await?
@@ -88,7 +82,10 @@ pub(super) async fn metered<T>(
         ActiveExecution::Exhausted => return Ok(Metered::Exhausted),
         ActiveExecution::RunEnded => return Ok(Metered::RunEnded),
     };
-    let result = tokio::time::timeout(Duration::from_millis(remaining), work).await;
+    let result = match remaining {
+        Some(remaining) => tokio::time::timeout(Duration::from_millis(remaining), work).await,
+        None => Ok(work.await),
+    };
     let exhausted = store
         .finish_active_execution(run_id.clone(), limit_millis)
         .await?;
@@ -98,12 +95,10 @@ pub(super) async fn metered<T>(
     })
 }
 
-pub(super) fn active_execution_limit_millis(limits: &BTreeMap<String, u64>) -> u64 {
+pub(super) fn active_execution_limit_millis(limits: &BTreeMap<String, u64>) -> Option<u64> {
     limits
         .get("active_execution_seconds")
-        .copied()
-        .unwrap_or(u64::MAX)
-        .saturating_mul(1_000)
+        .map(|seconds| seconds.saturating_mul(1_000))
 }
 
 impl Engine {
