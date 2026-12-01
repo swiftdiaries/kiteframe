@@ -1819,10 +1819,21 @@ impl SessionAuthorizer for CancelOnRecheck {
 
 #[tokio::test]
 async fn approved_call_on_a_run_cancelled_before_it_starts_is_finished_without_running() {
+    approved_call_on_a_cancelled_run_never_runs(ONE_SECOND_ACTIVE_BUDGET).await;
+}
+
+#[tokio::test]
+async fn approved_call_on_a_cancelled_run_without_an_active_budget_never_runs() {
+    approved_call_on_a_cancelled_run_never_runs("").await;
+}
+
+/// Cancels the run while the approved call's policy is re-checked, under the
+/// workflow `limits` clause given. Run liveness must not depend on a budget.
+async fn approved_call_on_a_cancelled_run_never_runs(limits: &str) {
     let Ok(database_url) = std::env::var("DATABASE_URL") else {
         return;
     };
-    let fixture = PolicyFixture::with(&database_url, ONE_SECOND_ACTIVE_BUDGET, false).await;
+    let fixture = PolicyFixture::with(&database_url, limits, false).await;
     let engine = fixture.engine(Arc::new(CancelOnRecheck {
         store: fixture.store.clone(),
         session: fixture.session.clone(),
