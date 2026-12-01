@@ -233,11 +233,60 @@ impl SessionAuthorizer for CedarAuthorizer {
         }
         Ok(match response.decision() {
             cedar_policy::Decision::Allow => PolicyDecision::Allow,
-            cedar_policy::Decision::Deny => match self.forbidding_rule_ids(&response) {
-                rule_ids if rule_ids.is_empty() => PolicyDecision::NeedsPermission,
-                rule_ids => PolicyDecision::Forbid { rule_ids },
-            },
+            // Cedar names reasons for a deny only when a forbid matched. Any
+            // reason is therefore a forbid, whether or not it carries a rule
+            // id, and a forbid must never become a request a human can approve.
+            cedar_policy::Decision::Deny if response.diagnostics().reason().next().is_some() => {
+                PolicyDecision::Forbid {
+                    rule_ids: self.forbidding_rule_ids(&response),
+                }
+            }
+            cedar_policy::Decision::Deny => PolicyDecision::NeedsPermission,
         }
         .into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request() -> PolicyRequest {
+        PolicyRequest {
+            session: SessionId::new(uuid::Uuid::nil()),
+            qualified_name: "docs/search".to_owned(),
+            descriptor_digest: "digest".to_owned(),
+            capabilities: vec![],
+            arguments: serde_json::json!({}),
+        }
+    }
+
+    fn hand_written(cedar: &str) -> CedarAuthorizer {
+        CedarAuthorizer {
+            policy: cedar_policy::PolicySet::from_str(cedar).expect("cedar"),
+            input_pointers: BTreeSet::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn forbid_without_a_rule_id_annotation_still_forbids() {
+        let evaluation = hand_written("forbid(principal, action, resource);")
+            .authorize(&request())
+            .await
+            .expect("evaluate");
+        assert_eq!(
+            evaluation.decision,
+            PolicyDecision::Forbid { rule_ids: vec![] },
+            "a human could approve a call that Cedar forbids"
+        );
+    }
+
+    #[tokio::test]
+    async fn no_matching_policy_needs_permission() {
+        let evaluation = hand_written("")
+            .authorize(&request())
+            .await
+            .expect("evaluate");
+        assert_eq!(evaluation.decision, PolicyDecision::NeedsPermission);
     }
 }
