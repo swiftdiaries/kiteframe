@@ -286,11 +286,11 @@ impl GoalFixture {
     async fn claim_next(&self) -> AgentCommandView {
         let command = self
             .store
-            .dispatchable_agent_commands(256)
+            .dispatchable_agent_commands_for_task(&self.task_id, 256)
             .await
             .unwrap()
             .into_iter()
-            .find(|command| command.task_id == self.task_id)
+            .next()
             .unwrap();
         self.store
             .claim_agent_command(ClaimAgentCommand {
@@ -1380,12 +1380,10 @@ async fn principal_pause_resume_and_cancel_are_revisioned_and_exactly_idempotent
     assert_eq!(
         fixture
             .store
-            .dispatchable_agent_commands(256)
+            .dispatchable_agent_commands_for_task(&fixture.task_id, 256)
             .await
             .unwrap()
-            .into_iter()
-            .filter(|command| command.task_id == fixture.task_id)
-            .count(),
+            .len(),
         0,
     );
     assert_eq!(
@@ -1708,12 +1706,10 @@ async fn blocked_resume_retains_history_and_proposes_fresh_work() {
     assert_eq!(
         fixture
             .store
-            .dispatchable_agent_commands(256)
+            .dispatchable_agent_commands_for_task(&fixture.task_id, 256)
             .await
             .unwrap()
-            .into_iter()
-            .filter(|command| command.task_id == fixture.task_id)
-            .count(),
+            .len(),
         1,
     );
 }

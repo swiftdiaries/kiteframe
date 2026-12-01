@@ -1086,13 +1086,12 @@ mod tests {
         ));
         start_scheduler_agent(&unrelated_kernel, &unrelated).await;
         assert!(
-            unrelated_store
-                .dispatchable_agent_commands(256)
+            !unrelated_store
+                .dispatchable_agent_commands_for_task(&unrelated.task_id, 1)
                 .await
                 .unwrap()
-                .into_iter()
-                .any(|command| command.task_id == unrelated.task_id),
-            "unrelated command must be globally dispatchable before the scheduler runs"
+                .is_empty(),
+            "unrelated command must be dispatchable before the scheduler runs"
         );
         let unrelated_before =
             scheduler_agent_fingerprint(&unrelated_store, &unrelated.task_id).await;

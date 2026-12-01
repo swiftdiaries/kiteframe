@@ -256,11 +256,11 @@ impl TransitionFixture {
     async fn claim_first(&self, claimant: &str, key: &str) -> AgentCommandView {
         let command = self
             .store
-            .dispatchable_agent_commands(64)
+            .dispatchable_agent_commands_for_task(&self.task_id, 64)
             .await
             .unwrap()
             .into_iter()
-            .find(|command| command.task_id == self.task_id)
+            .next()
             .unwrap();
         self.store
             .claim_agent_command(ClaimAgentCommand {
@@ -722,11 +722,11 @@ async fn claim_is_revisioned_idempotent_and_claimed_work_remains_dispatchable() 
     };
     let pending = fixture
         .store
-        .dispatchable_agent_commands(64)
+        .dispatchable_agent_commands_for_task(&fixture.task_id, 64)
         .await
         .unwrap()
         .into_iter()
-        .find(|command| command.task_id == fixture.task_id)
+        .next()
         .unwrap();
     let request = ClaimAgentCommand {
         session_id: fixture.session.id.clone(),
@@ -753,7 +753,7 @@ async fn claim_is_revisioned_idempotent_and_claimed_work_remains_dispatchable() 
     assert_eq!(fixture.database_fingerprint().await, after_claim);
     let redelivered = fixture
         .store
-        .dispatchable_agent_commands(64)
+        .dispatchable_agent_commands_for_task(&fixture.task_id, 64)
         .await
         .unwrap()
         .into_iter()
@@ -784,11 +784,11 @@ async fn pending_command_cannot_complete_or_fail_and_writes_nothing() {
     };
     let pending = fixture
         .store
-        .dispatchable_agent_commands(64)
+        .dispatchable_agent_commands_for_task(&fixture.task_id, 64)
         .await
         .unwrap()
         .into_iter()
-        .find(|command| command.task_id == fixture.task_id)
+        .next()
         .unwrap();
     assert_eq!(pending.state, AgentCommandState::Pending);
     let before = fixture.database_fingerprint().await;
