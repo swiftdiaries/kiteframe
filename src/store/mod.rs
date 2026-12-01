@@ -10,7 +10,7 @@ mod postgres;
 mod session_close;
 
 pub use models::{
-    AcceptedUserTask, AgentCommandContext, AgentCommandState, AgentCommandView,
+    AcceptedUserTask, ActiveExecution, AgentCommandContext, AgentCommandState, AgentCommandView,
     AgentRecoveryReport, AgentStartCommit, AgentStartSeed, AgentTaskEvent, AgentTaskEventKind,
     Bindings, CreateSession, FrameCommand, HarnessInvocationEventRecord, HarnessInvocationState,
     HarnessInvocationView, HarnessPluginRegistration, ModelAttempt, NewChild, NewPermissionRequest,

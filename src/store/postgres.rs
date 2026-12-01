@@ -1208,12 +1208,12 @@ impl PostgresStore {
         })
     }
 
-    /// Starts a durable run-wide active-I/O interval and returns its remaining budget in ms.
+    /// Starts a durable run-wide active-I/O interval on a live run.
     pub async fn begin_active_execution(
         &self,
         run_id: crate::RunId,
         limit_millis: u64,
-    ) -> Result<Option<u64>, StoreError> {
+    ) -> Result<super::ActiveExecution, StoreError> {
         let mut tx = self.pool.begin().await?;
         lock_run(&mut tx, *run_id.as_uuid()).await?;
         let run = sqlx::query("SELECT state, active_execution_millis, active_execution_count FROM runs WHERE id = $1 FOR UPDATE")
@@ -1224,19 +1224,21 @@ impl PostgresStore {
             run.get::<String, _>("state").as_str(),
             "runnable" | "running" | "waiting_for_answer" | "waiting_for_permission"
         ) {
-            return Err(StoreError::RevisionConflict);
+            return Ok(super::ActiveExecution::RunEnded);
         }
         let consumed = run.get::<i64, _>("active_execution_millis") as u64;
         if consumed >= limit_millis {
             tx.commit().await?;
-            return Ok(None);
+            return Ok(super::ActiveExecution::Exhausted);
         }
         sqlx::query("UPDATE runs SET active_execution_count = active_execution_count + 1, active_execution_started_at = COALESCE(active_execution_started_at, CURRENT_TIMESTAMP), updated_at = CURRENT_TIMESTAMP WHERE id = $1")
             .bind(*run_id.as_uuid())
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
-        Ok(Some(limit_millis - consumed))
+        Ok(super::ActiveExecution::Started {
+            remaining_millis: limit_millis - consumed,
+        })
     }
 
     /// Ends one active-I/O interval and returns whether the durable budget is exhausted.

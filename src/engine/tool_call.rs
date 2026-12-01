@@ -7,6 +7,8 @@
 //!
 //! Store errors are the only early exit that leaves an intent open: the
 //! store could not be told the outcome, and startup recovery owns that row.
+//! Every other failure is the call's outcome, so once it is recorded the
+//! caller sees `Ok`.
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -16,6 +18,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::{Engine, EngineError};
+use crate::store::ActiveExecution;
 use crate::{
     BoundTool, Capability, CatalogTool, FrameId, IdempotencyKey, NewPermissionRequest,
     PermissionRequestId, PolicyDecision, PolicyRequest, PolicyRevision, PostgresStore, RunId,
@@ -50,6 +53,8 @@ pub(super) enum Approval {
 
 /// How work run against the active-execution budget ended.
 pub(super) enum Metered<T> {
+    /// The run is no longer live, so the work never started.
+    RunEnded,
     /// The budget was already spent, so the work never started.
     Exhausted,
     /// The work was cut off when the remaining budget ran out.
@@ -75,11 +80,13 @@ pub(super) async fn metered<T>(
             exhausted: false,
         });
     }
-    let Some(remaining) = store
+    let remaining = match store
         .begin_active_execution(run_id.clone(), limit_millis)
         .await?
-    else {
-        return Ok(Metered::Exhausted);
+    {
+        ActiveExecution::Started { remaining_millis } => remaining_millis,
+        ActiveExecution::Exhausted => return Ok(Metered::Exhausted),
+        ActiveExecution::RunEnded => return Ok(Metered::RunEnded),
     };
     let result = tokio::time::timeout(Duration::from_millis(remaining), work).await;
     let exhausted = store
@@ -119,12 +126,12 @@ impl Engine {
         let (decision, policy_revision) = match evaluated {
             Ok(evaluated) => evaluated,
             Err(error) => {
+                tracing::warn!(%error, tool_call_id = %call.tool_call_id, "session policy evaluation failed");
                 let failed = failure(
                     "policy_evaluation_failed",
                     "Session policy could not be evaluated",
                 );
-                self.finish(&call, Err(failed)).await?;
-                return Err(error);
+                return self.finish(&call, Err(failed)).await;
             }
         };
         match (decision, approval) {
@@ -190,9 +197,9 @@ impl Engine {
                     .await;
             }
             Err(error) => {
+                tracing::warn!(%error, tool_call_id = %call.tool_call_id, "tool could not be reached");
                 let unavailable = failure("tool_unavailable", "Tool could not be reached");
-                self.finish(&call, Err(unavailable)).await?;
-                return Err(StoreError::InvalidData(error.to_string()).into());
+                return self.finish(&call, Err(unavailable)).await;
             }
         };
         self.invoke_bound(call, tool, policy_revision).await
@@ -218,6 +225,10 @@ impl Engine {
         )
         .await?;
         let exhausted = match metered {
+            Metered::RunEnded => {
+                let ended = failure("run_ended", "The run ended before the tool call started");
+                return self.finish(&call, Err(ended)).await;
+            }
             Metered::Exhausted => {
                 self.finish(&call, Err(json!({"code": ACTIVE_EXECUTION_LIMIT_EXCEEDED})))
                     .await?;

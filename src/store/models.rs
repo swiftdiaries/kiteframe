@@ -425,6 +425,18 @@ pub enum RunState {
     Cancelled,
 }
 
+/// Whether a run may start a durable active-execution interval.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ActiveExecution {
+    /// The interval started with this much of the run's budget left.
+    Started { remaining_millis: u64 },
+    /// The run's budget is already spent.
+    Exhausted,
+    /// The run is no longer live (cancelled, completed, failed, or
+    /// `outcome_unknown`), so no new work may start on it.
+    RunEnded,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ModelAttempt {
     pub frame_id: FrameId,

@@ -488,6 +488,7 @@ impl Engine {
         )
         .await?;
         let response = match metered {
+            Metered::RunEnded => return Ok(()),
             Metered::Done {
                 value,
                 exhausted: false,
