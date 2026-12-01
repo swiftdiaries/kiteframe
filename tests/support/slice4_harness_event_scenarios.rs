@@ -493,7 +493,7 @@ impl ContextHarnessFixture {
     ) -> Uuid {
         self.resolve_and_dispatch_with_submission(
             content,
-            "2026-12-01T00:00:00Z",
+            "2099-01-01T00:00:00Z",
             canonical_sha256(content).unwrap(),
             classification,
         )
@@ -988,7 +988,7 @@ pub(crate) async fn scenario_digest_or_schema_invalid_loader_content_never_reach
             return;
         };
         fixture
-            .resolve_and_dispatch_with_digest(&receipt_content, "2026-12-01T00:00:00Z", digest)
+            .resolve_and_dispatch_with_digest(&receipt_content, "2099-01-01T00:00:00Z", digest)
             .await;
         let envelopes = Arc::new(Mutex::new(Vec::new()));
         let dispatcher = fixture

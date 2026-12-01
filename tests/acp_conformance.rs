@@ -529,7 +529,7 @@ fn context_resolution_is_closed_principal_free_and_adapter_equivalent() {
             "metadata": {"text": "review thread summary"},
             "classification": "internal",
             "storageReference": "context/review-thread-142",
-            "expiresAt": "2026-12-01T00:00:00Z",
+            "expiresAt": "2099-01-01T00:00:00Z",
             "sourceDigest": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "derivedDigest": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
             "completeDigest": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"

@@ -191,7 +191,7 @@ impl ContextFixture {
                 classification: "internal".to_owned(),
                 storage_reference: OpaqueStorageReference::new("context/review-thread-142")
                     .expect("fixture storage reference is opaque and valid"),
-                expires_at: "2026-12-01T00:00:00Z".to_owned(),
+                expires_at: "2099-01-01T00:00:00Z".to_owned(),
                 source_digest: digest('a'),
                 derived_digest: digest('b'),
                 complete_digest: digest('c'),
