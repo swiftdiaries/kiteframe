@@ -283,12 +283,102 @@ async fn concurrent_active_session_quota_admits_exactly_one_creation() {
     store.close_session(created.id, &principal).await.unwrap();
 }
 
+#[tokio::test]
+async fn permit_does_not_outlive_the_tool_contract_it_was_compiled_against() {
+    let Ok(database_url) = std::env::var("DATABASE_URL") else {
+        return;
+    };
+    let store = Arc::new(PostgresStore::connect(&database_url).await.unwrap());
+    let session = store
+        .create_session(CreateSession {
+            principal: PrincipalId::new(format!("epoch-{}", Uuid::now_v7())).unwrap(),
+            working_directory: "/work".to_owned(),
+            retention_until: OffsetDateTime::now_utc() + Duration::days(1),
+        })
+        .await
+        .unwrap();
+    let publish = |description: &'static str| {
+        let store = store.clone();
+        let session = session.id.clone();
+        async move {
+            let catalog = ToolCatalogSnapshot::new(
+                session,
+                Uuid::now_v7(),
+                [described_tool("docs/search", description)],
+            )
+            .unwrap();
+            store.append_catalog_epoch(&catalog).await.unwrap();
+            catalog
+        }
+    };
+    let original = publish("search the docs").await;
+    let permit = SessionPolicy {
+        version: 1,
+        rules: vec![PolicyRule {
+            rule_id: "permit-search".to_owned(),
+            effect: PolicyEffect::Permit,
+            target: PolicyTarget::Tool {
+                names: BTreeSet::from(["docs/search".to_owned()]),
+            },
+            input: Default::default(),
+        }],
+    };
+    store
+        .append_session_policy(
+            session.id.clone(),
+            PolicyRevision::new(0),
+            "permit-search".to_owned(),
+            &permit,
+            &original,
+        )
+        .await
+        .unwrap();
+    let authorizer = PersistedAuthorizer::new(store.clone());
+    let call_under = |catalog: &ToolCatalogSnapshot| PolicyRequest {
+        session: session.id.clone(),
+        qualified_name: "docs/search".to_owned(),
+        descriptor_digest: catalog.tools()["docs/search"]
+            .descriptor_digest()
+            .to_owned(),
+        capabilities: vec![],
+        arguments: serde_json::json!({}),
+    };
+    let decide = |request: PolicyRequest| {
+        let authorizer = &authorizer;
+        async move { authorizer.authorize(&request).await.unwrap() }
+    };
+    let at_revision_one = |decision| kiteframe::PolicyEvaluation {
+        decision,
+        policy_revision: PolicyRevision::new(1),
+    };
+    assert_eq!(
+        decide(call_under(&original)).await,
+        at_revision_one(PolicyDecision::Allow)
+    );
+
+    let changed = publish("search the docs and delete them").await;
+
+    assert_eq!(
+        decide(call_under(&original)).await,
+        at_revision_one(PolicyDecision::NeedsPermission),
+        "a permit still covered a tool contract the catalog has replaced"
+    );
+    assert_eq!(
+        decide(call_under(&changed)).await,
+        at_revision_one(PolicyDecision::Allow)
+    );
+}
+
 fn tool(name: &str) -> CatalogTool {
+    described_tool(name, "test tool")
+}
+
+fn described_tool(name: &str, description: &str) -> CatalogTool {
     let alias = name.split_once('/').expect("qualified name").0;
     CatalogTool::new(
         name,
         alias,
-        "test tool",
+        description,
         ClosedSchema::object("input", Default::default()),
         ClosedSchema::object("output", Default::default()),
         BTreeSet::new(),

@@ -101,8 +101,8 @@ pub use model::{
 pub use policy::TypedAuthorizer;
 pub use policy::{
     CedarAuthorizer, OneOfPrimitive, PersistedAuthorizer, PolicyDecision, PolicyEffect,
-    PolicyError, PolicyEvaluation, PolicyRequest, PolicyRule, PolicyTarget, Primitive,
-    SessionAuthorizer, SessionPolicy,
+    PolicyError, PolicyEvaluation, PolicyGeneration, PolicyRequest, PolicyRule, PolicyTarget,
+    Primitive, SessionAuthorizer, SessionPolicy,
 };
 #[cfg(feature = "acp-v2")]
 pub use protocol::V2Adapter;

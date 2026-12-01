@@ -301,14 +301,47 @@ impl PostgresStore {
         &self,
         session: SessionId,
     ) -> Result<(crate::SessionPolicy, PolicyRevision, ToolCatalogSnapshot), StoreError> {
+        let mut tx = self.policy_snapshot().await?;
+        let loaded = load_policy_and_catalog(&mut tx, session).await?;
+        tx.commit().await?;
+        Ok(loaded)
+    }
+
+    /// `current_policy_and_catalog`, or `None` when the session is still at
+    /// the `known` generation. The check and the load share one snapshot, so
+    /// `None` means `known` is current as of that snapshot.
+    pub async fn policy_and_catalog_unless_current(
+        &self,
+        session: SessionId,
+        known: &crate::PolicyGeneration,
+    ) -> Result<Option<(crate::SessionPolicy, PolicyRevision, ToolCatalogSnapshot)>, StoreError>
+    {
+        let mut tx = self.policy_snapshot().await?;
+        let row = sqlx::query(
+            "SELECT current_policy_revision, current_catalog_epoch FROM sessions WHERE id = $1",
+        )
+        .bind(*session.as_uuid())
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(StoreError::SessionNotFound)?;
+        let current = row.get::<i64, _>("current_policy_revision") == known.revision.get() as i64
+            && row.get::<Option<uuid::Uuid>, _>("current_catalog_epoch")
+                == Some(*known.catalog_epoch.as_uuid());
+        let loaded = if current {
+            None
+        } else {
+            Some(load_policy_and_catalog(&mut tx, session).await?)
+        };
+        tx.commit().await?;
+        Ok(loaded)
+    }
+
+    async fn policy_snapshot(&self) -> Result<sqlx::Transaction<'_, sqlx::Postgres>, StoreError> {
         let mut tx = self.pool.begin().await?;
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             .execute(&mut *tx)
             .await?;
-        let (policy, revision) = load_session_policy(&mut *tx, session.clone()).await?;
-        let catalog = load_catalog(&mut *tx, session).await?;
-        tx.commit().await?;
-        Ok((policy, revision, catalog))
+        Ok(tx)
     }
 
     pub async fn submit_user_task(
@@ -2585,6 +2618,15 @@ async fn resume_parent_after_child(
         .await?;
     }
     Ok(())
+}
+
+async fn load_policy_and_catalog(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    session: SessionId,
+) -> Result<(crate::SessionPolicy, PolicyRevision, ToolCatalogSnapshot), StoreError> {
+    let (policy, revision) = load_session_policy(&mut **tx, session.clone()).await?;
+    let catalog = load_catalog(&mut **tx, session).await?;
+    Ok((policy, revision, catalog))
 }
 
 async fn load_catalog<'e>(

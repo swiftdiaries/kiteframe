@@ -1,6 +1,6 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
 
@@ -10,7 +10,7 @@ use super::compile::{
 };
 use super::input::{Argument, argument_at};
 use super::{PolicyError, SessionPolicy};
-use crate::{Capability, PolicyRevision, SessionId, ToolCatalogSnapshot};
+use crate::{Capability, CatalogEpochId, PolicyRevision, SessionId, ToolCatalogSnapshot};
 
 #[derive(Clone, Debug)]
 pub struct PolicyRequest {
@@ -45,28 +45,94 @@ pub struct CedarAuthorizer {
     input_pointers: BTreeSet<String>,
 }
 
+/// What a compiled policy was built from. A session's compiled Cedar
+/// depends on both: tool permits bind the descriptor digests of the catalog
+/// they were compiled against.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PolicyGeneration {
+    pub revision: PolicyRevision,
+    pub catalog_epoch: CatalogEpochId,
+}
+
+struct CompiledGeneration {
+    generation: PolicyGeneration,
+    authorizer: CedarAuthorizer,
+}
+
+/// Sessions whose compiled policy is kept. Past this the cache is emptied
+/// and refills on demand; an entry is only ever a saved recompile.
+const MAX_COMPILED_SESSIONS: usize = 1024;
+
+/// Authorizes against the session policy in the store.
+///
+/// Each evaluation pins one generation: the revision it reports and the
+/// compiled policy it decides with come from the same store snapshot. The
+/// compiled policy of a session is reused until that session's policy
+/// revision or catalog epoch moves.
 pub struct PersistedAuthorizer {
     store: Arc<crate::PostgresStore>,
+    compiled: Mutex<HashMap<SessionId, Arc<CompiledGeneration>>>,
 }
 
 impl PersistedAuthorizer {
     #[must_use]
-    pub const fn new(store: Arc<crate::PostgresStore>) -> Self {
-        Self { store }
+    pub fn new(store: Arc<crate::PostgresStore>) -> Self {
+        Self {
+            store,
+            compiled: Mutex::new(HashMap::new()),
+        }
+    }
+
+    async fn pinned(&self, session: &SessionId) -> Result<Arc<CompiledGeneration>, PolicyError> {
+        let store_error = |error: crate::StoreError| PolicyError::Cedar(error.to_string());
+        let cached = self.compiled().get(session).cloned();
+        let (policy, revision, catalog) = match cached {
+            Some(cached) => {
+                match self
+                    .store
+                    .policy_and_catalog_unless_current(session.clone(), &cached.generation)
+                    .await
+                    .map_err(store_error)?
+                {
+                    None => return Ok(cached),
+                    Some(loaded) => loaded,
+                }
+            }
+            None => self
+                .store
+                .current_policy_and_catalog(session.clone())
+                .await
+                .map_err(store_error)?,
+        };
+        let compiled = Arc::new(CompiledGeneration {
+            generation: PolicyGeneration {
+                revision,
+                catalog_epoch: catalog.epoch_id().clone(),
+            },
+            authorizer: CedarAuthorizer::new(&policy, &catalog)?,
+        });
+        let mut cache = self.compiled();
+        if cache.len() >= MAX_COMPILED_SESSIONS && !cache.contains_key(session) {
+            cache.clear();
+        }
+        cache.insert(session.clone(), compiled.clone());
+        Ok(compiled)
+    }
+
+    /// The lock is never held across an await, and a panic while holding it
+    /// cannot leave the map half-written, so a poisoned lock is still usable.
+    fn compiled(&self) -> MutexGuard<'_, HashMap<SessionId, Arc<CompiledGeneration>>> {
+        self.compiled.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
 #[async_trait]
 impl SessionAuthorizer for PersistedAuthorizer {
     async fn authorize(&self, request: &PolicyRequest) -> Result<PolicyEvaluation, PolicyError> {
-        let (policy, revision, catalog) = self
-            .store
-            .current_policy_and_catalog(request.session.clone())
-            .await
-            .map_err(|error| PolicyError::Cedar(error.to_string()))?;
+        let pinned = self.pinned(&request.session).await?;
         Ok(PolicyEvaluation {
-            decision: CedarAuthorizer::new(&policy, &catalog)?.decide(request)?,
-            policy_revision: revision,
+            decision: pinned.authorizer.decide(request)?,
+            policy_revision: pinned.generation.revision,
         })
     }
 }
