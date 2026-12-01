@@ -119,12 +119,19 @@ impl Engine {
         let (decision, policy_revision) = match evaluated {
             Ok(evaluated) => evaluated,
             Err(error) => {
-                self.finish(&call, Err(json!({"code":"policy_evaluation_failed","message":"Session policy could not be evaluated"}))).await?;
+                let failed = failure(
+                    "policy_evaluation_failed",
+                    "Session policy could not be evaluated",
+                );
+                self.finish(&call, Err(failed)).await?;
                 return Err(error);
             }
         };
         match (decision, approval) {
-            (PolicyDecision::Forbid { .. }, _) => self.finish(&call, Err(json!({"code":"policy_denied","message":"Tool invocation denied by session policy"}))).await,
+            (PolicyDecision::Forbid { .. }, _) => {
+                let denied = failure("policy_denied", "Tool invocation denied by session policy");
+                self.finish(&call, Err(denied)).await
+            }
             (PolicyDecision::Allow, _) | (PolicyDecision::NeedsPermission, Approval::Granted) => {
                 self.run_authorized(call, policy_revision).await
             }
@@ -183,11 +190,8 @@ impl Engine {
                     .await;
             }
             Err(error) => {
-                self.finish(
-                    &call,
-                    Err(json!({"code":"tool_unavailable","message":"Tool could not be reached"})),
-                )
-                .await?;
+                let unavailable = failure("tool_unavailable", "Tool could not be reached");
+                self.finish(&call, Err(unavailable)).await?;
                 return Err(StoreError::InvalidData(error.to_string()).into());
             }
         };
@@ -226,8 +230,7 @@ impl Engine {
                 return Ok(());
             }
             Metered::Done { value, exhausted } => {
-                let outcome = value
-                    .map_err(|error| json!({"code":"tool_failed","message":error.to_string()}));
+                let outcome = value.map_err(|error| failure("tool_failed", &error.to_string()));
                 self.finish(&call, outcome).await?;
                 exhausted
             }
@@ -287,5 +290,9 @@ fn invocation(
 }
 
 fn invalid_tool_call(message: &str) -> Value {
-    json!({"code":"invalid_tool_call","message":message})
+    failure("invalid_tool_call", message)
+}
+
+fn failure(code: &str, message: &str) -> Value {
+    json!({"code": code, "message": message})
 }
