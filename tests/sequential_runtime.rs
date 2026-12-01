@@ -39,7 +39,10 @@ impl SessionAuthorizer for AllowAll {
         &self,
         _request: &PolicyRequest,
     ) -> Result<kiteframe::PolicyEvaluation, kiteframe::PolicyError> {
-        Ok(PolicyDecision::Allow.into())
+        Ok(kiteframe::PolicyEvaluation {
+            decision: PolicyDecision::Allow,
+            policy_revision: kiteframe::PolicyRevision::new(0),
+        })
     }
 }
 
@@ -51,7 +54,31 @@ impl SessionAuthorizer for RequirePermission {
         &self,
         _request: &PolicyRequest,
     ) -> Result<kiteframe::PolicyEvaluation, kiteframe::PolicyError> {
-        Ok(PolicyDecision::NeedsPermission.into())
+        Ok(kiteframe::PolicyEvaluation {
+            decision: PolicyDecision::NeedsPermission,
+            policy_revision: kiteframe::PolicyRevision::new(0),
+        })
+    }
+}
+
+/// Asks for permission and stamps the session's current policy revision,
+/// for tests that change the policy while requests are pending.
+struct RequirePermissionAtCurrentRevision(Arc<PostgresStore>);
+
+#[async_trait]
+impl SessionAuthorizer for RequirePermissionAtCurrentRevision {
+    async fn authorize(
+        &self,
+        request: &PolicyRequest,
+    ) -> Result<kiteframe::PolicyEvaluation, kiteframe::PolicyError> {
+        Ok(kiteframe::PolicyEvaluation {
+            decision: PolicyDecision::NeedsPermission,
+            policy_revision: self
+                .0
+                .policy_revision(request.session.clone())
+                .await
+                .map_err(|error| kiteframe::PolicyError::Cedar(error.to_string()))?,
+        })
     }
 }
 
@@ -63,7 +90,10 @@ impl SessionAuthorizer for DenyAll {
         &self,
         _request: &PolicyRequest,
     ) -> Result<kiteframe::PolicyEvaluation, kiteframe::PolicyError> {
-        Ok(PolicyDecision::Forbid { rule_ids: vec![] }.into())
+        Ok(kiteframe::PolicyEvaluation {
+            decision: PolicyDecision::Forbid { rule_ids: vec![] },
+            policy_revision: kiteframe::PolicyRevision::new(0),
+        })
     }
 }
 
@@ -909,7 +939,7 @@ async fn conflicting_session_permission_choices_commit_one_matching_policy_atomi
             ],
         ])))),
         tools: registry,
-        authorizer: Arc::new(RequirePermission),
+        authorizer: Arc::new(RequirePermissionAtCurrentRevision(store.clone())),
         config: EngineConfig::default(),
     };
     let (first_tick, second_tick) = tokio::join!(
@@ -1422,7 +1452,10 @@ impl SessionAuthorizer for NeedsPermissionThenFails {
                 "evaluation failed".to_owned(),
             ))
         } else {
-            Ok(PolicyDecision::NeedsPermission.into())
+            Ok(kiteframe::PolicyEvaluation {
+                decision: PolicyDecision::NeedsPermission,
+                policy_revision: kiteframe::PolicyRevision::new(0),
+            })
         }
     }
 }

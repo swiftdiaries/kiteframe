@@ -3,8 +3,10 @@
 A session policy decides whether a tool call runs, is denied, or waits for a
 person to approve it. This reference states what each rule means. The typed
 rules in `SessionPolicy` are the source of truth. Kiteframe compiles them to
-Cedar, and `TypedAuthorizer` evaluates the same rules directly as a reference
-model. A differential test in `tests/cedar_policy.rs` keeps the two in step.
+Cedar, and Cedar enforces them. `TypedAuthorizer` evaluates the same rules
+directly as a reference model. It is built only with the `test-support` feature,
+so nothing can enforce with it. A differential test in `tests/cedar_policy.rs`
+keeps the two in step.
 
 ## Decisions
 

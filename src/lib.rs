@@ -97,10 +97,12 @@ pub use model::{
     ModelClient, ModelError, ModelErrorKind, ModelRequest, ModelResponse, ModelResponseItemKind,
     ResponsesClient, ResponsesConfig,
 };
+#[cfg(feature = "test-support")]
+pub use policy::TypedAuthorizer;
 pub use policy::{
     CedarAuthorizer, OneOfPrimitive, PersistedAuthorizer, PolicyDecision, PolicyEffect,
     PolicyError, PolicyEvaluation, PolicyRequest, PolicyRule, PolicyTarget, Primitive,
-    SessionAuthorizer, SessionPolicy, TypedAuthorizer,
+    SessionAuthorizer, SessionPolicy,
 };
 #[cfg(feature = "acp-v2")]
 pub use protocol::V2Adapter;

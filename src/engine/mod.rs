@@ -230,11 +230,7 @@ impl Engine {
             .authorize(&request)
             .await
             .map_err(|error| StoreError::InvalidData(error.to_string()))?;
-        let revision = match evaluation.policy_revision {
-            Some(revision) => revision,
-            None => self.store.policy_revision(request.session).await?,
-        };
-        Ok((evaluation.decision, revision))
+        Ok((evaluation.decision, evaluation.policy_revision))
     }
 
     pub async fn resolve_permission(&self, request: ResolvePermission) -> Result<(), EngineError> {

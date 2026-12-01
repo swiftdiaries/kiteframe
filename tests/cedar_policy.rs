@@ -4,8 +4,7 @@ use kiteframe::policy::compile;
 use kiteframe::{
     Capability, CatalogTool, CedarAuthorizer, ClosedSchema, CreateSession, EffectKind,
     OneOfPrimitive, PolicyDecision, PolicyEffect, PolicyRequest, PolicyRule, PolicyTarget,
-    PostgresStore, Primitive, RecoverySupport, SessionAuthorizer, SessionId, SessionPolicy,
-    ToolCatalogSnapshot, TypedAuthorizer,
+    PostgresStore, Primitive, RecoverySupport, SessionId, SessionPolicy, ToolCatalogSnapshot,
 };
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
@@ -40,27 +39,24 @@ async fn typed_policy_validates_visible_targets_and_forbid_overrides_permit() {
         ],
     };
     policy.validate(&catalog).unwrap();
-    let decision = TypedAuthorizer::new(policy.clone(), &catalog)
-        .unwrap()
-        .authorize(&PolicyRequest {
-            session: catalog.session_id().clone(),
-            qualified_name: "docs/search".to_owned(),
-            descriptor_digest: "digest".to_owned(),
-            capabilities: vec![Capability::McpUnknown],
-            arguments: serde_json::json!({}),
-        })
-        .await
-        .unwrap()
-        .decision;
+    #[cfg(feature = "test-support")]
     assert_eq!(
-        decision,
+        kiteframe::TypedAuthorizer::new(policy.clone(), &catalog)
+            .unwrap()
+            .decide(&PolicyRequest {
+                session: catalog.session_id().clone(),
+                qualified_name: "docs/search".to_owned(),
+                descriptor_digest: "digest".to_owned(),
+                capabilities: vec![Capability::McpUnknown],
+                arguments: serde_json::json!({}),
+            }),
         PolicyDecision::Forbid {
             rule_ids: vec!["deny-unknown".to_owned()]
         }
     );
     let cedar = CedarAuthorizer::new(&policy, &catalog).unwrap();
     let cedar_decision = cedar
-        .authorize(&PolicyRequest {
+        .decide(&PolicyRequest {
             session: catalog.session_id().clone(),
             qualified_name: "docs/search".to_owned(),
             descriptor_digest: catalog.tools()["docs/search"]
@@ -69,9 +65,7 @@ async fn typed_policy_validates_visible_targets_and_forbid_overrides_permit() {
             capabilities: vec![Capability::McpUnknown],
             arguments: serde_json::json!({}),
         })
-        .await
-        .unwrap()
-        .decision;
+        .unwrap();
     assert_eq!(
         cedar_decision,
         PolicyDecision::Forbid {
@@ -530,18 +524,19 @@ fn differential_request(catalog: &ToolCatalogSnapshot, case: &Case) -> PolicyReq
     }
 }
 
+#[cfg(feature = "test-support")]
 #[tokio::test]
 async fn typed_and_cedar_authorizers_agree() {
     let catalog = differential_catalog();
     let mut mismatches = Vec::new();
     for (label, rules) in differential_rules() {
         let policy = SessionPolicy { version: 1, rules };
-        let typed = TypedAuthorizer::new(policy.clone(), &catalog).unwrap();
+        let typed = kiteframe::TypedAuthorizer::new(policy.clone(), &catalog).unwrap();
         let cedar = CedarAuthorizer::new(&policy, &catalog).unwrap();
         for case in CASES {
             let request = differential_request(&catalog, case);
-            let typed_decision = typed.authorize(&request).await.unwrap().decision;
-            let cedar_decision = cedar.authorize(&request).await.unwrap().decision;
+            let typed_decision = typed.decide(&request);
+            let cedar_decision = cedar.decide(&request).unwrap();
             if typed_decision != cedar_decision {
                 println!(
                     "{label} x {}: typed {typed_decision:?}, cedar {cedar_decision:?}",
@@ -579,12 +574,11 @@ async fn capability_permit_covers_only_tools_whose_capabilities_it_names() {
                 arguments: "{}",
             },
         );
-        let cedar = &cedar;
-        async move { cedar.authorize(&request).await.unwrap().decision }
+        cedar.decide(&request).unwrap()
     };
-    assert_eq!(decide("docs/read").await, PolicyDecision::Allow);
-    assert_eq!(decide("web/fetch").await, PolicyDecision::NeedsPermission);
-    assert_eq!(decide("plain/noop").await, PolicyDecision::NeedsPermission);
+    assert_eq!(decide("docs/read"), PolicyDecision::Allow);
+    assert_eq!(decide("web/fetch"), PolicyDecision::NeedsPermission);
+    assert_eq!(decide("plain/noop"), PolicyDecision::NeedsPermission);
 }
 
 #[tokio::test]
@@ -600,10 +594,8 @@ async fn tool_forbid_covers_a_tool_whose_contract_changed() {
     assert_eq!(
         CedarAuthorizer::new(&policy, &catalog)
             .unwrap()
-            .authorize(&request)
-            .await
-            .unwrap()
-            .decision,
+            .decide(&request)
+            .unwrap(),
         PolicyDecision::Forbid {
             rule_ids: vec!["r".to_owned()]
         }
@@ -629,10 +621,8 @@ async fn capability_forbid_overrides_tool_permit_in_cedar() {
     assert_eq!(
         CedarAuthorizer::new(&policy, &catalog)
             .unwrap()
-            .authorize(&request)
-            .await
-            .unwrap()
-            .decision,
+            .decide(&request)
+            .unwrap(),
         PolicyDecision::Forbid {
             rule_ids: vec!["forbid".to_owned()]
         }
@@ -702,10 +692,8 @@ async fn input_constraints_limit_which_arguments_a_rule_covers() {
         assert_eq!(
             CedarAuthorizer::new(&policy, &catalog)
                 .unwrap()
-                .authorize(&request)
-                .await
-                .unwrap()
-                .decision,
+                .decide(&request)
+                .unwrap(),
             decision,
             "{rule_label} x {case_label}"
         );
@@ -733,13 +721,10 @@ async fn input_constraint_strings_are_escaped_as_cedar_literals() {
     let cedar = CedarAuthorizer::new(&policy, &catalog).unwrap();
     let mut request = differential_request(&catalog, case("push-api"));
     request.arguments["repo"] = serde_json::json!(awkward);
-    assert_eq!(
-        cedar.authorize(&request).await.unwrap().decision,
-        PolicyDecision::Allow
-    );
+    assert_eq!(cedar.decide(&request).unwrap(), PolicyDecision::Allow);
     request.arguments["repo"] = serde_json::json!("a\"b");
     assert_eq!(
-        cedar.authorize(&request).await.unwrap().decision,
+        cedar.decide(&request).unwrap(),
         PolicyDecision::NeedsPermission
     );
 }

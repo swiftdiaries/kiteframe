@@ -143,7 +143,7 @@ async fn session_authority_enforces_identity_catalog_policy_and_publication_idem
         authorizer.authorize(&request).await.unwrap(),
         kiteframe::PolicyEvaluation {
             decision: PolicyDecision::Allow,
-            policy_revision: Some(PolicyRevision::new(2)),
+            policy_revision: PolicyRevision::new(2),
         }
     );
     let forbid = SessionPolicy {
@@ -173,7 +173,7 @@ async fn session_authority_enforces_identity_catalog_policy_and_publication_idem
             decision: PolicyDecision::Forbid {
                 rule_ids: vec!["forbid-search".to_owned()]
             },
-            policy_revision: Some(PolicyRevision::new(3)),
+            policy_revision: PolicyRevision::new(3),
         }
     );
 

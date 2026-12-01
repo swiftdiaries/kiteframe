@@ -43,7 +43,10 @@ impl SessionAuthorizer for AllowAll {
         &self,
         _request: &PolicyRequest,
     ) -> Result<kiteframe::PolicyEvaluation, kiteframe::PolicyError> {
-        Ok(PolicyDecision::Allow.into())
+        Ok(kiteframe::PolicyEvaluation {
+            decision: PolicyDecision::Allow,
+            policy_revision: kiteframe::PolicyRevision::new(0),
+        })
     }
 }
 
