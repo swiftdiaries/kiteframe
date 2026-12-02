@@ -36,9 +36,22 @@ The existing harness dispatcher remains responsible only for `InvokeHarness`.
 Slice 4 evolves `RequestContext` and `WaitForEvent` through dedicated context
 and event dispatch paths. They may share the kernel's durable command-claim
 and revision rules, but they must not become cases in a provider-neutral
-"all external commands" dispatcher. Until a dedicated path is installed, the
-existing dispatcher continues to fail those commands closed with
-`runtime_command_unavailable`.
+"all external commands" dispatcher. `RequestApproval` has no dedicated path, so
+the harness dispatcher fails it closed with `runtime_command_unavailable`.
+
+The scheduler does not list a `RequestContext` or a `WaitForEvent`, so these
+commands never use a place in its dispatch window. A `RequestContext` stays
+`pending` until a receipt resolves it. If no receipt arrives, the task waits
+until its owner cancels it. The same is true of a pending `RequestContext` that
+has no reservation. If the task revision changes first, for example by a pause
+and a resume, the receipt dispatch becomes `late` and the command stays
+`pending`.
+
+An earlier release could claim a `RequestContext` as `harness-dispatcher-v1`
+and stop before it failed the command. The scheduler still lists such a claim
+and fails the task with `runtime_command_unavailable`. The claim changed the
+command revision that the reservation pins, so a receipt cannot complete the
+command. Its dispatch becomes `late`.
 
 `RequestContext { evidenceType, subject }` and
 `WaitForEvent { eventType, correlation }` retain their existing canonical
@@ -67,8 +80,8 @@ Rows that were pinned to another principal's connector converge as follows:
 
 | Row | Result |
 |---|---|
-| Context reservation without an artifact | Receipts and plugin-unavailable reports fail as if the reservation is absent. While the command is `pending`, the scheduler claims it and the task fails with `runtime_command_unavailable`. |
-| Reserved context dispatch | The dispatch becomes `late`. The command gets no completion and no late audit. A `pending` command fails as in the row above. A `claimed` command waits until the task owner cancels the task. |
+| Context reservation without an artifact | Receipts and plugin-unavailable reports fail as if the reservation is absent. A `pending` command waits until the task owner cancels the task. A command that an earlier release claimed as `harness-dispatcher-v1` fails with `runtime_command_unavailable`. |
+| Reserved context dispatch | The dispatch becomes `late`. The command gets no completion and no late audit. A `pending` command, or a command that the context dispatcher claimed, waits until the task owner cancels the task. A command that an earlier release claimed as `harness-dispatcher-v1` fails as in the row above. |
 | Active event wait | The wait never matches, and the delivered event becomes `unmatched`. The task waits until its owner cancels it. |
 | Reserved event match | The dispatch becomes `stale`. The command gets no completion and no late audit. The task waits until its owner cancels it. |
 | Artifact that a task already consumed | The artifact cannot be materialized or sent to a harness. |
