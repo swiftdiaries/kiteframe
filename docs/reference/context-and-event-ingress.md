@@ -8,7 +8,7 @@ by its registration, event, wait, and context-delivery interfaces.
 
 | Term | Meaning | Avoid |
 |---|---|---|
-| **connector configuration** | An immutable, authenticated, deployment-owned registration that declares one or more roles and limits. | plugin configuration, provider configuration |
+| **connector configuration** | An immutable, authenticated registration, owned by the principal that created it, that declares one or more roles and limits. | plugin configuration, provider configuration |
 | **Channel role** | The connector role that authenticates a delivery and normalizes it into a semantic event. | webhook, event source |
 | **Context role** | The connector role that resolves a pending context request into an immutable artifact. | context provider, fetcher |
 | **semantic event** | A versioned, schema-closed, provider-neutral statement of fact accepted by the kernel. | webhook payload, provider event |
@@ -67,10 +67,10 @@ Rows that were pinned to another principal's connector converge as follows:
 
 | Row | Result |
 |---|---|
-| Context reservation without an artifact | Receipts and plugin-unavailable reports fail as if the reservation is absent. The task waits until its owner cancels it. |
-| Reserved context dispatch | The dispatch becomes `late`. The command gets no completion and no late audit. The task waits until its owner cancels it. |
+| Context reservation without an artifact | Receipts and plugin-unavailable reports fail as if the reservation is absent. While the command is `pending`, the scheduler claims it and the task fails with `runtime_command_unavailable`. |
+| Reserved context dispatch | The dispatch becomes `late`. The command gets no completion and no late audit. A `pending` command fails as in the row above. A `claimed` command waits until the task owner cancels the task. |
 | Active event wait | The wait never matches, and the delivered event becomes `unmatched`. The task waits until its owner cancels it. |
-| Reserved event match | The dispatch becomes `stale`. The command gets no completion and no late audit. |
+| Reserved event match | The dispatch becomes `stale`. The command gets no completion and no late audit. The task waits until its owner cancels it. |
 | Artifact that a task already consumed | The artifact cannot be materialized or sent to a harness. |
 
 ## Session close and recovery
@@ -81,10 +81,12 @@ stored artifact. If the session closes after the receipt, the context dispatch
 becomes `late` with one audit on the cancelled command. If the command was
 completed before the close, the dispatch becomes `completed`.
 
-Startup recovery reads every unfinished context and event dispatch in pages.
+The context and event dispatchers read every unfinished dispatch in pages at
+startup.
 A row that cannot resume because of its own stored state is logged, counted as
 skipped, and left for inspection. Rows after it are still recovered. A database
-failure stops startup.
+failure stops startup. Agent-command recovery runs before these dispatchers and
+still stops startup on a corrupt command of a running task.
 
 ## Compatibility and recovery constraints
 
