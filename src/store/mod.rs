@@ -9,6 +9,7 @@ mod models;
 mod postgres;
 mod session_close;
 
+pub(crate) use agent::HARNESS_DISPATCHER_CLAIMANT;
 pub use models::{
     AcceptedUserTask, ActiveExecution, AgentCommandContext, AgentCommandState, AgentCommandView,
     AgentRecoveryReport, AgentStartCommit, AgentStartSeed, AgentTaskEvent, AgentTaskEventKind,

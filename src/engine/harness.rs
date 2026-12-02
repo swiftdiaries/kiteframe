@@ -13,7 +13,10 @@ use crate::harness::{
     canonical_profile_digest_mismatch_terminal, canonical_profile_unavailable_terminal,
     dispatch_with_terminal_journal, postgres_harness_acceptance_barrier, terminal_idempotency_key,
 };
-use crate::store::{HarnessInvocationState, HarnessInvocationView, PrepareHarnessInvocation};
+use crate::store::{
+    HARNESS_DISPATCHER_CLAIMANT, HarnessInvocationState, HarnessInvocationView,
+    PrepareHarnessInvocation,
+};
 use crate::{
     AgentCommandState, AgentKernel, ClaimAgentCommand, CompleteAgentCommand,
     ContextArtifactContentLoader, ContextBundle, ContextBundleRequest, ContextTruncation,
@@ -21,8 +24,6 @@ use crate::{
     KernelCommandPayload, MAX_CONTEXT_BUNDLE_INPUT_BYTES, OperationalStatus, PrincipalId,
     RuntimeEvent, SessionId, StoreError, TaskLifecycle,
 };
-
-const HARNESS_DISPATCHER_CLAIMANT: &str = "harness-dispatcher-v1";
 
 #[derive(Debug, thiserror::Error)]
 pub enum HarnessDispatcherError {
@@ -480,11 +481,6 @@ impl AgentCommandDispatcher {
     ) -> Result<usize, HarnessDispatcherError> {
         let mut processed = 0;
         for listed in listed {
-            if dispatch_route(&listed.payload) == DispatchRoute::EventWait {
-                // Kernel-owned semantic event delivery claims this command only
-                // after it has durably matched a cursor-bounded wait.
-                continue;
-            }
             let session_id = SessionId::new(
                 sqlx::query_scalar("SELECT session_id FROM user_tasks WHERE id = $1")
                     .bind(listed.task_id.as_uuid())
@@ -554,7 +550,10 @@ impl AgentCommandDispatcher {
                 "unreserved event wait reached harness dispatcher".to_owned(),
             )
             .into()),
-            DispatchRoute::Unavailable => {
+            // A listed context request is a claim that an earlier release left
+            // behind. Its revision no longer matches the receipt reservation,
+            // so no receipt can complete it.
+            DispatchRoute::ContextReceipt | DispatchRoute::Unavailable => {
                 let failure = failure_request(
                     execution,
                     &claimed,
@@ -1747,6 +1746,7 @@ fn failed_terminal_from_payload(
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum DispatchRoute {
     Harness,
+    ContextReceipt,
     EventWait,
     Unavailable,
     InternalAuthority,
@@ -1756,9 +1756,8 @@ fn dispatch_route(payload: &KernelCommandPayload) -> DispatchRoute {
     match payload {
         KernelCommandPayload::InvokeHarness(_) => DispatchRoute::Harness,
         KernelCommandPayload::WaitForEvent(_) => DispatchRoute::EventWait,
-        KernelCommandPayload::RequestContext(_) | KernelCommandPayload::RequestApproval(_) => {
-            DispatchRoute::Unavailable
-        }
+        KernelCommandPayload::RequestContext(_) => DispatchRoute::ContextReceipt,
+        KernelCommandPayload::RequestApproval(_) => DispatchRoute::Unavailable,
         KernelCommandPayload::CompleteGoal(_)
         | KernelCommandPayload::BlockGoal(_)
         | KernelCommandPayload::FailTask(_) => DispatchRoute::InternalAuthority,
@@ -1860,16 +1859,28 @@ mod tests {
         HarnessFailure, HarnessInvocationId, HarnessProfileId, HarnessTerminal, HarnessTransport,
     };
     use crate::store::{HarnessInvocationState, HarnessInvocationView};
-    use crate::{AgentCommandId, KernelCommandPayload, RequestContext, WaitForEvent};
+    use crate::{
+        AgentCommandId, ClosedSchema, KernelCommandPayload, RequestApproval, RequestContext,
+        WaitForEvent,
+    };
     use serde_json::json;
 
     #[test]
-    fn context_commands_remain_unavailable_while_event_waits_use_the_kernel_path() {
-        let payload = KernelCommandPayload::RequestContext(RequestContext {
-            evidence_type: "github.context".to_owned(),
-            subject: json!({}),
-        });
-        assert_eq!(dispatch_route(&payload), DispatchRoute::Unavailable);
+    fn connector_commands_use_their_own_paths_while_approval_stays_unavailable() {
+        assert_eq!(
+            dispatch_route(&KernelCommandPayload::RequestContext(RequestContext {
+                evidence_type: "github.context".to_owned(),
+                subject: json!({}),
+            })),
+            DispatchRoute::ContextReceipt
+        );
+        assert_eq!(
+            dispatch_route(&KernelCommandPayload::RequestApproval(RequestApproval {
+                question: "Continue?".to_owned(),
+                answer_schema: ClosedSchema::string(),
+            })),
+            DispatchRoute::Unavailable
+        );
         assert_eq!(
             dispatch_route(&KernelCommandPayload::WaitForEvent(WaitForEvent {
                 event_type: "github.changed.v1".to_owned(),

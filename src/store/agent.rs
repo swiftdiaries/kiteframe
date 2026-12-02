@@ -20,6 +20,8 @@ use super::{
     AgentTaskEvent, AgentTaskEventKind, PostgresStore, StoreError, postgres::user_task_from_row,
 };
 
+pub(crate) const HARNESS_DISPATCHER_CLAIMANT: &str = "harness-dispatcher-v1";
+
 const SNAPSHOT_INTEGRITY_ERROR: &str = "stored snapshot integrity check failed";
 
 #[allow(dead_code)] // Shared lock projection consumed by the later Slice 2 mutations.
@@ -430,6 +432,10 @@ impl PostgresStore {
         .await
     }
 
+    /// Lists the oldest commands that the harness scheduler may act on. A
+    /// connector drives `RequestContext` and `WaitForEvent`, so they never take
+    /// a place in this window. The one exception is a context request that an
+    /// earlier release of the scheduler claimed and left unfinished.
     pub async fn dispatchable_agent_commands(
         &self,
         limit: i64,
@@ -466,10 +472,14 @@ impl PostgresStore {
                AND t.operational_status NOT IN ('paused', 'blocked', 'finished') \
                AND g.phase = 'active' AND s.state = 'active' \
                AND ($2::uuid IS NULL OR c.task_id = $2) \
+               AND (c.command_kind NOT IN ('request_context', 'wait_for_event') \
+                    OR (c.command_kind = 'request_context' AND c.state = 'claimed' \
+                        AND c.claimant = $3)) \
              ORDER BY c.created_at, c.id LIMIT $1",
         )
         .bind(limit.clamp(1, 256))
         .bind(task_id)
+        .bind(HARNESS_DISPATCHER_CLAIMANT)
         .fetch_all(self.pool())
         .await?;
         rows.iter()
