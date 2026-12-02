@@ -42,10 +42,14 @@ the harness dispatcher fails it closed with `runtime_command_unavailable`.
 The scheduler does not list a `RequestContext` or a `WaitForEvent`, so these
 commands never use a place in its dispatch window. A `RequestContext` stays
 `pending` until a receipt resolves it. If no receipt arrives, the task waits
-until its owner cancels it. The same is true of a pending `RequestContext` that
-has no reservation. If the task revision changes first, for example by a pause
+until its owner cancels it or its session closes. The same is true of a pending
+`RequestContext` that has no reservation. If a receipt commits but its dispatch
+fails, an exact replay of the receipt or a restart resumes the dispatch. If the task revision changes first, for example by a pause
 and a resume, the receipt dispatch becomes `late` and the command stays
 `pending`.
+
+The shipped binary installs no artifact content loader, so an `InvokeHarness`
+that needs a `ContextBundle` fails there.
 
 An earlier release could claim a `RequestContext` as `harness-dispatcher-v1`
 and stop before it failed the command. The scheduler still lists such a claim
