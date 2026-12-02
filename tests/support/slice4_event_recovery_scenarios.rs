@@ -66,8 +66,7 @@ impl EventWaitFixture {
     async fn started_after_historical_event_on(database_url: &str) -> Self {
         let store = Arc::new(PostgresStore::connect(database_url).await.unwrap());
         let owner = PrincipalId::new(format!("event-wait-owner-{}", Uuid::now_v7())).unwrap();
-        let connector =
-            PrincipalId::new(format!("event-wait-connector-{}", Uuid::now_v7())).unwrap();
+        let connector = owner.clone();
         let connector_id =
             ConnectorId::new(format!("review-events-{}", Uuid::now_v7().simple())).unwrap();
         let event_type = format!("review.waitw{}.v1", Uuid::now_v7().simple());
@@ -284,6 +283,14 @@ impl EventWaitFixture {
     }
 
     async fn start_another_waiting_task(&self) -> kiteframe::UserTaskId {
+        let (task_id, started) = self.try_start_another_waiting_task().await;
+        started.unwrap();
+        task_id
+    }
+
+    async fn try_start_another_waiting_task(
+        &self,
+    ) -> (kiteframe::UserTaskId, Result<(), StoreError>) {
         let task = self
             .store
             .submit_user_task(
@@ -313,7 +320,8 @@ impl EventWaitFixture {
             )
             .await
             .unwrap();
-        self.kernel
+        let started = self
+            .kernel
             .start_agent(
                 &self.owner,
                 StartAgent {
@@ -326,8 +334,64 @@ impl EventWaitFixture {
                 },
             )
             .await
+            .map(|_| ());
+        (task.id, started)
+    }
+
+    /// Registers this fixture's event binding again under a connector that
+    /// another principal owns.
+    async fn register_foreign_duplicate(&self) {
+        let foreign = PrincipalId::new(format!("event-foreign-{}", Uuid::now_v7())).unwrap();
+        let connector_id =
+            ConnectorId::new(format!("foreign-events-{}", Uuid::now_v7().simple())).unwrap();
+        self.store
+            .register_connector_configuration(
+                &foreign,
+                &registration(connector_id, &self.event_type),
+            )
+            .await
             .unwrap();
-        task.id
+    }
+
+    /// Replaces the owner's current binding with an inapplicable one.
+    async fn withdraw_own_binding(&self) {
+        let mut unrelated = registration(
+            self.connector_id.clone(),
+            &format!("review.unrelated{}.v1", Uuid::now_v7().simple()),
+        );
+        unrelated.idempotency_key = IdempotencyKey::new("withdraw-own-binding").unwrap();
+        self.store
+            .register_connector_configuration(&self.connector, &unrelated)
+            .await
+            .unwrap();
+    }
+
+    /// Leaves the durable rows as they were when selection ignored connector
+    /// ownership: the task belongs to another principal and its wait is pinned
+    /// to the connector `self.connector` owns.
+    async fn hand_task_to_another_principal(&self) -> PrincipalId {
+        let new_owner = PrincipalId::new(format!("event-victim-{}", Uuid::now_v7())).unwrap();
+        let mut tx = self.store.pool().begin().await.unwrap();
+        sqlx::query("ALTER TABLE user_tasks DISABLE TRIGGER user_tasks_reject_contract_update")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        for (table, key) in [("sessions", "id"), ("user_tasks", "session_id")] {
+            sqlx::query(&format!(
+                "UPDATE {table} SET principal = $1 WHERE {key} = $2"
+            ))
+            .bind(new_owner.as_str())
+            .bind(self.session_id.as_uuid())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        sqlx::query("ALTER TABLE user_tasks ENABLE TRIGGER user_tasks_reject_contract_update")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        new_owner
     }
 }
 
@@ -1713,6 +1777,137 @@ pub(crate) async fn scenario_startup_event_recovery_reports_a_database_failure()
     );
     blocker.rollback().await.unwrap();
     database.drop().await;
+}
+
+#[allow(dead_code)]
+pub(crate) async fn scenario_a_foreign_event_binding_is_as_good_as_absent() {
+    let Some(fixture) = EventWaitFixture::started_after_historical_event().await else {
+        eprintln!("SKIP event_waits: DATABASE_URL is not set");
+        return;
+    };
+    fixture.withdraw_own_binding().await;
+    let (_, absent) = fixture.try_start_another_waiting_task().await;
+    let absent = absent.expect_err("no connector binds the awaited event");
+    fixture.register_foreign_duplicate().await;
+
+    let (task_id, foreign) = fixture.try_start_another_waiting_task().await;
+
+    let foreign = foreign.expect_err("a foreign binding is never selected");
+    assert_eq!(format!("{foreign:?}"), format!("{absent:?}"));
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "SELECT COUNT(*) FROM durable_event_waits WHERE task_id = $1",
+        )
+        .bind(task_id.as_uuid())
+        .fetch_one(fixture.store.pool())
+        .await
+        .unwrap(),
+        0
+    );
+}
+
+#[allow(dead_code)]
+pub(crate) async fn scenario_a_foreign_duplicate_binding_leaves_the_owner_selection_unambiguous() {
+    let Some(fixture) = EventWaitFixture::started_after_historical_event().await else {
+        eprintln!("SKIP event_waits: DATABASE_URL is not set");
+        return;
+    };
+    fixture.register_foreign_duplicate().await;
+
+    let (task_id, started) = fixture.try_start_another_waiting_task().await;
+
+    started.unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "SELECT connector_id FROM durable_event_waits WHERE task_id = $1",
+        )
+        .bind(task_id.as_uuid())
+        .fetch_one(fixture.store.pool())
+        .await
+        .unwrap(),
+        fixture.connector_id.as_str()
+    );
+}
+
+#[allow(dead_code)]
+pub(crate) async fn scenario_a_wait_pinned_to_a_foreign_connector_never_matches() {
+    let Some(fixture) = EventWaitFixture::started_after_historical_event().await else {
+        eprintln!("SKIP event_waits: DATABASE_URL is not set");
+        return;
+    };
+    fixture.hand_task_to_another_principal().await;
+
+    assert!(matches!(
+        fixture
+            .dispatcher
+            .receive(&fixture.connector, &fixture.delivery("foreign-active-wait"))
+            .await
+            .unwrap(),
+        ConnectorEventReceipt::Accepted(receipt) if receipt.cursor == 2
+    ));
+
+    assert_eq!(
+        fixture.dispatch_state("foreign-active-wait").await,
+        "unmatched"
+    );
+    assert_eq!(fixture.task_revision().await, 1);
+    assert_eq!(
+        fixture.wait_command().await,
+        ("pending".to_owned(), 0, None)
+    );
+}
+
+#[allow(dead_code)]
+pub(crate) async fn scenario_a_match_from_a_foreign_connector_ends_stale_without_advancing_the_task()
+ {
+    let _guard = recovery_test_guard().lock().await;
+    let Some(fixture) = EventWaitFixture::started_after_historical_event().await else {
+        eprintln!("SKIP event_waits: DATABASE_URL is not set");
+        return;
+    };
+    fixture.reserve_without_resuming("foreign-match").await;
+    fixture.hand_task_to_another_principal().await;
+
+    let restarted = fixture.restarted_dispatcher().await;
+    assert_eq!(fixture.recover(&restarted, 1).await.resumed, 0);
+
+    assert_eq!(fixture.dispatch_state("foreign-match").await, "stale");
+    assert_eq!(fixture.task_revision().await, 1);
+    assert_eq!(
+        fixture.wait_command().await,
+        ("pending".to_owned(), 0, None)
+    );
+}
+
+#[allow(dead_code)]
+pub(crate) async fn scenario_a_match_from_a_foreign_connector_is_not_audited_on_a_closed_session() {
+    let _guard = recovery_test_guard().lock().await;
+    let Some(fixture) = EventWaitFixture::started_after_historical_event().await else {
+        eprintln!("SKIP event_waits: DATABASE_URL is not set");
+        return;
+    };
+    fixture
+        .reserve_without_resuming("foreign-match-closed")
+        .await;
+    let task_owner = fixture.hand_task_to_another_principal().await;
+    fixture
+        .store
+        .close_session_and_cancel_work(fixture.session_id.clone(), &task_owner)
+        .await
+        .unwrap();
+
+    let restarted = fixture.restarted_dispatcher().await;
+    assert_eq!(fixture.recover(&restarted, 1).await.resumed, 0);
+
+    assert_eq!(
+        fixture.dispatch_state("foreign-match-closed").await,
+        "stale"
+    );
+    assert_eq!(
+        fixture.wait_command().await,
+        ("cancelled".to_owned(), 1, None),
+        "foreign event data never reaches the owner's command"
+    );
 }
 
 /// Runs recovery over every row of a database, so it needs one of its own.

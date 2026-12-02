@@ -74,3 +74,7 @@ context_scenario_test!(
     atomic_start_fence_keeps_paused_context_harness_prepared_until_resume,
     scenario_atomic_start_fence_keeps_paused_context_harness_prepared_until_resume
 );
+context_scenario_test!(
+    context_from_a_foreign_connector_never_reaches_the_plugin,
+    scenario_context_from_a_foreign_connector_never_reaches_the_plugin
+);

@@ -122,8 +122,7 @@ impl ContextFixture {
             )
             .await
             .expect("fixture task persists");
-        let connector = PrincipalId::new(format!("slice4-context-connector-{}", Uuid::now_v7()))
-            .expect("generated connector principal is valid");
+        let connector = owner.clone();
         let connector_id = ConnectorId::new(format!("review-context-{}", Uuid::now_v7().simple()))
             .expect("generated connector id is valid");
         store

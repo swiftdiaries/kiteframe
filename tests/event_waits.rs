@@ -97,3 +97,23 @@ event_recovery_scenario_test!(
 async fn session_closed_after_the_claim_audits_the_event_late() {
     scenario_session_closed_after_the_claim_audits_the_event_late().await;
 }
+event_recovery_scenario_test!(
+    a_foreign_event_binding_is_as_good_as_absent,
+    scenario_a_foreign_event_binding_is_as_good_as_absent
+);
+event_recovery_scenario_test!(
+    a_foreign_duplicate_binding_leaves_the_owner_selection_unambiguous,
+    scenario_a_foreign_duplicate_binding_leaves_the_owner_selection_unambiguous
+);
+event_recovery_scenario_test!(
+    a_wait_pinned_to_a_foreign_connector_never_matches,
+    scenario_a_wait_pinned_to_a_foreign_connector_never_matches
+);
+event_recovery_scenario_test!(
+    a_match_from_a_foreign_connector_ends_stale_without_advancing_the_task,
+    scenario_a_match_from_a_foreign_connector_ends_stale_without_advancing_the_task
+);
+event_recovery_scenario_test!(
+    a_match_from_a_foreign_connector_is_not_audited_on_a_closed_session,
+    scenario_a_match_from_a_foreign_connector_is_not_audited_on_a_closed_session
+);

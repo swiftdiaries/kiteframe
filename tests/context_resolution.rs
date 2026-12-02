@@ -111,7 +111,7 @@ impl ContextFixture {
             )
             .await
             .unwrap();
-        let connector = PrincipalId::new(format!("context-connector-{}", Uuid::now_v7())).unwrap();
+        let connector = owner.clone();
         let connector_id =
             ConnectorId::new(format!("review-context-{}", Uuid::now_v7().simple())).unwrap();
         store
@@ -220,6 +220,62 @@ impl ContextFixture {
         request.task_id = task_id.clone();
         request.command_id = command_id;
         (kernel, task_id, request)
+    }
+
+    /// Registers this fixture's Context definition again under a connector
+    /// that another principal owns.
+    async fn register_foreign_duplicate(&self) {
+        let foreign = PrincipalId::new(format!("context-foreign-{}", Uuid::now_v7())).unwrap();
+        let connector_id =
+            ConnectorId::new(format!("foreign-context-{}", Uuid::now_v7().simple())).unwrap();
+        self.store
+            .register_connector_configuration(
+                &foreign,
+                &context_registration(connector_id, &self.evidence_type),
+            )
+            .await
+            .unwrap();
+    }
+
+    /// Replaces the owner's current definition with an inapplicable one.
+    async fn withdraw_own_definition(&self) {
+        let mut unrelated = context_registration(
+            self.connector_id.clone(),
+            &format!("unrelated.x{}.v1", Uuid::now_v7().simple()),
+        );
+        unrelated.idempotency_key = IdempotencyKey::new("withdraw-own-definition").unwrap();
+        self.store
+            .register_connector_configuration(&self.connector, &unrelated)
+            .await
+            .unwrap();
+    }
+
+    /// Leaves the durable rows as they were when selection ignored connector
+    /// ownership: the task belongs to the returned principal and its
+    /// reservation is pinned to the connector `self.connector` owns.
+    async fn hand_task_to_another_principal(&self) -> PrincipalId {
+        let new_owner = PrincipalId::new(format!("context-victim-{}", Uuid::now_v7())).unwrap();
+        let mut tx = self.store.pool().begin().await.unwrap();
+        sqlx::query("ALTER TABLE user_tasks DISABLE TRIGGER user_tasks_reject_contract_update")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        for (table, key) in [("sessions", "id"), ("user_tasks", "session_id")] {
+            sqlx::query(&format!(
+                "UPDATE {table} SET principal = $1 WHERE {key} = $2"
+            ))
+            .bind(new_owner.as_str())
+            .bind(self.session_id.as_uuid())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        }
+        sqlx::query("ALTER TABLE user_tasks ENABLE TRIGGER user_tasks_reject_contract_update")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        new_owner
     }
 
     async fn dispatch_state(&self, artifact_id: Uuid) -> String {
@@ -1847,12 +1903,10 @@ async fn zero_or_ambiguous_current_context_definitions_roll_back_request_context
     };
     let second_connector =
         ConnectorId::new(format!("review-context-{}", Uuid::now_v7().simple())).unwrap();
-    let second_principal =
-        PrincipalId::new(format!("context-connector-{}", Uuid::now_v7())).unwrap();
     ambiguous_fixture
         .store
         .register_connector_configuration(
-            &second_principal,
+            &ambiguous_fixture.owner,
             &context_registration(second_connector, &ambiguous_fixture.evidence_type),
         )
         .await
@@ -1864,6 +1918,203 @@ async fn zero_or_ambiguous_current_context_definitions_roll_back_request_context
             if message == "RequestContext must resolve to exactly one current applicable Context definition"
     ));
     assert_no_context_command_or_reservation(&ambiguous_fixture, &ambiguous_task).await;
+}
+
+#[tokio::test]
+async fn a_foreign_context_connector_is_as_good_as_absent() {
+    let Some(fixture) = ContextFixture::pending().await else {
+        eprintln!("SKIP foreign context selection: DATABASE_URL is not set");
+        return;
+    };
+    fixture.withdraw_own_definition().await;
+    let (_, absent) = fixture.start_additional_context_task().await;
+    let absent = absent.expect_err("no connector defines the requested evidence");
+    fixture.register_foreign_duplicate().await;
+
+    let (task_id, foreign) = fixture.start_additional_context_task().await;
+
+    let foreign = foreign.expect_err("a foreign connector is never selected");
+    assert_eq!(format!("{foreign:?}"), format!("{absent:?}"));
+    assert_no_context_command_or_reservation(&fixture, &task_id).await;
+}
+
+#[tokio::test]
+async fn a_foreign_duplicate_context_definition_leaves_the_owner_selection_unambiguous() {
+    let Some(fixture) = ContextFixture::pending().await else {
+        eprintln!("SKIP foreign context duplicate: DATABASE_URL is not set");
+        return;
+    };
+    fixture.register_foreign_duplicate().await;
+
+    let (task_id, started) = fixture.start_additional_context_task().await;
+
+    started.unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "SELECT connector_id FROM context_command_reservations WHERE task_id = $1",
+        )
+        .bind(task_id.as_uuid())
+        .fetch_one(fixture.store.pool())
+        .await
+        .unwrap(),
+        fixture.connector_id.as_str()
+    );
+}
+
+#[tokio::test]
+async fn a_reservation_pinned_to_a_foreign_connector_is_refused_like_an_absent_one() {
+    let Some(fixture) = ContextFixture::pending().await else {
+        eprintln!("SKIP foreign context receipt: DATABASE_URL is not set");
+        return;
+    };
+    let task_owner = fixture.hand_task_to_another_principal().await;
+
+    for principal in [&fixture.connector, &task_owner] {
+        let refused = fixture
+            .store
+            .resolve_context(principal, &fixture.request("foreign-pinned-receipt"))
+            .await;
+        assert!(
+            matches!(
+                &refused,
+                Err(kiteframe::StoreError::AgentTransitionInvalid(message))
+                    if message == "context command reservation is absent"
+            ),
+            "unexpected receipt outcome: {refused:?}"
+        );
+        let refused = fixture
+            .store
+            .record_context_plugin_unavailable(
+                principal,
+                &fixture.unavailable("foreign-pinned-unavailable", 30),
+            )
+            .await;
+        assert!(
+            matches!(
+                &refused,
+                Err(kiteframe::StoreError::AgentTransitionInvalid(message))
+                    if message == "context command reservation is absent"
+            ),
+            "unexpected unavailable outcome: {refused:?}"
+        );
+    }
+    assert_eq!(
+        fixture.receipt_row_counts(&fixture.command_id).await,
+        (0, 0)
+    );
+}
+
+#[tokio::test]
+async fn an_artifact_from_a_foreign_connector_is_not_audited_on_a_cancelled_command() {
+    let Some(fixture) = ContextFixture::pending().await else {
+        eprintln!("SKIP foreign context late audit: DATABASE_URL is not set");
+        return;
+    };
+    let artifact = fixture
+        .store
+        .resolve_context(&fixture.connector, &fixture.request("foreign-late-context"))
+        .await
+        .unwrap();
+    let kernel = Arc::new(AgentKernel::with_test_runtime(
+        fixture.store.clone(),
+        Arc::new(ContextRequestRuntime {
+            evidence_type: fixture.evidence_type.clone(),
+        }),
+        Arc::new(TaskOwnerAuthorizer::new(fixture.store.clone())),
+    ));
+    kernel
+        .cancel_task(
+            &fixture.owner,
+            CancelUserTask {
+                session_id: fixture.session_id.clone(),
+                task_id: fixture.task_id.clone(),
+                expected_task_revision: 1,
+                expected_goal_revision: 0,
+                reason: Some("operator cancellation wins".to_owned()),
+                idempotency_key: IdempotencyKey::new("cancel-foreign-context").unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+    fixture.hand_task_to_another_principal().await;
+
+    ContextResultDispatcher::new(kernel)
+        .dispatch_artifact(artifact.artifact_id)
+        .await
+        .unwrap();
+
+    assert_eq!(fixture.dispatch_state(artifact.artifact_id).await, "late");
+    assert_eq!(
+        sqlx::query_scalar::<_, Option<String>>(
+            "SELECT completion_idempotency_key FROM agent_commands WHERE id = $1",
+        )
+        .bind(fixture.command_id.as_uuid())
+        .fetch_one(fixture.store.pool())
+        .await
+        .unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn an_artifact_from_a_foreign_connector_ends_late_without_advancing_the_task() {
+    let Some(fixture) = ContextFixture::pending().await else {
+        eprintln!("SKIP foreign context result: DATABASE_URL is not set");
+        return;
+    };
+    let (kernel, task_id, mut request) = fixture.resumable_context_task("foreign-artifact").await;
+    request.artifact.complete_digest = canonical_sha256(&request.artifact.metadata).unwrap();
+    let artifact = fixture
+        .store
+        .resolve_context(&fixture.connector, &request)
+        .await
+        .unwrap();
+    let task_owner = fixture.hand_task_to_another_principal().await;
+
+    ContextResultDispatcher::new(kernel)
+        .recover_for_task(&task_id, 1)
+        .await
+        .unwrap();
+
+    assert_eq!(fixture.dispatch_state(artifact.artifact_id).await, "late");
+    assert_eq!(
+        sqlx::query_scalar::<_, String>("SELECT state FROM agent_commands WHERE id = $1")
+            .bind(request.command_id.as_uuid())
+            .fetch_one(fixture.store.pool())
+            .await
+            .unwrap(),
+        "pending"
+    );
+    assert_eq!(
+        fixture
+            .store
+            .get_agent_execution(fixture.session_id.clone(), task_id.clone())
+            .await
+            .unwrap()
+            .task_revision,
+        2
+    );
+    let materialized = fixture
+        .store
+        .materialize_context_bundle(
+            &task_owner,
+            ContextBundleRequest {
+                task_id,
+                artifact_id: artifact.artifact_id,
+                content: ContextArtifactContent::Json(request.artifact.metadata.clone()),
+                max_input_bytes: 16_384,
+                truncation: ContextTruncation::CompleteEvidence,
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            &materialized,
+            Err(kiteframe::StoreError::AgentTransitionInvalid(message))
+                if message == "context artifact is not available"
+        ),
+        "unexpected bundle outcome: {materialized:?}"
+    );
 }
 
 #[tokio::test]
@@ -2058,11 +2309,9 @@ async fn authenticated_context_resolution_is_idempotent_immutable_and_metadata_o
             .await,
         Err(kiteframe::StoreError::IdempotencyConflict)
     ));
+    let outsider = PrincipalId::new(format!("context-outsider-{}", Uuid::now_v7())).unwrap();
     assert!(matches!(
-        fixture
-            .store
-            .resolve_context(&fixture.owner, &request)
-            .await,
+        fixture.store.resolve_context(&outsider, &request).await,
         Err(kiteframe::StoreError::PrincipalMismatch)
     ));
 

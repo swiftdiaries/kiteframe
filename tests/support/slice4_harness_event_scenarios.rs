@@ -427,8 +427,7 @@ impl ContextHarnessFixture {
             )
             .await
             .unwrap();
-        let connector =
-            PrincipalId::new(format!("context-harness-connector-{}", Uuid::now_v7())).unwrap();
+        let connector = owner.clone();
         let connector_id =
             ConnectorId::new(format!("context-harness-{}", Uuid::now_v7().simple())).unwrap();
         store
@@ -964,6 +963,56 @@ pub(crate) async fn scenario_absent_or_expired_context_content_fails_before_plug
     assert_eq!(expired_dispatcher.tick_agent_commands(8).await.unwrap(), 1);
     assert!(loader_calls.lock().unwrap().is_empty());
     assert!(expired_envelopes.lock().unwrap().is_empty());
+}
+
+#[allow(dead_code)]
+pub(crate) async fn scenario_context_from_a_foreign_connector_never_reaches_the_plugin() {
+    let _guard = CONTEXT_HARNESS_TEST_LOCK.lock().await;
+    let profile = builtin_harness_profile("0123456789abcdef0123456789abcdef01234567").unwrap();
+    let Some(fixture) = ContextHarnessFixture::pending(profile).await else {
+        return;
+    };
+    let content = ContextArtifactContent::Json(json!([{ "id": 1, "text": "one" }]));
+    fixture.resolve_and_dispatch(&content).await;
+    // The rows a task holds when its context came from another principal's
+    // connector before selection checked ownership.
+    let task_owner = format!("context-harness-victim-{}", Uuid::now_v7());
+    let mut tx = fixture.store.pool().begin().await.unwrap();
+    sqlx::query("ALTER TABLE user_tasks DISABLE TRIGGER user_tasks_reject_contract_update")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    for (table, key) in [("sessions", "id"), ("user_tasks", "session_id")] {
+        sqlx::query(&format!(
+            "UPDATE {table} SET principal = $1 WHERE {key} = $2"
+        ))
+        .bind(&task_owner)
+        .bind(fixture.session_id.as_uuid())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    }
+    sqlx::query("ALTER TABLE user_tasks ENABLE TRIGGER user_tasks_reject_contract_update")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let loader_calls = Arc::new(Mutex::new(Vec::new()));
+    let envelopes = Arc::new(Mutex::new(Vec::new()));
+    let dispatcher = fixture
+        .dispatcher(
+            Arc::new(FixedLoader {
+                content,
+                calls: loader_calls.clone(),
+            }),
+            envelopes.clone(),
+        )
+        .await;
+
+    assert_eq!(dispatcher.tick_agent_commands(8).await.unwrap(), 1);
+
+    assert!(loader_calls.lock().unwrap().is_empty());
+    assert!(envelopes.lock().unwrap().is_empty());
 }
 
 pub(crate) async fn scenario_digest_or_schema_invalid_loader_content_never_reaches_the_plugin() {
