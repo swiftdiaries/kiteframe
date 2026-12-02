@@ -13,8 +13,29 @@ use crate::event_wait::{MatchedEventDispatch, MatchedEventWait, MatchedEventWait
 
 const EVENT_WAIT_CLAIMANT: &str = "event-wait-dispatcher";
 
-pub(crate) struct UnreservedEventDispatchRecovery {
-    pub(crate) processed: i64,
+#[derive(Clone, Debug)]
+pub(crate) struct UnreservedEventCursor {
+    created_at: time::OffsetDateTime,
+    pub connector_id: String,
+    configuration_version: i64,
+    pub binding_id: String,
+    pub provider_delivery_id: String,
+}
+
+pub(crate) struct UnreservedEventDispatch {
+    pub cursor: UnreservedEventCursor,
+    pub accepted: Result<AcceptedSemanticEvent, StoreError>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MatchedEventCursor {
+    matched_at: time::OffsetDateTime,
+    pub wait_id: uuid::Uuid,
+}
+
+pub(crate) struct ReservedEventWait {
+    pub cursor: MatchedEventCursor,
+    pub wait: Result<MatchedEventWait, StoreError>,
 }
 
 /// Register every newly persisted `WaitForEvent` command in the same
@@ -496,47 +517,22 @@ impl PostgresStore {
         Ok(Some(match_record))
     }
 
-    /// Reconciles accepted deliveries that committed before their dispatcher
-    /// could reserve a wait. The dispatch row is locked before any task rows,
-    /// so this never retains a binding-cursor lock while acquiring task locks.
-    pub(crate) async fn recover_unreserved_event_dispatches(
+    /// Pages accepted deliveries that committed before their dispatcher could
+    /// reserve a wait, oldest first. The cursor moves past every row that was
+    /// read, so a row that stays unreserved is never read twice by one
+    /// recovery pass.
+    pub(crate) async fn unreserved_event_dispatches(
         &self,
+        scope: Option<(&ConnectorId, u64)>,
+        after: Option<&UnreservedEventCursor>,
         limit: i64,
-    ) -> Result<UnreservedEventDispatchRecovery, StoreError> {
-        self.recover_unreserved_event_dispatches_scoped(None, None, limit)
-            .await
-    }
-
-    #[cfg(feature = "test-support")]
-    pub(crate) async fn recover_unreserved_event_dispatches_for_connector(
-        &self,
-        connector_id: &ConnectorId,
-        configuration_version: u64,
-        limit: i64,
-    ) -> Result<UnreservedEventDispatchRecovery, StoreError> {
-        self.recover_unreserved_event_dispatches_scoped(
-            Some(connector_id.as_str()),
-            Some(to_i64(
-                configuration_version,
-                "semantic event configuration version is malformed",
-            )?),
-            limit,
-        )
-        .await
-    }
-
-    async fn recover_unreserved_event_dispatches_scoped(
-        &self,
-        connector_id: Option<&str>,
-        configuration_version: Option<i64>,
-        limit: i64,
-    ) -> Result<UnreservedEventDispatchRecovery, StoreError> {
-        if limit <= 0 {
-            return Ok(UnreservedEventDispatchRecovery { processed: 0 });
-        }
+    ) -> Result<Vec<UnreservedEventDispatch>, StoreError> {
+        let (connector_id, configuration_version) = scope_columns(scope)?;
         let rows = sqlx::query(
-            "SELECT deliveries.connector_id, deliveries.configuration_version, deliveries.binding_id, \
-                    deliveries.provider_delivery_id, deliveries.event_cursor, deliveries.event_digest \
+            "SELECT dispatches.created_at, deliveries.connector_id, \
+                    deliveries.configuration_version, deliveries.binding_id, \
+                    deliveries.provider_delivery_id, deliveries.event_cursor, \
+                    deliveries.event_digest \
              FROM semantic_event_dispatches AS dispatches \
              JOIN semantic_event_deliveries AS deliveries \
                ON deliveries.connector_id = dispatches.connector_id \
@@ -547,91 +543,61 @@ impl PostgresStore {
              WHERE dispatches.state = 'unreserved' AND deliveries.outcome = 'accepted' \
                AND ($2::text IS NULL OR (dispatches.connector_id = $2 \
                     AND dispatches.configuration_version = $3)) \
-             ORDER BY dispatches.created_at, dispatches.connector_id, dispatches.configuration_version, \
-                      dispatches.binding_id, dispatches.provider_delivery_id \
+               AND ($4::timestamptz IS NULL OR ( \
+                    dispatches.created_at, dispatches.connector_id, \
+                    dispatches.configuration_version, dispatches.binding_id, \
+                    dispatches.provider_delivery_id \
+               ) > ($4, $5, $6, $7, $8)) \
+             ORDER BY dispatches.created_at, dispatches.connector_id, \
+                      dispatches.configuration_version, dispatches.binding_id, \
+                      dispatches.provider_delivery_id \
              LIMIT $1",
         )
-        .bind(limit.clamp(1, 256))
+        .bind(limit)
         .bind(connector_id)
         .bind(configuration_version)
+        .bind(after.map(|cursor| cursor.created_at))
+        .bind(after.map(|cursor| cursor.connector_id.as_str()))
+        .bind(after.map(|cursor| cursor.configuration_version))
+        .bind(after.map(|cursor| cursor.binding_id.as_str()))
+        .bind(after.map(|cursor| cursor.provider_delivery_id.as_str()))
         .fetch_all(self.pool())
         .await?;
-        let processed = i64::try_from(rows.len()).map_err(|_| {
-            StoreError::InvalidData(
-                "unreserved event dispatch recovery count is malformed".to_owned(),
-            )
-        })?;
-        for row in rows {
-            let accepted = AcceptedSemanticEvent {
-                connector_id: ConnectorId::new(row.get::<String, _>("connector_id"))
-                    .map_err(|error| StoreError::InvalidData(error.to_string()))?,
-                configuration_version: nonnegative_u64(
-                    row.get("configuration_version"),
-                    "semantic event configuration version is malformed",
-                )?,
-                binding_id: row.get("binding_id"),
-                provider_delivery_id: row.get("provider_delivery_id"),
-                cursor: nonnegative_u64(
-                    row.get("event_cursor"),
-                    "semantic event cursor is malformed",
-                )?,
-                event_digest: row.get("event_digest"),
-            };
-            let _ = self.match_event_wait(&accepted).await?;
-        }
-        Ok(UnreservedEventDispatchRecovery { processed })
+        Ok(rows
+            .iter()
+            .map(|row| UnreservedEventDispatch {
+                cursor: UnreservedEventCursor {
+                    created_at: row.get("created_at"),
+                    connector_id: row.get("connector_id"),
+                    configuration_version: row.get("configuration_version"),
+                    binding_id: row.get("binding_id"),
+                    provider_delivery_id: row.get("provider_delivery_id"),
+                },
+                accepted: accepted_event_from_row(row),
+            })
+            .collect())
     }
 
-    /// Lists committed semantic-event reservations that remain in the normal
-    /// kernel command lifecycle. The original accepted delivery remains the
-    /// source of truth; callers must resume it rather than ingest a new event.
-    pub(crate) async fn recover_matched_event_waits(
+    /// Pages committed semantic-event reservations that remain in the normal
+    /// kernel command lifecycle, oldest match first. The original accepted
+    /// delivery remains the source of truth; callers must resume it rather
+    /// than ingest a new event.
+    pub(crate) async fn matched_event_waits(
         &self,
+        scope: Option<(&ConnectorId, u64)>,
+        after: Option<MatchedEventCursor>,
         limit: i64,
-    ) -> Result<Vec<MatchedEventWait>, StoreError> {
-        self.recover_matched_event_waits_scoped(None, None, limit)
-            .await
-    }
-
-    #[cfg(feature = "test-support")]
-    pub(crate) async fn recover_matched_event_waits_for_connector(
-        &self,
-        connector_id: &ConnectorId,
-        configuration_version: u64,
-        limit: i64,
-    ) -> Result<Vec<MatchedEventWait>, StoreError> {
-        self.recover_matched_event_waits_scoped(
-            Some(connector_id.as_str()),
-            Some(to_i64(
-                configuration_version,
-                "semantic event configuration version is malformed",
-            )?),
-            limit,
-        )
-        .await
-    }
-
-    async fn recover_matched_event_waits_scoped(
-        &self,
-        connector_id: Option<&str>,
-        configuration_version: Option<i64>,
-        limit: i64,
-    ) -> Result<Vec<MatchedEventWait>, StoreError> {
-        if limit <= 0 {
-            return Ok(Vec::new());
-        }
+    ) -> Result<Vec<ReservedEventWait>, StoreError> {
+        let (connector_id, configuration_version) = scope_columns(scope)?;
         let rows = sqlx::query(
-            "SELECT waits.id AS wait_id, waits.task_id, waits.command_id, \
+            "SELECT waits.id AS wait_id, waits.matched_at, waits.task_id, waits.command_id, \
                     waits.expected_task_revision, waits.expected_command_revision, \
                     tasks.session_id, tasks.principal AS task_owner, commands.runtime_key, \
-                    deliveries.connector_id AS matched_connector_id, \
-                    deliveries.configuration_version AS matched_configuration_version, \
-                    deliveries.binding_id AS matched_binding_id, \
-                    deliveries.provider_delivery_id AS matched_provider_delivery_id, \
-                    deliveries.event_cursor AS matched_event_cursor, \
+                    deliveries.connector_id, deliveries.configuration_version, \
+                    deliveries.binding_id, deliveries.provider_delivery_id, \
+                    deliveries.event_cursor, deliveries.event_digest, \
                     deliveries.event_type AS matched_event_type, \
-                    deliveries.normalized_event AS matched_event_data, \
-                    deliveries.event_digest AS matched_event_digest \
+                    deliveries.normalized_event AS matched_event_data \
              FROM durable_event_waits AS waits \
              JOIN user_tasks AS tasks ON tasks.id = waits.task_id \
              JOIN goal_states AS goals ON goals.task_id = waits.task_id \
@@ -651,39 +617,69 @@ impl PostgresStore {
                     OR (commands.state = 'cancelled' AND commands.completion_idempotency_key IS NULL) \
              ) AND ($2::text IS NULL OR (dispatches.connector_id = $2 \
                    AND dispatches.configuration_version = $3)) \
+               AND ($4::timestamptz IS NULL OR (waits.matched_at, waits.id) > ($4, $5::uuid)) \
              ORDER BY waits.matched_at, waits.id LIMIT $1",
         )
-        .bind(limit.clamp(1, 256))
+        .bind(limit)
         .bind(connector_id)
         .bind(configuration_version)
+        .bind(after.map(|cursor| cursor.matched_at))
+        .bind(after.map(|cursor| cursor.wait_id))
         .fetch_all(self.pool())
         .await?;
-        rows.iter()
-            .map(|row| {
-                let accepted = AcceptedSemanticEvent {
-                    connector_id: ConnectorId::new(row.get::<String, _>("matched_connector_id"))
-                        .map_err(|error| StoreError::InvalidData(error.to_string()))?,
-                    configuration_version: nonnegative_u64(
-                        row.get("matched_configuration_version"),
-                        "matched semantic event configuration version is malformed",
-                    )?,
-                    binding_id: row.get("matched_binding_id"),
-                    provider_delivery_id: row.get("matched_provider_delivery_id"),
-                    cursor: nonnegative_u64(
-                        row.get("matched_event_cursor"),
-                        "matched semantic event cursor is malformed",
-                    )?,
-                    event_digest: row.get("matched_event_digest"),
-                };
-                matched_event_wait_from_row(
-                    row,
-                    row.get("matched_event_type"),
-                    row.get("matched_event_data"),
-                    &accepted,
-                )
+        Ok(rows
+            .iter()
+            .map(|row| ReservedEventWait {
+                cursor: MatchedEventCursor {
+                    matched_at: row.get("matched_at"),
+                    wait_id: row.get("wait_id"),
+                },
+                wait: accepted_event_from_row(row).and_then(|accepted| {
+                    matched_event_wait_from_row(
+                        row,
+                        row.get("matched_event_type"),
+                        row.get("matched_event_data"),
+                        &accepted,
+                    )
+                }),
             })
-            .collect()
+            .collect())
     }
+}
+
+fn scope_columns(
+    scope: Option<(&ConnectorId, u64)>,
+) -> Result<(Option<&str>, Option<i64>), StoreError> {
+    scope
+        .map(|(connector_id, configuration_version)| {
+            Ok((
+                connector_id.as_str(),
+                to_i64(
+                    configuration_version,
+                    "semantic event configuration version is malformed",
+                )?,
+            ))
+        })
+        .transpose()
+        .map(Option::unzip)
+}
+
+fn accepted_event_from_row(row: &PgRow) -> Result<AcceptedSemanticEvent, StoreError> {
+    Ok(AcceptedSemanticEvent {
+        connector_id: ConnectorId::new(row.get::<String, _>("connector_id"))
+            .map_err(|error| StoreError::InvalidData(error.to_string()))?,
+        configuration_version: nonnegative_u64(
+            row.get("configuration_version"),
+            "semantic event configuration version is malformed",
+        )?,
+        binding_id: row.get("binding_id"),
+        provider_delivery_id: row.get("provider_delivery_id"),
+        cursor: nonnegative_u64(
+            row.get("event_cursor"),
+            "semantic event cursor is malformed",
+        )?,
+        event_digest: row.get("event_digest"),
+    })
 }
 
 async fn mark_dispatch_stale(

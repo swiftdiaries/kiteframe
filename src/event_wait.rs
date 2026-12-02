@@ -53,13 +53,16 @@ pub(crate) enum MatchedEventWaitClaim {
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
-/// Bounded recovery result for matches that were durably reserved before a
-/// process boundary but had not yet completed their kernel transition.
+/// Recovery result for matches that were durably reserved before a process
+/// boundary but had not yet completed their kernel transition.
 pub struct EventWaitRecoveryReport {
     /// Accepted dispatches reconciled from the unreserved state before the
     /// normal reserved-wait recovery pass.
     pub reconciled: u64,
     pub resumed: u64,
+    /// Dispatches and matches left in place because their own stored state
+    /// failed to recover.
+    pub skipped: u64,
 }
 
 #[cfg(feature = "test-support")]
@@ -238,12 +241,14 @@ impl EventWaitDispatcher {
         Ok(receipt)
     }
 
-    /// Reconciles committed but unreserved deliveries before reopening already
-    /// reserved waits. It never replays a connector delivery: the immutable
-    /// accepted semantic event supplies the original identity and normalized
-    /// data to the ordinary kernel path.
-    pub async fn recover(&self, limit: i64) -> Result<EventWaitRecoveryReport, StoreError> {
-        self.recover_scoped(None, None, limit).await
+    /// Reconciles every committed but unreserved delivery before reopening
+    /// already reserved waits, reading `page_size` rows at a time. It never
+    /// replays a connector delivery: the immutable accepted semantic event
+    /// supplies the original identity and normalized data to the ordinary
+    /// kernel path. A row whose own state cannot be recovered is logged and
+    /// skipped. A database failure stops the recovery.
+    pub async fn recover(&self, page_size: i64) -> Result<EventWaitRecoveryReport, StoreError> {
+        self.recover_scoped(None, page_size).await
     }
 
     #[cfg(feature = "test-support")]
@@ -252,89 +257,80 @@ impl EventWaitDispatcher {
         &self,
         connector_id: &ConnectorId,
         configuration_version: u64,
-        limit: i64,
+        page_size: i64,
     ) -> Result<EventWaitRecoveryReport, StoreError> {
-        self.recover_scoped(Some(connector_id), Some(configuration_version), limit)
+        self.recover_scoped(Some((connector_id, configuration_version)), page_size)
             .await
     }
 
     async fn recover_scoped(
         &self,
-        connector_id: Option<&ConnectorId>,
-        configuration_version: Option<u64>,
-        limit: i64,
+        scope: Option<(&ConnectorId, u64)>,
+        page_size: i64,
     ) -> Result<EventWaitRecoveryReport, StoreError> {
-        if limit <= 0 {
-            return Ok(EventWaitRecoveryReport::default());
+        let mut report = EventWaitRecoveryReport::default();
+        if page_size <= 0 {
+            return Ok(report);
         }
-        #[cfg(feature = "test-support")]
-        let (unreserved, waits) = match (connector_id, configuration_version) {
-            (Some(connector_id), Some(configuration_version)) => (
-                self.kernel
-                    .store()
-                    .recover_unreserved_event_dispatches_for_connector(
-                        connector_id,
-                        configuration_version,
-                        limit,
-                    )
-                    .await?,
-                self.kernel
-                    .store()
-                    .recover_matched_event_waits_for_connector(
-                        connector_id,
-                        configuration_version,
-                        limit,
-                    )
-                    .await?,
-            ),
-            (None, None) => (
-                self.kernel
-                    .store()
-                    .recover_unreserved_event_dispatches(limit)
-                    .await?,
-                self.kernel
-                    .store()
-                    .recover_matched_event_waits(limit)
-                    .await?,
-            ),
-            _ => {
-                return Err(StoreError::InvalidData(
-                    "event recovery scope is malformed".to_owned(),
-                ));
-            }
-        };
-        #[cfg(not(feature = "test-support"))]
-        let (unreserved, waits) = match (connector_id, configuration_version) {
-            (None, None) => (
-                self.kernel
-                    .store()
-                    .recover_unreserved_event_dispatches(limit)
-                    .await?,
-                self.kernel
-                    .store()
-                    .recover_matched_event_waits(limit)
-                    .await?,
-            ),
-            _ => {
-                return Err(StoreError::InvalidData(
-                    "event recovery scope is malformed".to_owned(),
-                ));
-            }
-        };
-        let mut report = EventWaitRecoveryReport {
-            reconciled: u64::try_from(unreserved.processed).map_err(|_| {
-                StoreError::InvalidData("event-wait recovery count is malformed".to_owned())
-            })?,
-            resumed: 0,
-        };
-        for wait in waits {
-            if self.resume(wait).await? {
-                report.resumed = report.resumed.checked_add(1).ok_or_else(|| {
-                    StoreError::InvalidData("event-wait recovery count overflowed".to_owned())
-                })?;
+        let page_size = page_size.min(256);
+        let store = self.kernel.store();
+        let mut after = None;
+        loop {
+            let page = store
+                .unreserved_event_dispatches(scope, after.as_ref(), page_size)
+                .await?;
+            let Some(last) = page.last() else {
+                break;
+            };
+            after = Some(last.cursor.clone());
+            for row in page {
+                let matched = match row.accepted {
+                    Ok(accepted) => store.match_event_wait(&accepted).await,
+                    Err(error) => Err(error),
+                };
+                match matched {
+                    Ok(_) => report.reconciled += 1,
+                    Err(error) if error.is_confined_to_row() => {
+                        tracing::warn!(
+                            connector_id = %row.cursor.connector_id,
+                            binding_id = %row.cursor.binding_id,
+                            provider_delivery_id = %row.cursor.provider_delivery_id,
+                            %error,
+                            "event recovery skipped an unmatchable dispatch"
+                        );
+                        report.skipped += 1;
+                    }
+                    Err(error) => return Err(error),
+                }
             }
         }
-        Ok(report)
+        let mut after = None;
+        loop {
+            let page = store.matched_event_waits(scope, after, page_size).await?;
+            let Some(last) = page.last() else {
+                return Ok(report);
+            };
+            after = Some(last.cursor);
+            for row in page {
+                let resumed = match row.wait {
+                    Ok(wait) => self.resume(wait).await,
+                    Err(error) => Err(error),
+                };
+                match resumed {
+                    Ok(true) => report.resumed += 1,
+                    Ok(false) => {}
+                    Err(error) if error.is_confined_to_row() => {
+                        tracing::warn!(
+                            wait_id = %row.cursor.wait_id,
+                            %error,
+                            "event recovery skipped an unresumable wait"
+                        );
+                        report.skipped += 1;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
     }
 
     async fn resume(&self, wait: MatchedEventWait) -> Result<bool, StoreError> {
@@ -365,6 +361,10 @@ impl EventWaitDispatcher {
             .await
         {
             Ok(_) => Ok(true),
+            Err(StoreError::SessionClosed) => {
+                self.audit_cancelled_event(wait).await?;
+                Ok(false)
+            }
             Err(StoreError::RevisionConflict | StoreError::AgentTaskAlreadyTerminal) => {
                 if self.audit_cancelled_event(wait.clone()).await? {
                     return Ok(false);

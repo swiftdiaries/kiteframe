@@ -249,32 +249,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
         let recovery_limit = engine.config.scheduler_batch_size.clamp(1, 256);
         let recovery_limit_count = u64::try_from(recovery_limit).expect("positive recovery limit");
-        let event_wait_dispatcher = EventWaitDispatcher::new(application.agent_kernel());
-        let mut event_wait_recovery = kiteframe::EventWaitRecoveryReport::default();
-        loop {
-            let page = event_wait_dispatcher.recover(recovery_limit).await?;
-            event_wait_recovery.reconciled += page.reconciled;
-            event_wait_recovery.resumed += page.resumed;
-            if page.reconciled < recovery_limit_count && page.resumed < recovery_limit_count {
-                break;
-            }
-        }
+        let event_wait_recovery = EventWaitDispatcher::new(application.agent_kernel())
+            .recover(recovery_limit)
+            .await?;
         tracing::info!(
             reconciled = event_wait_recovery.reconciled,
             resumed = event_wait_recovery.resumed,
+            skipped = event_wait_recovery.skipped,
             "event wait recovery complete"
         );
-        let context_result_dispatcher = ContextResultDispatcher::new(application.agent_kernel());
-        let mut context_result_recovery = kiteframe::ContextResultRecoveryReport::default();
-        loop {
-            let page = context_result_dispatcher.recover(recovery_limit).await?;
-            context_result_recovery.resumed += page.resumed;
-            if page.resumed < recovery_limit_count {
-                break;
-            }
-        }
+        let context_result_recovery = ContextResultDispatcher::new(application.agent_kernel())
+            .recover(recovery_limit)
+            .await?;
         tracing::info!(
             resumed = context_result_recovery.resumed,
+            skipped = context_result_recovery.skipped,
             "context result recovery complete"
         );
         let harness_registry = configured_harness_registry(

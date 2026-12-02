@@ -249,6 +249,11 @@ impl PostgresStore {
         if command.session_id != request.session_id {
             return Err(StoreError::RevisionConflict);
         }
+        // A close that commits after this read leaves a receipt that the
+        // dispatcher audits late.
+        if command.session_state != "active" {
+            return Err(StoreError::SessionClosed);
+        }
         ensure_command_matches_reservation(
             &reservation,
             &command.request,
@@ -498,6 +503,7 @@ struct ContextReceiptCommand {
     request_digest: String,
     owner_principal: String,
     session_id: crate::SessionId,
+    session_state: String,
 }
 
 struct ContextDefinitionRecord {
@@ -800,8 +806,10 @@ async fn load_context_command_for_receipt(
 ) -> Result<ContextReceiptCommand, StoreError> {
     let row = sqlx::query(
         "SELECT c.command_kind, c.payload, c.payload_digest, t.principal AS owner_principal, \
-                t.session_id \
-         FROM agent_commands c JOIN user_tasks t ON t.id = c.task_id \
+                t.session_id, s.state AS session_state \
+         FROM agent_commands c \
+         JOIN user_tasks t ON t.id = c.task_id \
+         JOIN sessions s ON s.id = t.session_id \
          WHERE c.task_id = $1 AND c.id = $2",
     )
     .bind(task_id.as_uuid())
@@ -826,6 +834,7 @@ async fn load_context_command_for_receipt(
         request_digest,
         owner_principal: row.get("owner_principal"),
         session_id: crate::SessionId::new(row.get("session_id")),
+        session_state: row.get("session_state"),
     })
 }
 

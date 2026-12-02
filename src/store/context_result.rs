@@ -1,6 +1,8 @@
 use sqlx::{Postgres, Row, Transaction};
 
-use crate::{AgentCommandId, PrincipalId, RuntimeCommandKey, SessionId, UserTaskId};
+use crate::{
+    AgentCommandId, IdempotencyKey, PrincipalId, RuntimeCommandKey, SessionId, UserTaskId,
+};
 
 use super::{PostgresStore, StoreError};
 
@@ -17,6 +19,17 @@ pub(crate) struct ContextResultDispatch {
     pub expected_command_revision: u64,
     pub task_owner: PrincipalId,
     pub command_key: RuntimeCommandKey,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ContextResultCursor {
+    created_at: time::OffsetDateTime,
+    pub dispatch_id: uuid::Uuid,
+}
+
+pub(crate) struct ReservedContextResult {
+    pub cursor: ContextResultCursor,
+    pub dispatch: Result<ContextResultDispatch, StoreError>,
 }
 
 pub(super) async fn reserve_context_result_dispatch(
@@ -58,44 +71,60 @@ impl PostgresStore {
         load_dispatch(self.pool(), artifact_id).await
     }
 
-    pub(crate) async fn recover_context_result_dispatches(
+    /// Pages reserved handoffs oldest first. The cursor moves past every row
+    /// that was read, so a row that stays reserved is never read twice by one
+    /// recovery pass.
+    pub(crate) async fn reserved_context_result_dispatches(
         &self,
+        task_id: Option<&UserTaskId>,
+        after: Option<ContextResultCursor>,
         limit: i64,
-    ) -> Result<Vec<ContextResultDispatch>, StoreError> {
-        self.recover_context_result_dispatches_scoped(None, limit)
-            .await
-    }
-
-    #[cfg(feature = "test-support")]
-    pub(crate) async fn recover_context_result_dispatches_for_task(
-        &self,
-        task_id: &UserTaskId,
-        limit: i64,
-    ) -> Result<Vec<ContextResultDispatch>, StoreError> {
-        self.recover_context_result_dispatches_scoped(Some(*task_id.as_uuid()), limit)
-            .await
-    }
-
-    async fn recover_context_result_dispatches_scoped(
-        &self,
-        task_id: Option<uuid::Uuid>,
-        limit: i64,
-    ) -> Result<Vec<ContextResultDispatch>, StoreError> {
+    ) -> Result<Vec<ReservedContextResult>, StoreError> {
         let rows = sqlx::query(
-            "SELECT d.id AS dispatch_id, d.artifact_id, t.session_id, d.task_id, d.command_id, \
-                    d.expected_task_revision, d.expected_command_revision, t.principal, \
-                    c.runtime_key \
+            "SELECT d.id AS dispatch_id, d.created_at, d.artifact_id, t.session_id, d.task_id, \
+                    d.command_id, d.expected_task_revision, d.expected_command_revision, \
+                    t.principal, c.runtime_key \
              FROM context_result_dispatches d \
              JOIN user_tasks t ON t.id = d.task_id \
              JOIN agent_commands c ON c.task_id = d.task_id AND c.id = d.command_id \
              WHERE d.state = 'reserved' AND ($2::uuid IS NULL OR d.task_id = $2) \
+               AND ($3::timestamptz IS NULL OR (d.created_at, d.id) > ($3, $4::uuid)) \
              ORDER BY d.created_at, d.id LIMIT $1",
         )
-        .bind(limit.clamp(1, 256))
-        .bind(task_id)
+        .bind(limit)
+        .bind(task_id.map(|task_id| *task_id.as_uuid()))
+        .bind(after.map(|cursor| cursor.created_at))
+        .bind(after.map(|cursor| cursor.dispatch_id))
         .fetch_all(self.pool())
         .await?;
-        rows.iter().map(dispatch_from_row).collect()
+        Ok(rows
+            .iter()
+            .map(|row| ReservedContextResult {
+                cursor: ContextResultCursor {
+                    created_at: row.get("created_at"),
+                    dispatch_id: row.get("dispatch_id"),
+                },
+                dispatch: dispatch_from_row(row),
+            })
+            .collect())
+    }
+
+    /// The state of the dispatched command once this artifact's completion or
+    /// late audit is already recorded on it, and `None` before that.
+    pub(crate) async fn recorded_context_result_state(
+        &self,
+        dispatch: &ContextResultDispatch,
+        completion_key: &IdempotencyKey,
+    ) -> Result<Option<String>, StoreError> {
+        Ok(sqlx::query_scalar(
+            "SELECT state FROM agent_commands \
+             WHERE task_id = $1 AND id = $2 AND completion_idempotency_key = $3",
+        )
+        .bind(dispatch.task_id.as_uuid())
+        .bind(dispatch.command_id.as_uuid())
+        .bind(completion_key.as_str())
+        .fetch_optional(self.pool())
+        .await?)
     }
 
     pub(crate) async fn complete_context_result_dispatch(

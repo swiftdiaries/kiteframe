@@ -770,7 +770,11 @@ impl PostgresStore {
         audit: LateAgentCommandAudit<'_>,
     ) -> Result<(), StoreError> {
         let mut tx = self.pool().begin().await?;
-        let aggregate = lock_agent_aggregate(&mut tx, audit.session_id, audit.task_id).await?;
+        // Closing a session cancels its commands, so a late result is audited
+        // on a closed session exactly as it is on a cancelled task.
+        let aggregate =
+            lock_agent_aggregate_in_any_session_state(&mut tx, audit.session_id, audit.task_id)
+                .await?;
         if aggregate.task_principal != principal.as_str() {
             return Err(StoreError::PrincipalMismatch);
         }
@@ -3510,6 +3514,18 @@ pub(super) async fn lock_agent_aggregate(
     session_id: &SessionId,
     task_id: &UserTaskId,
 ) -> Result<LockedAgentAggregate, StoreError> {
+    let aggregate = lock_agent_aggregate_in_any_session_state(tx, session_id, task_id).await?;
+    if aggregate.session_state != "active" {
+        return Err(StoreError::SessionClosed);
+    }
+    Ok(aggregate)
+}
+
+async fn lock_agent_aggregate_in_any_session_state(
+    tx: &mut Transaction<'_, Postgres>,
+    session_id: &SessionId,
+    task_id: &UserTaskId,
+) -> Result<LockedAgentAggregate, StoreError> {
     let session = sqlx::query(
         "SELECT principal, state, current_policy_revision \
          FROM sessions WHERE id = $1 FOR UPDATE",
@@ -3545,9 +3561,6 @@ pub(super) async fn lock_agent_aggregate(
     let aggregate = LockedAgentAggregate::from_rows(&session, &task, &goal, &definition)?;
     if aggregate.session_principal != aggregate.task_principal {
         return Err(StoreError::PrincipalMismatch);
-    }
-    if aggregate.session_state != "active" {
-        return Err(StoreError::SessionClosed);
     }
     Ok(aggregate)
 }

@@ -571,6 +571,30 @@ pub enum StoreError {
     RuntimeStateInvalid(String),
 }
 
+impl StoreError {
+    /// Whether this failure describes the stored row being processed. A
+    /// failure of the database itself is never confined to one row, so
+    /// recovery must stop on it instead of skipping the row.
+    pub(crate) fn is_confined_to_row(&self) -> bool {
+        match self {
+            Self::Database(sqlx::Error::Database(error)) => {
+                // Data exceptions, constraint violations, and the state
+                // guards that Kiteframe's triggers raise as 55000.
+                error.code().is_some_and(|code| {
+                    code.starts_with("22") || code.starts_with("23") || code == "55000"
+                })
+            }
+            Self::Database(
+                sqlx::Error::RowNotFound
+                | sqlx::Error::ColumnDecode { .. }
+                | sqlx::Error::Decode(_),
+            ) => true,
+            Self::Database(_) | Self::Migration(_) => false,
+            _ => true,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{StoreError, harness_event_from_value};

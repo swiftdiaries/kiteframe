@@ -11,11 +11,13 @@ use crate::{
 
 const CONTEXT_RESULT_CLAIMANT: &str = "context-result-dispatcher";
 
-/// Bounded startup recovery result for receipt handoffs committed before the
+/// Startup recovery result for receipt handoffs committed before the
 /// ordinary kernel transition completed.
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ContextResultRecoveryReport {
     pub resumed: u64,
+    /// Handoffs left reserved because their own stored state failed to resume.
+    pub skipped: u64,
 }
 
 #[cfg(feature = "test-support")]
@@ -90,10 +92,12 @@ impl ContextResultDispatcher {
         self.resume(dispatch).await
     }
 
-    /// Reopens committed, unfinished receipt handoffs without replaying a
-    /// connector request or loading artifact content.
-    pub async fn recover(&self, limit: i64) -> Result<ContextResultRecoveryReport, StoreError> {
-        self.recover_scoped(None, limit).await
+    /// Reopens every committed, unfinished receipt handoff, reading `page_size`
+    /// rows at a time, without replaying a connector request or loading
+    /// artifact content. A row whose own state cannot be resumed is logged and
+    /// skipped. A database failure stops the recovery.
+    pub async fn recover(&self, page_size: i64) -> Result<ContextResultRecoveryReport, StoreError> {
+        self.recover_scoped(None, page_size).await
     }
 
     #[cfg(feature = "test-support")]
@@ -101,54 +105,51 @@ impl ContextResultDispatcher {
     pub async fn recover_for_task(
         &self,
         task_id: &crate::UserTaskId,
-        limit: i64,
+        page_size: i64,
     ) -> Result<ContextResultRecoveryReport, StoreError> {
-        self.recover_scoped(Some(task_id), limit).await
+        self.recover_scoped(Some(task_id), page_size).await
     }
 
     async fn recover_scoped(
         &self,
         task_id: Option<&crate::UserTaskId>,
-        limit: i64,
+        page_size: i64,
     ) -> Result<ContextResultRecoveryReport, StoreError> {
-        if limit <= 0 {
-            return Ok(ContextResultRecoveryReport::default());
-        }
-        #[cfg(feature = "test-support")]
-        let dispatches = match task_id {
-            Some(task_id) => {
-                self.kernel
-                    .store()
-                    .recover_context_result_dispatches_for_task(task_id, limit)
-                    .await?
-            }
-            None => {
-                self.kernel
-                    .store()
-                    .recover_context_result_dispatches(limit)
-                    .await?
-            }
-        };
-        #[cfg(not(feature = "test-support"))]
-        let dispatches = {
-            if task_id.is_some() {
-                return Err(StoreError::InvalidData(
-                    "context-result recovery scope is unavailable".to_owned(),
-                ));
-            }
-            self.kernel
-                .store()
-                .recover_context_result_dispatches(limit)
-                .await?
-        };
         let mut report = ContextResultRecoveryReport::default();
-        for dispatch in dispatches {
-            self.resume(dispatch).await?;
-            report.resumed = report.resumed.checked_add(1).ok_or_else(|| {
-                StoreError::InvalidData("context-result recovery count overflowed".to_owned())
-            })?;
+        if page_size <= 0 {
+            return Ok(report);
         }
-        Ok(report)
+        let page_size = page_size.min(256);
+        let mut after = None;
+        loop {
+            let page = self
+                .kernel
+                .store()
+                .reserved_context_result_dispatches(task_id, after, page_size)
+                .await?;
+            let Some(last) = page.last() else {
+                return Ok(report);
+            };
+            after = Some(last.cursor);
+            for row in page {
+                let resumed = match row.dispatch {
+                    Ok(dispatch) => self.resume(dispatch).await,
+                    Err(error) => Err(error),
+                };
+                match resumed {
+                    Ok(()) => report.resumed += 1,
+                    Err(error) if error.is_confined_to_row() => {
+                        tracing::warn!(
+                            dispatch_id = %row.cursor.dispatch_id,
+                            %error,
+                            "context result recovery skipped an unresumable dispatch"
+                        );
+                        report.skipped += 1;
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
     }
 
     async fn resume(&self, dispatch: ContextResultDispatch) -> Result<(), StoreError> {
@@ -172,9 +173,11 @@ impl ContextResultDispatcher {
             .await
         {
             Ok(claimed) => claimed,
-            Err(StoreError::RevisionConflict | StoreError::AgentTaskAlreadyTerminal) => {
-                return self.audit_late(dispatch).await;
-            }
+            Err(
+                StoreError::RevisionConflict
+                | StoreError::AgentTaskAlreadyTerminal
+                | StoreError::SessionClosed,
+            ) => return self.audit_late(dispatch).await,
             Err(error) => return Err(error),
         };
         if !matches!(claimed.payload, KernelCommandPayload::RequestContext(_))
@@ -196,6 +199,7 @@ impl ContextResultDispatcher {
                     .complete_context_result_dispatch(dispatch.dispatch_id)
                     .await
             }
+            Err(StoreError::SessionClosed) => self.audit_late(dispatch).await,
             Err(StoreError::RevisionConflict | StoreError::AgentTaskAlreadyTerminal) => {
                 self.kernel
                     .store()
@@ -211,6 +215,28 @@ impl ContextResultDispatcher {
     }
 
     async fn audit_late(&self, dispatch: ContextResultDispatch) -> Result<(), StoreError> {
+        let recorded = self
+            .kernel
+            .store()
+            .recorded_context_result_state(&dispatch, &completion_key(&dispatch)?)
+            .await?;
+        match recorded.as_deref() {
+            Some("completed") => {
+                return self
+                    .kernel
+                    .store()
+                    .complete_context_result_dispatch(dispatch.dispatch_id)
+                    .await;
+            }
+            Some(_) => {
+                return self
+                    .kernel
+                    .store()
+                    .late_context_result_dispatch(dispatch.dispatch_id)
+                    .await;
+            }
+            None => {}
+        }
         let context = self
             .kernel
             .store()
@@ -274,13 +300,17 @@ fn completion_for_dispatch(
         task_id: dispatch.task_id.clone(),
         command_id: dispatch.command_id.clone(),
         expected_command_revision,
-        idempotency_key: idempotency_key(&format!("context-result:{}", dispatch.artifact_id))?,
+        idempotency_key: completion_key(dispatch)?,
         event: RuntimeEvent::ContextResolved {
             event_id: format!("context-resolved:{}", dispatch.artifact_id),
             command_key: dispatch.command_key.clone(),
             evidence_ids: Vec::new(),
         },
     })
+}
+
+fn completion_key(dispatch: &ContextResultDispatch) -> Result<IdempotencyKey, StoreError> {
+    idempotency_key(&format!("context-result:{}", dispatch.artifact_id))
 }
 
 fn idempotency_key(value: &str) -> Result<IdempotencyKey, StoreError> {
