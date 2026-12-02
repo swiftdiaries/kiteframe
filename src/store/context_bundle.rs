@@ -21,12 +21,14 @@ impl PostgresStore {
     ) -> Result<Option<(uuid::Uuid, OpaqueStorageReference)>, StoreError> {
         let row = sqlx::query(
             "SELECT a.id, a.storage_reference, a.classification, a.expires_at <= CURRENT_TIMESTAMP AS expired, \
-                    t.principal AS owner_principal \
+                    t.principal AS owner_principal, \
+                    cc.owner_principal = t.principal AS owns_connector \
              FROM agent_commands c \
              JOIN agent_transitions tr ON tr.id = c.transition_id AND tr.task_id = c.task_id \
              JOIN context_artifacts a ON a.task_id = c.task_id \
                AND tr.source_event_id = ('context-resolved:' || a.id::text) \
              JOIN user_tasks t ON t.id = c.task_id \
+             JOIN connector_configurations cc ON cc.connector_id = a.connector_id \
              WHERE c.id = $1 AND c.task_id = $2 AND c.command_kind = 'invoke_harness'",
         )
         .bind(command_id.as_uuid())
@@ -36,6 +38,11 @@ impl PostgresStore {
         let Some(row) = row else { return Ok(None) };
         if row.get::<String, _>("owner_principal") != principal.as_str() {
             return Err(StoreError::PrincipalMismatch);
+        }
+        if !row.get::<bool, _>("owns_connector") {
+            return Err(StoreError::AgentTransitionInvalid(
+                "context artifact is not available".to_owned(),
+            ));
         }
         if row.get::<bool, _>("expired") {
             return Err(StoreError::AgentTransitionInvalid(
@@ -69,6 +76,8 @@ impl PostgresStore {
                     (v.limits->>'maxContextBundleBytes')::bigint AS max_context_bundle_bytes \
              FROM context_artifacts a \
              JOIN user_tasks t ON t.id = a.task_id \
+             JOIN connector_configurations c \
+               ON c.connector_id = a.connector_id AND c.owner_principal = t.principal \
              JOIN connector_configuration_versions v \
                ON v.connector_id = a.connector_id AND v.version = a.configuration_version \
              WHERE a.id = $1 AND a.task_id = $2",

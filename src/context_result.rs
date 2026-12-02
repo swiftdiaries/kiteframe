@@ -153,6 +153,9 @@ impl ContextResultDispatcher {
     }
 
     async fn resume(&self, dispatch: ContextResultDispatch) -> Result<(), StoreError> {
+        if !dispatch.owns_connector {
+            return self.audit_late(dispatch).await;
+        }
         let claimed = match self
             .kernel
             .store()
@@ -236,6 +239,13 @@ impl ContextResultDispatcher {
                     .await;
             }
             None => {}
+        }
+        if !dispatch.owns_connector {
+            return self
+                .kernel
+                .store()
+                .late_context_result_dispatch(dispatch.dispatch_id)
+                .await;
         }
         let context = self
             .kernel

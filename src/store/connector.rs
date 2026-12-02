@@ -46,7 +46,7 @@ pub(super) async fn register_context_reservations_for_transition(
         })?;
         let command_revision =
             nonnegative_u64(row.get("revision"), "context command revision is malformed")?;
-        let definition = current_context_definition(tx, &request).await?;
+        let definition = current_context_definition(tx, task_id, &request).await?;
         sqlx::query(
             "INSERT INTO context_command_reservations \
              (id, task_id, command_id, connector_id, configuration_version, \
@@ -526,17 +526,22 @@ struct ContextCommandReservation {
     expected_command_revision: u64,
 }
 
+/// A reservation pinned to a connector that the task owner does not own reads
+/// as absent.
 async fn load_context_command_reservation(
     tx: &mut Transaction<'_, Postgres>,
     task_id: &UserTaskId,
     command_id: &AgentCommandId,
 ) -> Result<ContextCommandReservation, StoreError> {
     let row = sqlx::query(
-        "SELECT id, connector_id, configuration_version, context_role_id, evidence_type, \
-                request_context_digest, context_definition_digest, subject_schema_digest, \
-                artifact_schema_digest, expected_task_revision, expected_command_revision \
-         FROM context_command_reservations \
-         WHERE task_id = $1 AND command_id = $2 FOR KEY SHARE",
+        "SELECT r.id, r.connector_id, r.configuration_version, r.context_role_id, \
+                r.evidence_type, r.request_context_digest, r.context_definition_digest, \
+                r.subject_schema_digest, r.artifact_schema_digest, r.expected_task_revision, \
+                r.expected_command_revision \
+         FROM context_command_reservations r \
+         JOIN connector_configurations c ON c.connector_id = r.connector_id \
+         JOIN user_tasks t ON t.id = r.task_id AND t.principal = c.owner_principal \
+         WHERE r.task_id = $1 AND r.command_id = $2 FOR KEY SHARE OF r",
     )
     .bind(task_id.as_uuid())
     .bind(command_id.as_uuid())
@@ -648,6 +653,7 @@ struct CurrentContextDefinition {
 
 async fn current_context_definition(
     tx: &mut Transaction<'_, Postgres>,
+    task_id: &UserTaskId,
     request: &RequestContext,
 ) -> Result<CurrentContextDefinition, StoreError> {
     let rows = sqlx::query(
@@ -658,7 +664,10 @@ async fn current_context_definition(
          JOIN connector_configuration_versions AS versions \
            ON versions.connector_id = definitions.connector_id \
           AND versions.version = definitions.configuration_version \
-         WHERE definitions.evidence_type = $1 \
+         JOIN connector_configurations AS configurations \
+           ON configurations.connector_id = definitions.connector_id \
+         JOIN user_tasks AS tasks ON tasks.principal = configurations.owner_principal \
+         WHERE definitions.evidence_type = $1 AND tasks.id = $2 \
            AND definitions.configuration_version = ( \
                SELECT MAX(current_versions.version) \
                FROM connector_configuration_versions AS current_versions \
@@ -667,6 +676,7 @@ async fn current_context_definition(
          ORDER BY definitions.connector_id, definitions.role_id",
     )
     .bind(&request.evidence_type)
+    .bind(task_id.as_uuid())
     .fetch_all(&mut **tx)
     .await?;
     let mut matches = Vec::new();

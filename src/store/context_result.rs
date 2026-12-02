@@ -18,6 +18,8 @@ pub(crate) struct ContextResultDispatch {
     pub expected_task_revision: u64,
     pub expected_command_revision: u64,
     pub task_owner: PrincipalId,
+    /// False only for a handoff pinned before selection checked ownership.
+    pub owns_connector: bool,
     pub command_key: RuntimeCommandKey,
 }
 
@@ -83,9 +85,11 @@ impl PostgresStore {
         let rows = sqlx::query(
             "SELECT d.id AS dispatch_id, d.created_at, d.artifact_id, t.session_id, d.task_id, \
                     d.command_id, d.expected_task_revision, d.expected_command_revision, \
-                    t.principal, c.runtime_key \
+                    t.principal, c.runtime_key, cc.owner_principal = t.principal AS owns_connector \
              FROM context_result_dispatches d \
              JOIN user_tasks t ON t.id = d.task_id \
+             JOIN context_artifacts a ON a.id = d.artifact_id \
+             JOIN connector_configurations cc ON cc.connector_id = a.connector_id \
              JOIN agent_commands c ON c.task_id = d.task_id AND c.id = d.command_id \
              WHERE d.state = 'reserved' AND ($2::uuid IS NULL OR d.task_id = $2) \
                AND ($3::timestamptz IS NULL OR (d.created_at, d.id) > ($3, $4::uuid)) \
@@ -149,9 +153,11 @@ async fn load_dispatch(
     let row = sqlx::query(
         "SELECT d.id AS dispatch_id, d.artifact_id, t.session_id, d.task_id, d.command_id, \
                 d.expected_task_revision, d.expected_command_revision, t.principal, \
-                c.runtime_key \
+                c.runtime_key, cc.owner_principal = t.principal AS owns_connector \
          FROM context_result_dispatches d \
          JOIN user_tasks t ON t.id = d.task_id \
+         JOIN context_artifacts a ON a.id = d.artifact_id \
+         JOIN connector_configurations cc ON cc.connector_id = a.connector_id \
          JOIN agent_commands c ON c.task_id = d.task_id AND c.id = d.command_id \
          WHERE d.artifact_id = $1",
     )
@@ -202,6 +208,7 @@ fn dispatch_from_row(row: &sqlx::postgres::PgRow) -> Result<ContextResultDispatc
         task_owner: PrincipalId::new(row.get::<String, _>("principal")).map_err(|error| {
             StoreError::InvalidData(format!("context-result task owner is malformed: {error}"))
         })?,
+        owns_connector: row.get("owns_connector"),
         command_key: RuntimeCommandKey::new(row.get::<String, _>("runtime_key")).map_err(
             |error| {
                 StoreError::InvalidData(format!("context-result command key is malformed: {error}"))

@@ -66,7 +66,7 @@ pub(super) async fn register_event_waits_for_transition(
         let payload: Value = row.get("payload");
         let wait: WaitForEvent = serde_json::from_value(payload)
             .map_err(|_| StoreError::InvalidData("event-wait payload is malformed".to_owned()))?;
-        let binding = current_binding(tx, &wait.event_type).await?;
+        let binding = current_binding(tx, task_id, &wait.event_type).await?;
         let correlation_values = normalized_scalar_tuple(&wait.correlation, binding.paths.len())?;
         sqlx::query(
             "INSERT INTO durable_event_waits \
@@ -168,11 +168,14 @@ impl PostgresStore {
             return Ok(MatchedEventWaitClaim::Noop);
         };
         let task = sqlx::query(
-            "SELECT state, operational_status, revision FROM user_tasks \
-             WHERE id = $1 AND session_id = $2 FOR UPDATE",
+            "SELECT state, operational_status, revision, \
+                    principal = (SELECT owner_principal FROM connector_configurations \
+                                 WHERE connector_id = $3) AS owns_connector \
+             FROM user_tasks WHERE id = $1 AND session_id = $2 FOR UPDATE",
         )
         .bind(wait.task_id.as_uuid())
         .bind(wait.session_id.as_uuid())
+        .bind(wait.dispatch.connector_id.as_str())
         .fetch_optional(&mut *tx)
         .await?;
         let Some(task) = task else {
@@ -208,6 +211,11 @@ impl PostgresStore {
 
         let task_state: String = task.get("state");
         let command_state: String = command.get("state");
+        if command_state != "completed" && !task.get::<bool, _>("owns_connector") {
+            mark_dispatch_stale(&mut tx, wait, "connector_owner_mismatch").await?;
+            tx.commit().await?;
+            return Ok(MatchedEventWaitClaim::Noop);
+        }
         if task_state == "cancelled" || command_state == "cancelled" {
             tx.commit().await?;
             return Ok(MatchedEventWaitClaim::LateAudit);
@@ -402,6 +410,9 @@ impl PostgresStore {
                     tasks.session_id, tasks.principal AS task_owner, commands.runtime_key \
              FROM durable_event_waits AS waits \
              JOIN user_tasks AS tasks ON tasks.id = waits.task_id \
+             JOIN connector_configurations AS configurations \
+               ON configurations.connector_id = waits.connector_id \
+              AND configurations.owner_principal = tasks.principal \
              JOIN goal_states AS goals ON goals.task_id = waits.task_id \
              JOIN agent_commands AS commands \
                ON commands.task_id = waits.task_id AND commands.id = waits.command_id \
@@ -832,6 +843,7 @@ struct CurrentBinding {
 
 async fn current_binding(
     tx: &mut Transaction<'_, Postgres>,
+    task_id: &UserTaskId,
     event_type: &str,
 ) -> Result<CurrentBinding, StoreError> {
     let rows = sqlx::query(
@@ -841,7 +853,10 @@ async fn current_binding(
          JOIN connector_configuration_versions AS versions \
            ON versions.connector_id = bindings.connector_id \
           AND versions.version = bindings.configuration_version \
-         WHERE bindings.event_type = $1 \
+         JOIN connector_configurations AS configurations \
+           ON configurations.connector_id = bindings.connector_id \
+         JOIN user_tasks AS tasks ON tasks.principal = configurations.owner_principal \
+         WHERE bindings.event_type = $1 AND tasks.id = $2 \
            AND bindings.configuration_version = ( \
                SELECT MAX(current_versions.version) \
                FROM connector_configuration_versions AS current_versions \
@@ -851,6 +866,7 @@ async fn current_binding(
          FOR SHARE OF bindings, versions",
     )
     .bind(event_type)
+    .bind(task_id.as_uuid())
     .fetch_all(&mut **tx)
     .await?;
     let [row] = rows.as_slice() else {
