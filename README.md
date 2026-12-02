@@ -1,169 +1,172 @@
 # Kiteframe
 
-Kiteframe is a durable Rust workflow and declarative-agent harness. The single
-`kiteframe-harness` process compiles author-authored `.kite` definitions,
-persists authority in PostgreSQL, evaluates typed Cedar policy, discovers MCP
-tools, and serves the Agent Client Protocol (ACP). Python and TypeScript are
-thin clients: the compiler, scheduler, policy evaluator, and durable state all
-remain in the Rust kernel.
+Kiteframe runs durable workflows and agents. You write them in `.kite` files.
 
-## What works today
+The `kiteframe-harness` process compiles the files, applies policy, and runs the work.
+It keeps all state in PostgreSQL.
+If the process stops, it can recover the work after a restart.
+Clients use the Agent Client Protocol (ACP).
+The Python client and the TypeScript client do not keep durable state.
 
-Workflow compilation, immutable publication, execution, and restart recovery
-are implemented. Workflows can model typed tasks, model outcomes, MCP tools,
-questions, child calls, parallel work, limits, and terminal results. Start with
-the small [support workflow](examples/support.kite).
+For an example, see [support.kite](examples/support.kite).
 
-Declarative-agent work is complete through the first three V1 slices:
+## How it works
 
-| Completed slice | Available outcome |
-|---|---|
-| 1. Authoring and durable intent | Versioned `agent` definitions, immutable publication, canonical `UserTask` submission, and one frozen immutable `GoalContract` per accepted task. |
-| 2. Authoritative agent lifecycle | Exact-version agent start, the built-in `kite.v1` runtime, revisioned task/goal/snapshot transitions, command journaling, evidence-backed complete/block authority, pause/resume/cancel, recovery, and the bounded direct-loop harness executor. |
-| 3. Dual ACP harnesses | Built-in Responses, Codex ACP and DeepSeek Harness ACP implement one `HarnessPlugin` contract with deployment-owned profiles, portable ACP conformance, durable invocation recovery, and fail-closed capabilities. |
-
-For a practical overview, read the [developer guide](docs/guides/building-on-kiteframe.md).
-For feature work, use the [testing guide](docs/guides/testing-kiteframe.md).
-
-## Local stdio
-
-The local harness requires PostgreSQL, an authenticated local principal, and a
-Responses-compatible model configuration. Builds must also receive
-`KITEFRAME_SOURCE_REVISION` as the exact full 40-hex commit represented by a
-clean source tree; startup rejects missing, malformed, or placeholder
-provenance, including the former all-zero development revision:
-
-```console
-export KITEFRAME_SOURCE_REVISION="$(git rev-parse HEAD)"
-export KITEFRAME_DATABASE_URL=postgres://postgres:postgres@localhost/kiteframe
-export KITEFRAME_PRINCIPAL=local-user
-export KITEFRAME_RESPONSES_BASE_URL=https://api.example.com/v1
-export KITEFRAME_RESPONSES_API_KEY=...
-export KITEFRAME_RESPONSES_MODEL=...
-cargo run --bin kiteframe-harness
+```mermaid
+flowchart LR
+    client["ACP client"] --> app
+    subgraph process["kiteframe-harness"]
+        app["Application"] --> engine["Workflow engine"]
+        app --> kernel["Agent kernel"]
+        engine --> policy{"Cedar policy"}
+    end
+    engine --> model["Responses model"]
+    policy -->|allow| mcp["MCP tools"]
+    kernel --> harness["Agent harness"]
+    engine <--> db[("PostgreSQL")]
+    kernel <--> db
 ```
 
-It accepts one ACP message per line over NDJSON. The authenticated connection
-owns the principal, and the session binding cannot be replaced by a command
-payload.
+The workflow engine runs workflows. It applies policy before each tool call.
+The agent kernel controls tasks and goals.
+A harness does the agent work and gives its result to the kernel.
+Only the kernel can change the durable task and goal state.
 
-## Remote ACP
+For more information, see these documents:
 
-Set `KITEFRAME_BIND` to serve ACP over WebSocket and Streamable HTTP. Remote
-mode requires TLS to be terminated upstream and one or more bearer-token to
-principal bindings:
+- [Kite language](docs/reference/kite-language.md)
+- [Session policy](docs/reference/session-policy.md)
+- [Authority of the kernel](docs/guides/building-on-kiteframe.md#extend-the-core-safely)
+- [Runtime boundary](docs/reference/agent-runtime-and-goal-lifecycle.md#runtime-boundary)
 
-```console
-export KITEFRAME_BIND=127.0.0.1:8080
-export KITEFRAME_TLS_TERMINATED=true
-export KITEFRAME_BEARER_BINDINGS='[{"secret":"replace-me","principal":"service-user"}]'
-cargo run --bin kiteframe-harness
+### Task lifecycle
+
+```mermaid
+stateDiagram-v2
+    [*] --> accepted
+    accepted --> running: start
+    running --> succeeded: root done or goal complete
+    running --> failed: task failure
+    accepted --> cancelled: cancel
+    running --> cancelled: cancel
+    succeeded --> [*]
+    failed --> [*]
+    cancelled --> [*]
 ```
 
-The optional ACP v2 adapter is compile-time gated and must also be enabled at
-runtime with `KITEFRAME_ENABLE_ACP_V2=true`.
+A task and its goal have different states.
+A task can succeed when its goal is not complete.
+A pause does not change the task lifecycle.
 
-## Declarative agents
+For all states, see [Lifecycle and optimistic commands](docs/reference/user-task-and-goal-contract.md#lifecycle-and-optimistic-commands).
+For goal rules, see [Evidence, completion, and blockers](docs/reference/user-task-and-goal-contract.md#evidence-completion-and-blockers).
 
-Kiteframe compiles and immutably publishes versioned `agent` definitions. An
-authenticated principal can submit a bounded GitHub pull-request task that
-atomically freezes one exact agent version and one immutable `GoalContract`,
-then start and control that task through the authoritative Rust kernel. See the
-[babysit PR authoring example](examples/babysit_pr.kite), the
-[language reference](docs/reference/kite-language.md), and the
-[task and goal contract](docs/reference/user-task-and-goal-contract.md). The
-[runtime and goal lifecycle reference](docs/reference/agent-runtime-and-goal-lifecycle.md)
-defines the kernel/runtime boundary.
+## Run Kiteframe locally
 
-The implemented Slice 2 path provides immutable exact-version start, a pure
-built-in `kite.v1` runtime, revisioned task/goal/snapshot transitions, an
-ordered command journal, evidence-backed complete/block authority,
-pause/resume/cancel, restart recovery, and a bounded direct-loop harness
-executor. Slice 3 places that built-in Responses path, Codex ACP, and DeepSeek
-Harness ACP behind the same versioned `HarnessPlugin` contract. The main
-process scheduler owns the durable agent dispatcher and builds it from the
-application's shared kernel and the same model client used by `Engine`.
+Before you start, get these items:
 
-Codex ACP and DeepSeek Harness ACP share the portable required core: a fresh
-session, text prompt, one-shot permission, cancellation, and committed output.
-Richer Codex capabilities are optional and fail closed when a selected profile
-does not advertise them. DeepSeek uses fresh, connection-owned sessions; it
-does not promise resume, editor, MCP, or rich progress surfaces. A harness
-terminal supplies bounded invocation evidence only. The Rust kernel alone
-commits durable task and goal state.
+- The Rust toolchain in [rust-toolchain.toml](rust-toolchain.toml)
+- A PostgreSQL database
+- A model server that is compatible with the Responses API
 
-These ACP extensions are private application methods, not a public provider or
-plugin protocol:
+1. Make sure that the Git tree is clean.
+2. Set the variables. Replace the example values with your values.
 
-```text
-_kiteframe/definition/publish
-_kiteframe/task/submit
-_kiteframe/task/get
-_kiteframe/agent/start
-_kiteframe/agent/get
-_kiteframe/task/pause
-_kiteframe/task/resume
-_kiteframe/task/cancel
-_kiteframe/task/events
-```
+   ```bash
+   export KITEFRAME_SOURCE_REVISION="$(git rev-parse HEAD)"
+   export KITEFRAME_DATABASE_URL=postgres://postgres:postgres@localhost/kiteframe
+   export KITEFRAME_PRINCIPAL=local-user
+   export KITEFRAME_RESPONSES_BASE_URL=https://api.example.com/v1
+   export KITEFRAME_RESPONSES_API_KEY=replace-me
+   export KITEFRAME_RESPONSES_MODEL=replace-me
+   ```
 
-Root `done`, a successful harness invocation, task success, task failure,
-cancellation, and goal completion are distinct states. A direct-loop
-`complete_task` result completes only one bounded harness invocation and can
-mint only `harness.invocation_result` evidence. Only Rust-validated
-`CompleteGoal` or `BlockGoal` commands can complete or block the durable goal.
-The GitHub-typed `babysit_pr` goal therefore cannot complete end to end until
-later context and connector slices provide authorized GitHub evidence.
+3. Start the harness.
 
-Cordis auto-composability, dynamic package lifecycle, marketplaces, hot reload,
-and runtime-generated authority are deferred from V1. GitHub connectors, IDE
-delivery, guarded worker leases, Slice 5 work delivery, Slice 6 connector
-control plane, Slice 7 editor path, and Slice 8 `babysit_pr` E2E completion are
-not implemented. Slice 4 provides provider-neutral semantic event and context
-ingress only; it does not provide a GitHub connector or product vertical.
+   ```bash
+   cargo run --bin kiteframe-harness
+   ```
 
-## Current and planned V1 slices
+The harness reads one ACP message on each line of standard input.
+It applies the database migrations when it starts.
 
-Slice 4 is available as a provider-neutral integration boundary. The remaining
-slices are product intent, not currently available integration surfaces:
+To write a definition, see [Kite language](docs/reference/kite-language.md).
+To publish and start it, see [Build with Kiteframe today](docs/guides/building-on-kiteframe.md#build-with-kiteframe-today).
 
-| Slice | Intended outcome |
-|---|---|
-| 4. Context and event ingress | Complete: provenance-bearing context, semantic events, bindings, deduplication, correlation, durable waits, and bounded ContextBundles. |
-| 5. Guarded local work delivery | Work items, approvals, IDE worker offers, leases, fencing, and uncertain-outcome recovery. |
-| 6. Governed connector control plane | Connector identity, secret references, data classification, profiles, and budget enforcement. |
-| 7. GitHub, coding harnesses, and editor path | GitHub connectors, Codex- and DeepSeek-Harness-verified ACP, and VS Code with a thin Cursor adapter. |
-| 8. `babysit_pr` release | An end-to-end, auditable review-and-repair loop through pull-request merge, verified once per V1 harness. |
+## Run Kiteframe as a server
 
-The [developer guide](docs/guides/building-on-kiteframe.md) explains how to
-build against the completed boundary without depending on these future seams.
+The harness does not supply TLS. Put a TLS proxy in front of it.
 
-## Design and plan
+1. Set the variables in the local procedure. You do not need `KITEFRAME_PRINCIPAL`.
+2. Set the server variables. Replace the example secret.
 
-- [Minimal workflow engine design](docs/superpowers/specs/2026-08-11-kiteframe-minimal-workflow-engine-design.md)
-- [Implementation plan](docs/superpowers/plans/2026-08-11-kiteframe-minimal-workflow-engine.md)
-- [Declarative agents and plugin runtime design](docs/superpowers/specs/2026-08-17-kiteframe-declarative-agents-and-plugin-runtime-design.md)
-- [Declarative-agent foundation plan](docs/superpowers/plans/2026-08-17-kiteframe-declarative-agents-slice-1.md)
-- [Declarative-agent lifecycle plan](docs/superpowers/plans/2026-08-17-kiteframe-declarative-agents-slice-2.md)
-- [Dual-harness Slice 3 plan](docs/superpowers/plans/2026-08-21-kiteframe-declarative-agents-slice-3-dual-acp-harnesses.md)
+   ```bash
+   export KITEFRAME_BIND=127.0.0.1:8080
+   export KITEFRAME_TLS_TERMINATED=true
+   export KITEFRAME_BEARER_BINDINGS='[{"secret":"replace-me","principal":"service-user"}]'
+   ```
+
+3. Start the harness.
+
+   ```bash
+   cargo run --bin kiteframe-harness
+   ```
+
+The harness serves ACP at `/acp` through WebSocket and Streamable HTTP.
+
+For the private ACP methods, see [Build with Kiteframe today](docs/guides/building-on-kiteframe.md#build-with-kiteframe-today).
+To configure an external harness, see [Live ACP certification setup](docs/guides/testing-kiteframe.md#live-acp-certification-setup).
+
+## Status
+
+You can use these functions now:
+
+- Workflows and their recovery after a restart ([Kite language](docs/reference/kite-language.md))
+- Agent definitions, tasks, and goals ([tasks and goals](docs/reference/user-task-and-goal-contract.md))
+- Three harnesses: the built-in Responses harness, and
+  Codex ACP and DeepSeek Harness ACP ([developer guide](docs/guides/building-on-kiteframe.md#build-with-kiteframe-today))
+- Context and event input from any provider ([context and events](docs/reference/context-and-event-ingress.md))
+
+These functions are not available:
+
+- Guarded local work (Slice 5)
+- Connector control (Slice 6)
+- GitHub connectors and editor support (Slice 7)
+- The full `babysit_pr` agent (Slice 8)
+
+For the plan, see [Current boundary and future seams](docs/guides/building-on-kiteframe.md#current-boundary-and-future-seams).
+
+## Test a change
+
+`DATABASE_URL` must point to a database that you can discard.
+To select the correct tests, see [Choose the right test layer](docs/guides/testing-kiteframe.md#choose-the-right-test-layer).
+Before you complete a change, see [Feature-work checklist](docs/guides/testing-kiteframe.md#feature-work-checklist).
+
+1. Put `DATABASE_URL` in a `.env` file. Git ignores this file.
+2. Run these commands from the repository root.
+
+   ```bash
+   set -a; source .env; set +a
+   export KITEFRAME_SOURCE_REVISION="$(git rev-parse HEAD)"
+   cargo fmt --all -- --check
+   cargo clippy --all-targets --all-features -- -D warnings
+   cargo test --all-features
+   (cd clients/python && uv run ruff check . && uv run pyright && uv run pytest)
+   (cd clients/typescript && bun install --frozen-lockfile && bun run typecheck && bun test && bun run build)
+   ```
+
+## Documentation
+
 - [Developer guide](docs/guides/building-on-kiteframe.md)
-- [Feature-work testing guide](docs/guides/testing-kiteframe.md)
-
-## Development verification
-
-Configure `DATABASE_URL` in the ignored worktree-local `.env`, install the
-locked client dependencies, and run the complete checks from the repository
-root:
-
-```console
-set -a; source .env; set +a
-cargo fmt --all -- --check
-cargo clippy --all-targets --all-features -- -D warnings
-cargo test --all-features
-cd clients/python && uv run ruff check . && uv run pyright && uv run pytest
-cd ../typescript && bun run typecheck && bun test && bun run build
-```
+- [Testing guide](docs/guides/testing-kiteframe.md)
+- [Kite language](docs/reference/kite-language.md)
+- [Tasks and goals](docs/reference/user-task-and-goal-contract.md)
+- [Agent runtime](docs/reference/agent-runtime-and-goal-lifecycle.md)
+- [Context and events](docs/reference/context-and-event-ingress.md)
+- [Session policy](docs/reference/session-policy.md)
+- [Architecture decision: context and events](docs/adr/0001-slice-4-kernel-owned-context-and-event-ingress.md)
+- [Designs](docs/superpowers/specs) and [plans](docs/superpowers/plans)
 
 ## License
 
-Apache License 2.0. See [LICENSE](LICENSE).
+Kiteframe uses the Apache License 2.0. See [LICENSE](LICENSE).
