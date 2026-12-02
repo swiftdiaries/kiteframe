@@ -47,6 +47,45 @@ resolution state outside the pure `kite.v1` runtime rather than expanding the
 runtime input or snapshot protocol. This preserves published definitions,
 snapshot digests, recovery without replay, and existing command ceilings.
 
+## Connector ownership
+
+A connector serves only tasks that have the same owner. The kernel compares
+the connector's registered owner with the principal on the durable task row.
+It never takes the principal from caller input for this comparison.
+
+- **Selection:** Only connectors that the task owner registered are candidates
+  for `RequestContext` and `WaitForEvent`. Another principal's connector
+  cannot be selected, and it cannot make the owner's selection ambiguous. If
+  the owner has no matching connector, the error is the same whether or not
+  another principal has one.
+- **Acceptance:** The kernel applies the rule again to a context receipt, a
+  plugin-unavailable report, an event match, a resumption, and a
+  `ContextBundle` read. This covers rows that were pinned to another
+  principal's connector before the rule existed.
+
+Rows that were pinned to another principal's connector converge as follows:
+
+| Row | Result |
+|---|---|
+| Context reservation without an artifact | Receipts and plugin-unavailable reports fail as if the reservation is absent. The task waits until its owner cancels it. |
+| Reserved context dispatch | The dispatch becomes `late`. The command gets no completion and no late audit. The task waits until its owner cancels it. |
+| Active event wait | The wait never matches, and the delivered event becomes `unmatched`. The task waits until its owner cancels it. |
+| Reserved event match | The dispatch becomes `stale`. The command gets no completion and no late audit. |
+| Artifact that a task already consumed | The artifact cannot be materialized or sent to a harness. |
+
+## Session close and recovery
+
+A context receipt for a session that is not active fails with `SessionClosed`
+and inserts nothing. An exact replay of an earlier receipt still returns the
+stored artifact. If the session closes after the receipt, the context dispatch
+becomes `late` with one audit on the cancelled command. If the command was
+completed before the close, the dispatch becomes `completed`.
+
+Startup recovery reads every unfinished context and event dispatch in pages.
+A row that cannot resume because of its own stored state is logged, counted as
+skipped, and left for inspection. Rows after it are still recovered. A database
+failure stops startup.
+
 ## Compatibility and recovery constraints
 
 - ACP v1 and feature-gated ACP v2 receive equivalent Slice 4 behavior; neither
