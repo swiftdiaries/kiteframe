@@ -42,7 +42,11 @@ struct ContextFixture {
 impl ContextFixture {
     async fn pending() -> Option<Self> {
         let database_url = std::env::var("DATABASE_URL").ok()?;
-        let store = Arc::new(PostgresStore::connect(&database_url).await.unwrap());
+        Some(Self::pending_on(&database_url).await)
+    }
+
+    async fn pending_on(database_url: &str) -> Self {
+        let store = Arc::new(PostgresStore::connect(database_url).await.unwrap());
         let owner = PrincipalId::new(format!("context-owner-{}", Uuid::now_v7())).unwrap();
         let session = store
             .create_session(CreateSession {
@@ -147,7 +151,7 @@ impl ContextFixture {
             .await
             .unwrap(),
         );
-        Some(Self {
+        Self {
             store,
             owner,
             connector,
@@ -157,7 +161,90 @@ impl ContextFixture {
             session_id: session.id,
             task_id: task.id,
             command_id,
-        })
+        }
+    }
+
+    async fn close_session(&self) {
+        self.store
+            .close_session_and_cancel_work(self.session_id.clone(), &self.owner)
+            .await
+            .unwrap();
+    }
+
+    fn pending_context_kernel(&self) -> Arc<AgentKernel> {
+        Arc::new(AgentKernel::with_test_runtime(
+            self.store.clone(),
+            Arc::new(ContextRequestRuntime {
+                evidence_type: self.evidence_type.clone(),
+            }),
+            Arc::new(TaskOwnerAuthorizer::new(self.store.clone())),
+        ))
+    }
+
+    /// A task that waits on one pending context command and whose runtime can
+    /// consume the result, with a receipt request for that command.
+    async fn resumable_context_task(
+        &self,
+        key: &str,
+    ) -> (Arc<AgentKernel>, kiteframe::UserTaskId, ResolveContext) {
+        let (kernel, task_id, approval) = self.start_approval_then_context_task().await;
+        kernel
+            .complete_command(
+                &self.owner,
+                CompleteAgentCommand {
+                    session_id: self.session_id.clone(),
+                    task_id: task_id.clone(),
+                    command_id: approval.id.clone(),
+                    expected_command_revision: approval.revision,
+                    idempotency_key: IdempotencyKey::new(format!("open-{key}")).unwrap(),
+                    event: RuntimeEvent::ApprovalResult {
+                        event_id: format!("open-{key}"),
+                        command_key: approval.key,
+                        answer: json!("yes"),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let command_id = AgentCommandId::new(
+            sqlx::query_scalar(
+                "SELECT id FROM agent_commands \
+                 WHERE task_id = $1 AND runtime_key = 'r2-f0-context'",
+            )
+            .bind(task_id.as_uuid())
+            .fetch_one(self.store.pool())
+            .await
+            .unwrap(),
+        );
+        let mut request = self.request(key);
+        request.task_id = task_id.clone();
+        request.command_id = command_id;
+        (kernel, task_id, request)
+    }
+
+    async fn dispatch_state(&self, artifact_id: Uuid) -> String {
+        sqlx::query_scalar("SELECT state FROM context_result_dispatches WHERE artifact_id = $1")
+            .bind(artifact_id)
+            .fetch_one(self.store.pool())
+            .await
+            .unwrap()
+    }
+
+    async fn receipt_row_counts(&self, command_id: &AgentCommandId) -> (i64, i64) {
+        let mut counts = [0; 2];
+        for (count, table) in counts
+            .iter_mut()
+            .zip(["context_artifacts", "context_result_dispatches"])
+        {
+            *count = sqlx::query_scalar(&format!(
+                "SELECT COUNT(*) FROM {table} WHERE command_id = $1"
+            ))
+            .bind(command_id.as_uuid())
+            .fetch_one(self.store.pool())
+            .await
+            .unwrap();
+        }
+        (counts[0], counts[1])
     }
 
     fn request(&self, key: &str) -> ResolveContext {
@@ -427,6 +514,71 @@ impl ContextFixture {
             .await
             .unwrap();
         (kernel, task.id, claimed)
+    }
+}
+
+/// Runs recovery over every row of a database, so it needs one of its own.
+struct IsolatedDatabase {
+    name: String,
+    admin_url: String,
+    url: String,
+}
+
+impl IsolatedDatabase {
+    async fn create() -> Option<Self> {
+        let mut admin = url::Url::parse(&std::env::var("DATABASE_URL").ok()?).unwrap();
+        admin.set_path("/postgres");
+        let name = format!("kiteframe_context_{}", Uuid::now_v7().simple());
+        let admin_url = admin.to_string();
+        let pool = sqlx::PgPool::connect(&admin_url).await.unwrap();
+        sqlx::query(&format!("CREATE DATABASE \"{name}\""))
+            .execute(&pool)
+            .await
+            .unwrap();
+        admin.set_path(&format!("/{name}"));
+        Some(Self {
+            name,
+            admin_url,
+            url: admin.to_string(),
+        })
+    }
+
+    async fn drop(self) {
+        let pool = sqlx::PgPool::connect(&self.admin_url).await.unwrap();
+        sqlx::query(&format!("DROP DATABASE \"{}\" WITH (FORCE)", self.name))
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+}
+
+/// Closes the session after the kernel has read a live task and before it
+/// commits that task's transition.
+struct SessionClosingRuntime {
+    inner: ApprovalThenContextRuntime,
+    store: Arc<PostgresStore>,
+    session_id: kiteframe::SessionId,
+    owner: PrincipalId,
+}
+
+impl AgentRuntime for SessionClosingRuntime {
+    fn validate_agent(&self, definition: &CompiledDefinition) -> Result<(), AgentRuntimeError> {
+        self.inner.validate_agent(definition)
+    }
+
+    fn start(&self, input: RuntimeStart<'_>) -> Result<RuntimeTransition, AgentRuntimeError> {
+        self.inner.start(input)
+    }
+
+    fn handle(&self, input: RuntimeHandle<'_>) -> Result<RuntimeTransition, AgentRuntimeError> {
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(
+                self.store
+                    .close_session_and_cancel_work(self.session_id.clone(), &self.owner),
+            )
+        })
+        .unwrap();
+        self.inner.handle(input)
     }
 }
 
@@ -1074,6 +1226,482 @@ async fn cancelled_context_result_is_audited_late_without_advancing_the_task() {
         .unwrap();
     assert_eq!(execution.task_revision, cancelled.task_revision);
     assert_eq!(execution.lifecycle, kiteframe::TaskLifecycle::Cancelled);
+}
+
+#[tokio::test]
+async fn receipt_for_a_closed_session_is_refused_before_anything_is_inserted() {
+    let Some(fixture) = ContextFixture::pending().await else {
+        eprintln!("SKIP context receipt after close: DATABASE_URL is not set");
+        return;
+    };
+    fixture.close_session().await;
+
+    let refused = fixture
+        .store
+        .resolve_context(
+            &fixture.connector,
+            &fixture.request("receipt-after-session-close"),
+        )
+        .await;
+
+    assert!(
+        matches!(refused, Err(kiteframe::StoreError::SessionClosed)),
+        "unexpected receipt outcome: {refused:?}"
+    );
+    assert_eq!(
+        fixture.receipt_row_counts(&fixture.command_id).await,
+        (0, 0)
+    );
+}
+
+#[tokio::test]
+async fn exact_receipt_replay_survives_session_close() {
+    let Some(fixture) = ContextFixture::pending().await else {
+        eprintln!("SKIP context receipt replay after close: DATABASE_URL is not set");
+        return;
+    };
+    let request = fixture.request("receipt-replayed-after-session-close");
+    let stored = fixture
+        .store
+        .resolve_context(&fixture.connector, &request)
+        .await
+        .unwrap();
+    fixture.close_session().await;
+
+    assert_eq!(
+        fixture
+            .store
+            .resolve_context(&fixture.connector, &request)
+            .await
+            .unwrap(),
+        stored
+    );
+    let mut changed = request;
+    changed.artifact.metadata = json!({"text": "changed"});
+    assert!(matches!(
+        fixture
+            .store
+            .resolve_context(&fixture.connector, &changed)
+            .await,
+        Err(kiteframe::StoreError::IdempotencyConflict)
+    ));
+}
+
+#[tokio::test]
+async fn session_closed_after_the_receipt_ends_the_dispatch_late_with_one_audit() {
+    let Some(fixture) = ContextFixture::pending().await else {
+        eprintln!("SKIP context close before dispatch: DATABASE_URL is not set");
+        return;
+    };
+    let artifact = fixture
+        .store
+        .resolve_context(
+            &fixture.connector,
+            &fixture.request("receipt-before-session-close"),
+        )
+        .await
+        .unwrap();
+    fixture.close_session().await;
+    let closed = fixture
+        .store
+        .get_agent_execution(fixture.session_id.clone(), fixture.task_id.clone())
+        .await
+        .unwrap();
+
+    let dispatcher = ContextResultDispatcher::new(fixture.pending_context_kernel());
+    dispatcher
+        .dispatch_artifact(artifact.artifact_id)
+        .await
+        .unwrap();
+
+    assert_eq!(fixture.dispatch_state(artifact.artifact_id).await, "late");
+    let command = sqlx::query(
+        "SELECT state, revision, completion_idempotency_key FROM agent_commands WHERE id = $1",
+    )
+    .bind(fixture.command_id.as_uuid())
+    .fetch_one(fixture.store.pool())
+    .await
+    .unwrap();
+    assert_eq!(command.get::<String, _>("state"), "cancelled");
+    assert_eq!(
+        command.get::<Option<String>, _>("completion_idempotency_key"),
+        Some(format!("context-result:{}", artifact.artifact_id))
+    );
+    let execution = fixture
+        .store
+        .get_agent_execution(fixture.session_id.clone(), fixture.task_id.clone())
+        .await
+        .unwrap();
+    assert_eq!(execution.task_revision, closed.task_revision);
+    assert_eq!(execution.lifecycle, kiteframe::TaskLifecycle::Cancelled);
+
+    dispatcher
+        .dispatch_artifact(artifact.artifact_id)
+        .await
+        .unwrap();
+    assert_eq!(fixture.dispatch_state(artifact.artifact_id).await, "late");
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("SELECT revision FROM agent_commands WHERE id = $1")
+            .bind(fixture.command_id.as_uuid())
+            .fetch_one(fixture.store.pool())
+            .await
+            .unwrap(),
+        command.get::<i64, _>("revision"),
+        "a repeated dispatch records no second audit"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_closed_after_the_claim_ends_the_dispatch_late() {
+    let Some(fixture) = ContextFixture::pending().await else {
+        eprintln!("SKIP context close before completion: DATABASE_URL is not set");
+        return;
+    };
+    let (_, task_id, request) = fixture
+        .resumable_context_task("claim-then-session-close")
+        .await;
+    let artifact = fixture
+        .store
+        .resolve_context(&fixture.connector, &request)
+        .await
+        .unwrap();
+    let kernel = Arc::new(AgentKernel::with_test_runtime(
+        fixture.store.clone(),
+        Arc::new(SessionClosingRuntime {
+            inner: ApprovalThenContextRuntime {
+                evidence_type: fixture.evidence_type.clone(),
+            },
+            store: fixture.store.clone(),
+            session_id: fixture.session_id.clone(),
+            owner: fixture.owner.clone(),
+        }),
+        Arc::new(TaskOwnerAuthorizer::new(fixture.store.clone())),
+    ));
+
+    ContextResultDispatcher::new(kernel)
+        .dispatch_artifact(artifact.artifact_id)
+        .await
+        .unwrap();
+
+    assert_eq!(fixture.dispatch_state(artifact.artifact_id).await, "late");
+    let command =
+        sqlx::query("SELECT state, completion_idempotency_key FROM agent_commands WHERE id = $1")
+            .bind(request.command_id.as_uuid())
+            .fetch_one(fixture.store.pool())
+            .await
+            .unwrap();
+    assert_eq!(command.get::<String, _>("state"), "cancelled");
+    assert_eq!(
+        command.get::<Option<String>, _>("completion_idempotency_key"),
+        Some(format!("context-result:{}", artifact.artifact_id))
+    );
+    assert_eq!(
+        fixture
+            .store
+            .get_agent_execution(fixture.session_id.clone(), task_id)
+            .await
+            .unwrap()
+            .lifecycle,
+        kiteframe::TaskLifecycle::Cancelled
+    );
+}
+
+#[tokio::test]
+async fn a_crash_after_the_late_audit_still_marks_the_dispatch_late() {
+    let Some(fixture) = ContextFixture::pending().await else {
+        eprintln!("SKIP context crash after late audit: DATABASE_URL is not set");
+        return;
+    };
+    let artifact = fixture
+        .store
+        .resolve_context(&fixture.connector, &fixture.request("crash-after-audit"))
+        .await
+        .unwrap();
+    let kernel = fixture.pending_context_kernel();
+    kernel
+        .cancel_task(
+            &fixture.owner,
+            CancelUserTask {
+                session_id: fixture.session_id.clone(),
+                task_id: fixture.task_id.clone(),
+                expected_task_revision: 1,
+                expected_goal_revision: 0,
+                reason: None,
+                idempotency_key: IdempotencyKey::new("cancel-before-audit-crash").unwrap(),
+            },
+        )
+        .await
+        .unwrap();
+    fixture
+        .store
+        .audit_late_agent_command_completion(
+            &fixture.owner,
+            &context_completion(
+                &fixture,
+                &fixture.request("unused"),
+                artifact.artifact_id,
+                0,
+            )
+            .await,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        fixture.dispatch_state(artifact.artifact_id).await,
+        "reserved"
+    );
+
+    ContextResultDispatcher::new(kernel)
+        .dispatch_artifact(artifact.artifact_id)
+        .await
+        .unwrap();
+
+    assert_eq!(fixture.dispatch_state(artifact.artifact_id).await, "late");
+}
+
+#[tokio::test]
+async fn a_result_accepted_before_session_close_stays_completed() {
+    let Some(fixture) = ContextFixture::pending().await else {
+        eprintln!("SKIP context completion before close: DATABASE_URL is not set");
+        return;
+    };
+    let (kernel, task_id, request) = fixture
+        .resumable_context_task("completed-then-session-close")
+        .await;
+    let artifact = fixture
+        .store
+        .resolve_context(&fixture.connector, &request)
+        .await
+        .unwrap();
+    ContextResultDispatcher::new(kernel.clone())
+        .with_test_fault(Arc::new(ContextResultDispatcherTestFault::new(
+            ContextResultDispatcherTestFaultPoint::AfterClaim,
+        )))
+        .dispatch_artifact(artifact.artifact_id)
+        .await
+        .expect_err("the injected fault stops after the claim");
+    kernel
+        .complete_command(
+            &fixture.owner,
+            context_completion(&fixture, &request, artifact.artifact_id, 1).await,
+        )
+        .await
+        .unwrap();
+    fixture.close_session().await;
+
+    assert_eq!(
+        ContextResultDispatcher::new(kernel)
+            .recover_for_task(&task_id, 1)
+            .await
+            .unwrap()
+            .resumed,
+        1
+    );
+
+    assert_eq!(
+        fixture.dispatch_state(artifact.artifact_id).await,
+        "completed"
+    );
+}
+
+/// The completion the dispatcher derives from one stored artifact.
+async fn context_completion(
+    fixture: &ContextFixture,
+    request: &ResolveContext,
+    artifact_id: Uuid,
+    expected_command_revision: u64,
+) -> CompleteAgentCommand {
+    let command_key =
+        sqlx::query_scalar::<_, String>("SELECT runtime_key FROM agent_commands WHERE id = $1")
+            .bind(request.command_id.as_uuid())
+            .fetch_one(fixture.store.pool())
+            .await
+            .unwrap();
+    CompleteAgentCommand {
+        session_id: request.session_id.clone(),
+        task_id: request.task_id.clone(),
+        command_id: request.command_id.clone(),
+        expected_command_revision,
+        idempotency_key: IdempotencyKey::new(format!("context-result:{artifact_id}")).unwrap(),
+        event: RuntimeEvent::ContextResolved {
+            event_id: format!("context-resolved:{artifact_id}"),
+            command_key: RuntimeCommandKey::new(command_key).unwrap(),
+            evidence_ids: Vec::new(),
+        },
+    }
+}
+
+#[tokio::test]
+async fn startup_recovery_passes_bad_rows_and_reaches_later_good_rows() {
+    let Some(database) = IsolatedDatabase::create().await else {
+        eprintln!("SKIP context recovery paging: DATABASE_URL is not set");
+        return;
+    };
+    let mut unreadable = Vec::new();
+    for key in ["first-unreadable-row", "second-unreadable-row"] {
+        let fixture = ContextFixture::pending_on(&database.url).await;
+        let artifact = fixture
+            .store
+            .resolve_context(&fixture.connector, &fixture.request(key))
+            .await
+            .unwrap();
+        sqlx::query("UPDATE agent_commands SET payload_digest = 'corrupt' WHERE id = $1")
+            .bind(fixture.command_id.as_uuid())
+            .execute(fixture.store.pool())
+            .await
+            .unwrap();
+        unreadable.push((fixture, artifact.artifact_id));
+    }
+    let stuck = ContextFixture::pending_on(&database.url).await;
+    let stuck_artifact = stuck
+        .store
+        .resolve_context(&stuck.connector, &stuck.request("closed-session-row"))
+        .await
+        .unwrap();
+    stuck.close_session().await;
+    let good = ContextFixture::pending_on(&database.url).await;
+    let (kernel, good_task, request) = good.resumable_context_task("good-row").await;
+    let good_artifact = good
+        .store
+        .resolve_context(&good.connector, &request)
+        .await
+        .unwrap();
+
+    let dispatcher = ContextResultDispatcher::new(kernel);
+    for pass in 0..2 {
+        tokio::time::timeout(std::time::Duration::from_secs(30), dispatcher.recover(1))
+            .await
+            .expect("recovery terminates while rows keep failing")
+            .unwrap_or_else(|error| panic!("pass {pass} aborted: {error}"));
+        assert_eq!(
+            good.dispatch_state(good_artifact.artifact_id).await,
+            "completed"
+        );
+        assert_eq!(
+            stuck.dispatch_state(stuck_artifact.artifact_id).await,
+            "late"
+        );
+        for (fixture, artifact_id) in &unreadable {
+            assert_eq!(fixture.dispatch_state(*artifact_id).await, "reserved");
+        }
+    }
+    assert_eq!(
+        good.store
+            .get_agent_execution(good.session_id.clone(), good_task)
+            .await
+            .unwrap()
+            .task_revision,
+        3
+    );
+    database.drop().await;
+}
+
+#[tokio::test]
+async fn startup_recovery_reports_a_database_failure_instead_of_skipping_the_row() {
+    let Some(database) = IsolatedDatabase::create().await else {
+        eprintln!("SKIP context recovery database failure: DATABASE_URL is not set");
+        return;
+    };
+    let fixture = ContextFixture::pending_on(&database.url).await;
+    let artifact = fixture
+        .store
+        .resolve_context(
+            &fixture.connector,
+            &fixture.request("row-behind-database-failure"),
+        )
+        .await
+        .unwrap();
+    let mut blocker = fixture.store.pool().begin().await.unwrap();
+    sqlx::query("SELECT id FROM sessions WHERE id = $1 FOR UPDATE")
+        .bind(fixture.session_id.as_uuid())
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+    sqlx::query(&format!(
+        "ALTER DATABASE \"{}\" SET lock_timeout = '100ms'",
+        database.name
+    ))
+    .execute(fixture.store.pool())
+    .await
+    .unwrap();
+    let recovering = Arc::new(PostgresStore::connect(&database.url).await.unwrap());
+    let kernel = Arc::new(AgentKernel::with_test_runtime(
+        recovering.clone(),
+        Arc::new(ContextRequestRuntime {
+            evidence_type: fixture.evidence_type.clone(),
+        }),
+        Arc::new(TaskOwnerAuthorizer::new(recovering)),
+    ));
+
+    let recovered = ContextResultDispatcher::new(kernel).recover(1).await;
+
+    assert!(
+        matches!(recovered, Err(kiteframe::StoreError::Database(_))),
+        "unexpected recovery outcome: {recovered:?}"
+    );
+    blocker.rollback().await.unwrap();
+    assert_eq!(
+        fixture.dispatch_state(artifact.artifact_id).await,
+        "reserved"
+    );
+    database.drop().await;
+}
+
+#[tokio::test]
+async fn server_starts_on_a_database_with_a_receipt_stuck_behind_a_closed_session() {
+    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+
+    let Some(database) = IsolatedDatabase::create().await else {
+        eprintln!("SKIP server start on a stuck receipt: DATABASE_URL is not set");
+        return;
+    };
+    let fixture = ContextFixture::pending_on(&database.url).await;
+    let artifact = fixture
+        .store
+        .resolve_context(
+            &fixture.connector,
+            &fixture.request("server-start-stuck-receipt"),
+        )
+        .await
+        .unwrap();
+    fixture.close_session().await;
+
+    let mut server = tokio::process::Command::new(env!("CARGO_BIN_EXE_kiteframe-harness"))
+        .env("KITEFRAME_DATABASE_URL", &database.url)
+        .env("KITEFRAME_PRINCIPAL", fixture.owner.as_str())
+        .env("KITEFRAME_RESPONSES_BASE_URL", "http://127.0.0.1:9/v1")
+        .env("KITEFRAME_RESPONSES_API_KEY", "startup-recovery-test")
+        .env("KITEFRAME_RESPONSES_MODEL", "test-model")
+        .env("RUST_LOG", "warn")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdin = server.stdin.take().unwrap();
+    let mut stdout = BufReader::new(server.stdout.take().unwrap()).lines();
+    // A server that failed recovery has exited, and its closed stdin refuses this write.
+    let _ = stdin
+        .write_all(
+            b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{},\"clientInfo\":{\"name\":\"startup\",\"version\":\"1\"}}}\n",
+        )
+        .await;
+    let response = tokio::time::timeout(std::time::Duration::from_secs(30), stdout.next_line())
+        .await
+        .expect("the server answers or exits")
+        .unwrap()
+        .expect("the server survives startup recovery");
+    assert!(
+        response.contains("\"result\""),
+        "unexpected response: {response}"
+    );
+    assert_eq!(fixture.dispatch_state(artifact.artifact_id).await, "late");
+    drop(stdin);
+    tokio::time::timeout(std::time::Duration::from_secs(10), server.wait())
+        .await
+        .expect("the server exits when its client leaves")
+        .unwrap();
+    database.drop().await;
 }
 
 #[tokio::test]

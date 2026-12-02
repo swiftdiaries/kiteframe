@@ -60,7 +60,11 @@ pub(crate) struct EventRecoveryScenarioFacts {
 impl EventWaitFixture {
     async fn started_after_historical_event() -> Option<Self> {
         let database_url = std::env::var("DATABASE_URL").ok()?;
-        let store = Arc::new(PostgresStore::connect(&database_url).await.unwrap());
+        Some(Self::started_after_historical_event_on(&database_url).await)
+    }
+
+    async fn started_after_historical_event_on(database_url: &str) -> Self {
+        let store = Arc::new(PostgresStore::connect(database_url).await.unwrap());
         let owner = PrincipalId::new(format!("event-wait-owner-{}", Uuid::now_v7())).unwrap();
         let connector =
             PrincipalId::new(format!("event-wait-connector-{}", Uuid::now_v7())).unwrap();
@@ -175,9 +179,9 @@ impl EventWaitFixture {
             )
             .await
             .unwrap();
-        Some(Self {
+        Self {
             store,
-            database_url,
+            database_url: database_url.to_owned(),
             owner,
             connector,
             connector_id,
@@ -187,7 +191,73 @@ impl EventWaitFixture {
             agent,
             kernel,
             dispatcher,
-        })
+        }
+    }
+
+    async fn close_session(&self) {
+        self.store
+            .close_session_and_cancel_work(self.session_id.clone(), &self.owner)
+            .await
+            .unwrap();
+    }
+
+    fn delivery(&self, delivery_id: &str) -> ReceiveConnectorEvent {
+        event(
+            self.connector_id.clone(),
+            &self.event_type,
+            delivery_id,
+            "acme/widgets#142",
+        )
+    }
+
+    /// Stops after the match commits and before the kernel consumes it.
+    async fn reserve_without_resuming(&self, delivery_id: &str) {
+        self.dispatcher
+            .clone()
+            .with_test_fault(Arc::new(EventWaitDispatcherTestFault::new(
+                EventWaitDispatcherTestFaultPoint::AfterReservation,
+            )))
+            .receive(&self.connector, &self.delivery(delivery_id))
+            .await
+            .expect_err("the injected fault stops after the reservation");
+        assert_eq!(self.dispatch_state(delivery_id).await, "reserved");
+    }
+
+    async fn dispatch_state(&self, delivery_id: &str) -> String {
+        sqlx::query_scalar(
+            "SELECT state FROM semantic_event_dispatches \
+             WHERE connector_id = $1 AND provider_delivery_id = $2",
+        )
+        .bind(self.connector_id.as_str())
+        .bind(delivery_id)
+        .fetch_one(self.store.pool())
+        .await
+        .unwrap()
+    }
+
+    async fn task_revision(&self) -> u64 {
+        self.store
+            .get_agent_execution(self.session_id.clone(), self.task_id.clone())
+            .await
+            .unwrap()
+            .task_revision
+    }
+
+    /// State, revision, and late-audit key of the task's event-wait command.
+    async fn wait_command(&self) -> (String, i64, Option<String>) {
+        let row = sqlx::query(
+            "SELECT state, revision, completion_idempotency_key FROM agent_commands \
+             WHERE task_id = $1 AND command_kind = 'wait_for_event'",
+        )
+        .bind(self.task_id.as_uuid())
+        .fetch_one(self.store.pool())
+        .await
+        .unwrap();
+        (
+            row.get("state"),
+            row.get("revision"),
+            row.get("completion_idempotency_key"),
+        )
     }
 
     async fn restarted_dispatcher(&self) -> EventWaitDispatcher {
@@ -1462,6 +1532,255 @@ pub(crate) async fn scenario_cancellation_after_reservation_wins_without_task_ad
         0,
         "a recorded late audit is not replayed or converted to stale"
     );
+}
+
+#[allow(dead_code)]
+pub(crate) async fn scenario_session_closed_after_reservation_audits_the_event_late() {
+    let Some(fixture) = EventWaitFixture::started_after_historical_event().await else {
+        eprintln!("SKIP event_waits: DATABASE_URL is not set");
+        return;
+    };
+    let barrier = Arc::new(EventWaitDispatcherTestBarrier::new(
+        EventWaitDispatcherTestBarrierPoint::AfterReservation,
+    ));
+    let dispatching = fixture
+        .dispatcher
+        .clone()
+        .with_test_barrier(barrier.clone());
+    let connector = fixture.connector.clone();
+    let request = fixture.delivery("close-after-reservation");
+    let delivery = tokio::spawn(async move { dispatching.receive(&connector, &request).await });
+    barrier.wait_until_entered().await;
+    fixture.close_session().await;
+    let closed_revision = fixture.task_revision().await;
+    barrier.release();
+
+    assert!(matches!(
+        delivery.await.unwrap().unwrap(),
+        ConnectorEventReceipt::Accepted(receipt) if receipt.cursor == 2
+    ));
+    let (state, revision, audit) = fixture.wait_command().await;
+    assert_eq!(state, "cancelled");
+    assert!(audit.is_some(), "the late event is audited once");
+    assert_eq!(fixture.task_revision().await, closed_revision);
+    let restarted = fixture.restarted_dispatcher().await;
+    assert_eq!(fixture.recover(&restarted, 8).await.resumed, 0);
+    assert_eq!(fixture.wait_command().await, (state, revision, audit));
+}
+
+#[allow(dead_code)]
+pub(crate) async fn scenario_recovery_audits_a_match_stuck_behind_a_closed_session() {
+    let _guard = recovery_test_guard().lock().await;
+    let Some(fixture) = EventWaitFixture::started_after_historical_event().await else {
+        eprintln!("SKIP event_waits: DATABASE_URL is not set");
+        return;
+    };
+    fixture
+        .reserve_without_resuming("stuck-behind-closed-session")
+        .await;
+    fixture.close_session().await;
+    let closed_revision = fixture.task_revision().await;
+
+    let restarted = fixture.restarted_dispatcher().await;
+    assert_eq!(fixture.recover(&restarted, 8).await.resumed, 0);
+
+    let audited = fixture.wait_command().await;
+    assert_eq!(audited.0, "cancelled");
+    assert!(audited.2.is_some(), "the late event is audited once");
+    assert_eq!(fixture.task_revision().await, closed_revision);
+    assert_eq!(fixture.recover(&restarted, 8).await.resumed, 0);
+    assert_eq!(fixture.wait_command().await, audited);
+}
+
+#[allow(dead_code)]
+pub(crate) async fn scenario_session_closed_after_the_claim_audits_the_event_late() {
+    let Some(fixture) = EventWaitFixture::started_after_historical_event().await else {
+        eprintln!("SKIP event_waits: DATABASE_URL is not set");
+        return;
+    };
+    let dispatcher = EventWaitDispatcher::new(Arc::new(AgentKernel::with_test_runtime(
+        fixture.store.clone(),
+        Arc::new(SessionClosingRuntime {
+            inner: EventWaitRuntime {
+                event_type: fixture.event_type.clone(),
+            },
+            store: fixture.store.clone(),
+            session_id: fixture.session_id.clone(),
+            owner: fixture.owner.clone(),
+        }),
+        Arc::new(TaskOwnerAuthorizer::new(fixture.store.clone())),
+    )));
+
+    assert!(matches!(
+        dispatcher
+            .receive(&fixture.connector, &fixture.delivery("close-after-claim"))
+            .await
+            .unwrap(),
+        ConnectorEventReceipt::Accepted(receipt) if receipt.cursor == 2
+    ));
+
+    let (state, _, audit) = fixture.wait_command().await;
+    assert_eq!(state, "cancelled");
+    assert!(audit.is_some(), "the late event is audited once");
+}
+
+#[allow(dead_code)]
+pub(crate) async fn scenario_startup_recovery_passes_bad_event_rows_and_reaches_later_good_rows() {
+    let Some(database) = IsolatedDatabase::create().await else {
+        eprintln!("SKIP event_waits: DATABASE_URL is not set");
+        return;
+    };
+    let mut unmatchable = Vec::new();
+    for delivery in ["first-unmatchable", "second-unmatchable"] {
+        let fixture = EventWaitFixture::started_after_historical_event_on(&database.url).await;
+        fixture
+            .store
+            .receive_connector_event(&fixture.connector, &fixture.delivery(delivery))
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE durable_event_waits SET correlation_paths = '[\"/absent\"]' \
+             WHERE task_id = $1",
+        )
+        .bind(fixture.task_id.as_uuid())
+        .execute(fixture.store.pool())
+        .await
+        .unwrap();
+        unmatchable.push((fixture, delivery));
+    }
+    let mut unreadable = Vec::new();
+    for delivery in ["first-unreadable", "second-unreadable"] {
+        let fixture = EventWaitFixture::started_after_historical_event_on(&database.url).await;
+        fixture.reserve_without_resuming(delivery).await;
+        sqlx::query("UPDATE agent_commands SET payload_digest = 'corrupt' WHERE task_id = $1")
+            .bind(fixture.task_id.as_uuid())
+            .execute(fixture.store.pool())
+            .await
+            .unwrap();
+        unreadable.push((fixture, delivery));
+    }
+    let good = EventWaitFixture::started_after_historical_event_on(&database.url).await;
+    good.store
+        .receive_connector_event(&good.connector, &good.delivery("good-row"))
+        .await
+        .unwrap();
+
+    for pass in 0..2 {
+        tokio::time::timeout(StdDuration::from_secs(30), good.dispatcher.recover(1))
+            .await
+            .expect("recovery terminates while rows keep failing")
+            .unwrap_or_else(|error| panic!("pass {pass} aborted: {error}"));
+        assert_eq!(good.task_revision().await, 2);
+        for (fixture, delivery) in &unmatchable {
+            assert_eq!(fixture.dispatch_state(delivery).await, "unreserved");
+        }
+        for (fixture, delivery) in &unreadable {
+            assert_eq!(fixture.dispatch_state(delivery).await, "reserved");
+        }
+    }
+    database.drop().await;
+}
+
+#[allow(dead_code)]
+pub(crate) async fn scenario_startup_event_recovery_reports_a_database_failure() {
+    let Some(database) = IsolatedDatabase::create().await else {
+        eprintln!("SKIP event_waits: DATABASE_URL is not set");
+        return;
+    };
+    let fixture = EventWaitFixture::started_after_historical_event_on(&database.url).await;
+    fixture
+        .reserve_without_resuming("behind-database-failure")
+        .await;
+    let mut blocker = fixture.store.pool().begin().await.unwrap();
+    sqlx::query("SELECT id FROM sessions WHERE id = $1 FOR UPDATE")
+        .bind(fixture.session_id.as_uuid())
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+    sqlx::query(&format!(
+        "ALTER DATABASE \"{}\" SET lock_timeout = '100ms'",
+        database.name
+    ))
+    .execute(fixture.store.pool())
+    .await
+    .unwrap();
+
+    let recovered = fixture.restarted_dispatcher().await.recover(1).await;
+
+    assert!(
+        matches!(recovered, Err(StoreError::Database(_))),
+        "unexpected recovery outcome: {recovered:?}"
+    );
+    blocker.rollback().await.unwrap();
+    database.drop().await;
+}
+
+/// Runs recovery over every row of a database, so it needs one of its own.
+#[allow(dead_code)]
+struct IsolatedDatabase {
+    name: String,
+    admin_url: String,
+    url: String,
+}
+
+#[allow(dead_code)]
+impl IsolatedDatabase {
+    async fn create() -> Option<Self> {
+        let mut admin = url::Url::parse(&std::env::var("DATABASE_URL").ok()?).unwrap();
+        admin.set_path("/postgres");
+        let name = format!("kiteframe_events_{}", Uuid::now_v7().simple());
+        let admin_url = admin.to_string();
+        let pool = sqlx::PgPool::connect(&admin_url).await.unwrap();
+        sqlx::query(&format!("CREATE DATABASE \"{name}\""))
+            .execute(&pool)
+            .await
+            .unwrap();
+        admin.set_path(&format!("/{name}"));
+        Some(Self {
+            name,
+            admin_url,
+            url: admin.to_string(),
+        })
+    }
+
+    async fn drop(self) {
+        let pool = sqlx::PgPool::connect(&self.admin_url).await.unwrap();
+        sqlx::query(&format!("DROP DATABASE \"{}\" WITH (FORCE)", self.name))
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+}
+
+/// Closes the session after the kernel has read a live task and before it
+/// commits that task's transition.
+#[allow(dead_code)]
+struct SessionClosingRuntime {
+    inner: EventWaitRuntime,
+    store: Arc<PostgresStore>,
+    session_id: kiteframe::SessionId,
+    owner: PrincipalId,
+}
+
+impl AgentRuntime for SessionClosingRuntime {
+    fn validate_agent(&self, definition: &CompiledDefinition) -> Result<(), AgentRuntimeError> {
+        self.inner.validate_agent(definition)
+    }
+
+    fn start(&self, input: RuntimeStart<'_>) -> Result<RuntimeTransition, AgentRuntimeError> {
+        self.inner.start(input)
+    }
+
+    fn handle(&self, input: RuntimeHandle<'_>) -> Result<RuntimeTransition, AgentRuntimeError> {
+        tokio::task::block_in_place(|| {
+            tokio::runtime::Handle::current().block_on(
+                self.store
+                    .close_session_and_cancel_work(self.session_id.clone(), &self.owner),
+            )
+        })
+        .unwrap();
+        self.inner.handle(input)
+    }
 }
 
 fn registration(connector_id: ConnectorId, event_type: &str) -> RegisterConnectorConfiguration {

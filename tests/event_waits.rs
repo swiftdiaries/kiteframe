@@ -76,3 +76,24 @@ event_recovery_scenario_test!(
     cancellation_after_reservation_wins_without_task_advancement_and_audits_late_event,
     scenario_cancellation_after_reservation_wins_without_task_advancement_and_audits_late_event
 );
+event_recovery_scenario_test!(
+    session_closed_after_reservation_audits_the_event_late,
+    scenario_session_closed_after_reservation_audits_the_event_late
+);
+event_recovery_scenario_test!(
+    recovery_audits_a_match_stuck_behind_a_closed_session,
+    scenario_recovery_audits_a_match_stuck_behind_a_closed_session
+);
+event_recovery_scenario_test!(
+    startup_recovery_passes_bad_event_rows_and_reaches_later_good_rows,
+    scenario_startup_recovery_passes_bad_event_rows_and_reaches_later_good_rows
+);
+event_recovery_scenario_test!(
+    startup_event_recovery_reports_a_database_failure,
+    scenario_startup_event_recovery_reports_a_database_failure
+);
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_closed_after_the_claim_audits_the_event_late() {
+    scenario_session_closed_after_the_claim_audits_the_event_late().await;
+}
