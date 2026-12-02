@@ -72,11 +72,9 @@ impl StartFixture {
         .unwrap();
         store.append_catalog_epoch(&catalog).await.unwrap();
         let evidence_type = format!("agent.start.context.{}.v1", Uuid::now_v7().simple());
-        let connector =
-            PrincipalId::new(format!("agent-start-context-{}", Uuid::now_v7())).unwrap();
         store
             .register_connector_configuration(
-                &connector,
+                &principal,
                 &RegisterConnectorConfiguration {
                     connector_id: ConnectorId::new(format!(
                         "agent-start-context-{}",

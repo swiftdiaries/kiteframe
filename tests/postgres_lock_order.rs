@@ -71,11 +71,9 @@ async fn child_run(application_name: &str) -> ChildRun {
     let principal =
         PrincipalId::new(format!("lock-test-{}", Uuid::now_v7())).expect("valid principal");
     let context_evidence_type = format!("lock.context.{}.v1", Uuid::now_v7().simple());
-    let context_connector =
-        PrincipalId::new(format!("lock-context-{}", Uuid::now_v7())).expect("valid connector");
     store
         .register_connector_configuration(
-            &context_connector,
+            &principal,
             &RegisterConnectorConfiguration {
                 connector_id: ConnectorId::new(format!("lock-context-{}", Uuid::now_v7().simple()))
                     .expect("valid connector id"),
