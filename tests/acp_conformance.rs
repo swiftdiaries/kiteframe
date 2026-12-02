@@ -1579,6 +1579,16 @@ mod v2 {
     }
 
     #[test]
+    fn disabled_v2_rejects_extensions_before_decoding_them() {
+        for method in ["_kiteframe/task/submit", "_kiteframe/unknown"] {
+            assert!(matches!(
+                V2Adapter::new(false).decode_extension(method, json!({"malformed": true})),
+                Err(ProtocolError::V2Disabled)
+            ));
+        }
+    }
+
+    #[test]
     fn v2_golden_messages_are_runtime_gated_and_use_v2_sdk_types() {
         let fixture = fixture();
         let initialize = message_params(fixture.initialize, "initialize");
