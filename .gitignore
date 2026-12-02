@@ -5,3 +5,9 @@ __pycache__/
 *.py[cod]
 .env
 target/
+
+.delta
+
+
+.ruff_cache
+.pytest_cache
