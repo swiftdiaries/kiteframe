@@ -1,4 +1,5 @@
 mod application;
+mod extension;
 pub mod transport;
 mod types;
 pub mod v1;
