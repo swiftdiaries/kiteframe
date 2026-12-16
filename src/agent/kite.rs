@@ -1285,6 +1285,7 @@ fn accepted_input(task: &AcceptedUserTask) -> Value {
             "repository": repository,
             "pull_request": number,
         }),
+        TaskTarget::AgentInput { input } => input.clone(),
     }
 }
 

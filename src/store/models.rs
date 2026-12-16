@@ -541,6 +541,12 @@ pub enum StoreError {
     AgentRuntimeUnavailable,
     #[error("an agent declared without `->` cannot run through task/submit or agent/start")]
     PersistentAgentUnsupported,
+    #[error("an agent declared with `->` cannot run through assignment/start")]
+    ScriptedAgentUnsupported,
+    #[error("goal condition `{0}` has no current context route for this input")]
+    ConditionRouteMissing(String),
+    #[error("goal condition `{0}` has more than one current context route for this input")]
+    ConditionRouteAmbiguous(String),
     #[error("agent transition is invalid: {0}")]
     AgentTransitionInvalid(String),
     #[error("user task revision conflict")]

@@ -496,7 +496,7 @@ pub(crate) fn validate_completion(
     Ok(())
 }
 
-fn matches_type(value: &Value, ty: &CompiledType) -> bool {
+pub(crate) fn matches_type(value: &Value, ty: &CompiledType) -> bool {
     match ty {
         CompiledType::String => value.is_string(),
         CompiledType::Integer => value.as_i64().is_some() || value.as_u64().is_some(),

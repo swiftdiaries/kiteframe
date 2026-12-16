@@ -5,14 +5,14 @@ use thiserror::Error;
 
 use crate::dsl::DefinitionKind;
 use crate::{
-    AcceptedSemanticEvent, AgentExecutionView, AgentTaskEvent, AnswerQuestion, CancelRun,
-    CancelUserTask, ConnectorEventReceipt, ContextPluginUnavailable, ContextPluginWait,
+    AcceptedSemanticEvent, AgentExecutionView, AgentTaskEvent, AnswerQuestion, AssignmentView,
+    CancelRun, CancelUserTask, ConnectorEventReceipt, ContextPluginUnavailable, ContextPluginWait,
     IdempotencyKey, McpServerConfig, PauseUserTask, PermissionChoice, PermissionRequestId,
     PolicyRevision, PrincipalId, PublishedDefinition, ReceiveConnectorEvent,
     RegisterConnectorConfiguration, RegisteredConnectorConfiguration, RejectedSemanticEvent,
     ResolveContext, ResolvePermission, ResolvedContextArtifact, ResumeUserTask, RetryRecovery,
-    RunEvent, RunId, RunView, SessionId, SessionPolicy, SessionView, StartAgent, StartRun,
-    SubmitUserTask, UserTaskId,
+    RunEvent, RunId, RunView, SessionId, SessionPolicy, SessionView, StartAgent, StartAssignment,
+    StartRun, SubmitUserTask, UserTaskId,
 };
 
 pub const AGENT_RUNTIME_UNAVAILABLE: &str = "agent_runtime_unavailable";
@@ -96,6 +96,12 @@ pub struct GetUserTask {
 
 #[derive(Clone, Debug)]
 pub struct GetAgentExecution {
+    pub session_id: SessionId,
+    pub task_id: UserTaskId,
+}
+
+#[derive(Clone, Debug)]
+pub struct GetAssignment {
     pub session_id: SessionId,
     pub task_id: UserTaskId,
 }
@@ -191,6 +197,8 @@ pub enum ApplicationCommand {
     ResumeTask(ResumeUserTask),
     CancelTask(CancelUserTask),
     ReplayAgentEvents(AgentEventCursor),
+    StartAssignment(StartAssignment),
+    GetAssignment(GetAssignment),
     Start(StartRun),
     Get(GetRun),
     Answer(AnswerQuestion),
@@ -214,6 +222,7 @@ pub enum ApplicationResult {
     Task(crate::AcceptedUserTask),
     AgentExecution(AgentExecutionView),
     AgentEvents(Vec<AgentTaskEvent>),
+    Assignment(AssignmentView),
     Run(RunView),
     PolicyUpdated { revision: PolicyRevision },
     Events(Vec<RunEvent>),
@@ -381,6 +390,18 @@ impl From<crate::StoreError> for ProtocolError {
                 code: "persistent_agent_unsupported",
                 message: "agents declared without `->` do not run through this method".to_owned(),
             },
+            crate::StoreError::ScriptedAgentUnsupported => Self::StableApplication {
+                code: "persistent_agent_required",
+                message: "assignment/start runs only agents declared without `->`".to_owned(),
+            },
+            error @ crate::StoreError::ConditionRouteMissing(_) => Self::StableApplication {
+                code: "condition_route_missing",
+                message: error.to_string(),
+            },
+            error @ crate::StoreError::ConditionRouteAmbiguous(_) => Self::StableApplication {
+                code: "condition_route_ambiguous",
+                message: error.to_string(),
+            },
             crate::StoreError::AgentTransitionInvalid(_)
             | crate::StoreError::RuntimeStateInvalid(_) => Self::StableApplication {
                 code: "agent_transition_invalid",
@@ -450,6 +471,8 @@ pub(crate) fn command_session(command: &ApplicationCommand) -> Option<&SessionId
         ApplicationCommand::ResumeTask(request) => Some(&request.session_id),
         ApplicationCommand::CancelTask(request) => Some(&request.session_id),
         ApplicationCommand::ReplayAgentEvents(request) => Some(&request.session_id),
+        ApplicationCommand::StartAssignment(request) => Some(&request.session_id),
+        ApplicationCommand::GetAssignment(request) => Some(&request.session_id),
         ApplicationCommand::NewSession(_)
         | ApplicationCommand::ListSessions
         | ApplicationCommand::Publish(_)
@@ -510,6 +533,24 @@ fn encode_application_result_with_kind(
             "createdAt": task.created_at.to_string(),
         }),
         ApplicationResult::AgentExecution(execution) => encode_agent_execution(execution),
+        ApplicationResult::Assignment(assignment) => json!({
+            "execution": encode_agent_execution(assignment.execution),
+            "phase": assignment.phase,
+            "generation": assignment.generation,
+            "nextWakeAt": assignment.next_wake_at.to_string(),
+            "deadlineAt": assignment.deadline_at.to_string(),
+            "conditions": assignment.conditions.into_iter().map(|condition| json!({
+                "condition": condition.condition,
+                "evidenceType": condition.evidence_type,
+                "lastObservation": condition.last_observation.map(|observation| json!({
+                    "id": observation.id,
+                    "generation": observation.generation,
+                    "verdict": observation.verdict,
+                    "facts": observation.facts,
+                    "observedAt": observation.observed_at.to_string(),
+                })),
+            })).collect::<Vec<_>>(),
+        }),
         ApplicationResult::AgentEvents(events) => json!({
             "events": events.into_iter().map(|event| json!({
                 "sequence": event.sequence,

@@ -8,8 +8,8 @@ use crate::{
 };
 
 use super::{
-    AgentEventCursor, ApplicationCommand, EventCursor, GetAgentExecution, GetRun, GetUserTask,
-    ProtocolError, PublishDefinition, UpdateSessionPolicy, decode_connector_event,
+    AgentEventCursor, ApplicationCommand, EventCursor, GetAgentExecution, GetAssignment, GetRun,
+    GetUserTask, ProtocolError, PublishDefinition, UpdateSessionPolicy, decode_connector_event,
     decode_connector_registration, decode_context_plugin_unavailable, decode_context_resolution,
 };
 
@@ -32,6 +32,8 @@ pub(super) fn decode_extension(
         "_kiteframe/task/resume" => decode(params).map(ApplicationCommand::ResumeTask),
         "_kiteframe/task/cancel" => decode(params).map(ApplicationCommand::CancelTask),
         "_kiteframe/task/events" => decode(params).map(AgentEventCursorDto::into_command),
+        "_kiteframe/assignment/start" => decode(params).map(ApplicationCommand::StartAssignment),
+        "_kiteframe/assignment/get" => decode(params).map(GetAssignmentDto::into_command),
         "_kiteframe/run/start" => decode(params).map(StartDto::into_command),
         "_kiteframe/run/get" => decode(params).map(GetDto::into_command),
         "_kiteframe/run/answer" => decode(params).map(AnswerDto::into_command),
@@ -65,6 +67,24 @@ struct GetAgentExecutionDto {
 impl GetAgentExecutionDto {
     fn into_command(self) -> ApplicationCommand {
         ApplicationCommand::GetAgentExecution(GetAgentExecution {
+            session_id: self.session_id,
+            task_id: self.task_id,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct GetAssignmentDto {
+    session_id: SessionId,
+    task_id: UserTaskId,
+    #[serde(default, rename = "_meta")]
+    _meta: Meta,
+}
+
+impl GetAssignmentDto {
+    fn into_command(self) -> ApplicationCommand {
+        ApplicationCommand::GetAssignment(GetAssignment {
             session_id: self.session_id,
             task_id: self.task_id,
         })

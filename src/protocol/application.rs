@@ -3,8 +3,8 @@ use std::sync::Arc;
 use sqlx::Row;
 
 use crate::{
-    AgentKernel, ContextResultDispatcher, CreateSession, Engine, EventWaitDispatcher, McpManager,
-    McpServerConfig, PostgresStore, SessionId, TaskOwnerAuthorizer,
+    AgentKernel, ContextResultDispatcher, Controller, CreateSession, Engine, EventWaitDispatcher,
+    McpManager, McpServerConfig, PostgresStore, SessionId, TaskOwnerAuthorizer,
 };
 
 use super::{
@@ -16,6 +16,7 @@ pub struct Application {
     store: Arc<PostgresStore>,
     engine: Arc<Engine>,
     agent_kernel: Arc<AgentKernel>,
+    controller: Arc<Controller>,
     mcp: Option<Arc<McpManager>>,
     session_retention: time::Duration,
     definition_limits: crate::dsl::Limits,
@@ -25,11 +26,13 @@ impl Application {
     #[must_use]
     pub fn new(store: Arc<PostgresStore>, engine: Arc<Engine>) -> Self {
         let authorizer = Arc::new(TaskOwnerAuthorizer::new(store.clone()));
-        let agent_kernel = Arc::new(AgentKernel::new(store.clone(), authorizer));
+        let agent_kernel = Arc::new(AgentKernel::new(store.clone(), authorizer.clone()));
+        let controller = Arc::new(Controller::new(store.clone(), authorizer));
         Self {
             store,
             engine,
             agent_kernel,
+            controller,
             mcp: None,
             session_retention: time::Duration::days(30),
             definition_limits: crate::dsl::Limits::default(),
@@ -51,6 +54,12 @@ impl Application {
     #[must_use]
     pub fn with_agent_kernel(mut self, agent_kernel: Arc<AgentKernel>) -> Self {
         self.agent_kernel = agent_kernel;
+        self
+    }
+
+    #[must_use]
+    pub fn with_controller(mut self, controller: Arc<Controller>) -> Self {
+        self.controller = controller;
         self
     }
 
@@ -288,6 +297,22 @@ impl Application {
                 .await
                 .map(ApplicationResult::AgentExecution)
                 .map_err(ProtocolError::from),
+            ApplicationCommand::StartAssignment(request) => self
+                .controller
+                .start(&context.connection_principal, request)
+                .await
+                .map(ApplicationResult::Assignment)
+                .map_err(ProtocolError::from_task_store),
+            ApplicationCommand::GetAssignment(request) => self
+                .controller
+                .get(
+                    &context.connection_principal,
+                    request.session_id,
+                    request.task_id,
+                )
+                .await
+                .map(ApplicationResult::Assignment)
+                .map_err(ProtocolError::from_task_store),
             ApplicationCommand::ReplayAgentEvents(cursor) => {
                 let mut after = u64::try_from(cursor.after).map_err(|_| {
                     ProtocolError::InvalidPayload(
