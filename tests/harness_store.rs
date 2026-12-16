@@ -103,7 +103,22 @@ impl HarnessStoreFixture {
             eprintln!("SKIP harness_store: DATABASE_URL is not set");
             return None;
         };
-        let store = Arc::new(PostgresStore::connect(&database_url).await.unwrap());
+        Some(Self::connect(&database_url).await)
+    }
+
+    /// Recovery scans read every invocation in the database, so a test that
+    /// asserts what a scan returns must not share its database with other tests.
+    async fn isolated() -> Option<(Self, IsolatedMigrationDatabase)> {
+        let Some(database) = IsolatedMigrationDatabase::new().await else {
+            eprintln!("SKIP harness_store: DATABASE_URL is not set");
+            return None;
+        };
+        let fixture = Self::connect(&database.database_url).await;
+        Some((fixture, database))
+    }
+
+    async fn connect(database_url: &str) -> Self {
+        let store = Arc::new(PostgresStore::connect(database_url).await.unwrap());
         let principal = PrincipalId::new(format!("harness-store-{}", Uuid::now_v7())).unwrap();
         let task_principal = principal.as_str().to_owned();
         let session = store
@@ -200,7 +215,7 @@ impl HarnessStoreFixture {
             })
             .await
             .unwrap();
-        Some(Self {
+        Self {
             store,
             pool,
             session_id: session.id,
@@ -209,7 +224,7 @@ impl HarnessStoreFixture {
             transition_id,
             profile_id,
             profile_digest,
-        })
+        }
     }
 
     async fn prepare_with(
@@ -350,26 +365,6 @@ impl HarnessStoreFixture {
                 },
             ))
             .await
-    }
-
-    async fn exclude_other_invocations(
-        &self,
-        keep: &[HarnessInvocationId],
-    ) -> Vec<HarnessInvocationId> {
-        let keep = keep
-            .iter()
-            .map(HarnessInvocationId::as_uuid)
-            .collect::<Vec<_>>();
-        sqlx::query_scalar::<_, Uuid>(
-            "SELECT invocation_id FROM harness_invocations WHERE NOT (invocation_id = ANY($1))",
-        )
-        .bind(keep)
-        .fetch_all(&self.pool)
-        .await
-        .unwrap()
-        .into_iter()
-        .map(HarnessInvocationId::new)
-        .collect()
     }
 }
 
@@ -1217,7 +1212,7 @@ async fn terminal_prepare_replay_discards_a_fresh_candidate_and_returns_the_stor
 
 #[tokio::test]
 async fn accepted_process_death_is_classified_without_preempting_command_authority() {
-    let Some(fixture) = HarnessStoreFixture::new().await else {
+    let Some((fixture, database)) = HarnessStoreFixture::isolated().await else {
         return;
     };
     let invocation = fixture.prepare("sha256:payload-a").await.unwrap();
@@ -1231,14 +1226,7 @@ async fn accepted_process_death_is_classified_without_preempting_command_authori
         .mark_harness_prompt_accepted(&invocation.invocation_id, 0)
         .await
         .unwrap();
-    let excluded = fixture
-        .exclude_other_invocations(std::slice::from_ref(&invocation.invocation_id))
-        .await;
-    let recovered = fixture
-        .store
-        .recover_harness_invocations_excluding(16, &excluded)
-        .await
-        .unwrap();
+    let recovered = fixture.store.recover_harness_invocations(16).await.unwrap();
     let recovered = recovered
         .into_iter()
         .find(|view| view.invocation_id == invocation.invocation_id)
@@ -1247,11 +1235,12 @@ async fn accepted_process_death_is_classified_without_preempting_command_authori
     assert!(!recovered.terminal);
     assert_eq!(recovered.terminal_request_digest, None);
     assert_eq!(recovered.terminal_payload, None);
+    database.drop().await;
 }
 
 #[tokio::test]
 async fn recovery_limit_is_total_and_exclusion_makes_bounded_scans_progress() {
-    let Some(fixture) = HarnessStoreFixture::new().await else {
+    let Some((fixture, database)) = HarnessStoreFixture::isolated().await else {
         return;
     };
     let retryable_id = HarnessInvocationId::new(Uuid::now_v7());
@@ -1276,20 +1265,12 @@ async fn recovery_limit_is_total_and_exclusion_makes_bounded_scans_progress() {
         .await
         .unwrap();
 
-    let others = fixture
-        .exclude_other_invocations(&[retryable_id.clone(), accepted_id.clone()])
-        .await;
-    let first = fixture
-        .store
-        .recover_harness_invocations_excluding(1, &others)
-        .await
-        .unwrap();
+    let first = fixture.store.recover_harness_invocations(1).await.unwrap();
     assert_eq!(first.len(), 1, "limit is a total row bound");
     assert_eq!(first[0].invocation_id, accepted_id);
     assert_eq!(first[0].state, HarnessInvocationState::Accepted);
 
-    let mut after_first = others.clone();
-    after_first.push(accepted_id.clone());
+    let after_first = vec![accepted_id.clone()];
     let second = fixture
         .store
         .recover_harness_invocations_excluding(1, &after_first)
@@ -1307,6 +1288,7 @@ async fn recovery_limit_is_total_and_exclusion_makes_bounded_scans_progress() {
         .await
         .unwrap();
     assert!(drained.is_empty());
+    database.drop().await;
 }
 
 #[tokio::test]
@@ -1473,7 +1455,7 @@ async fn completed_journal_requires_the_completed_command_cas_winner() {
 
 #[tokio::test]
 async fn recovery_settles_cancelled_command_rows_instead_of_reselecting_them_as_retryable() {
-    let Some(fixture) = HarnessStoreFixture::new().await else {
+    let Some((fixture, database)) = HarnessStoreFixture::isolated().await else {
         return;
     };
     let invocation = fixture
@@ -1488,14 +1470,7 @@ async fn recovery_settles_cancelled_command_rows_instead_of_reselecting_them_as_
     .await
     .unwrap();
 
-    let excluded = fixture
-        .exclude_other_invocations(std::slice::from_ref(&invocation.invocation_id))
-        .await;
-    let recovered = fixture
-        .store
-        .recover_harness_invocations_excluding(1, &excluded)
-        .await
-        .unwrap();
+    let recovered = fixture.store.recover_harness_invocations(1).await.unwrap();
     assert_eq!(recovered.len(), 1);
     assert_eq!(recovered[0].invocation_id, invocation.invocation_id);
     assert_eq!(recovered[0].state, HarnessInvocationState::Cancelled);
@@ -1503,11 +1478,12 @@ async fn recovery_settles_cancelled_command_rows_instead_of_reselecting_them_as_
         recovered[0].terminal_payload,
         Some(json!({"type":"cancelled"}))
     );
+    database.drop().await;
 }
 
 #[tokio::test]
 async fn two_command_recovery_uses_single_command_transactions_without_deadlock() {
-    let Some(fixture) = HarnessStoreFixture::new().await else {
+    let Some((fixture, database)) = HarnessStoreFixture::isolated().await else {
         return;
     };
     let first = fixture.prepare("sha256:first-lock-order").await.unwrap();
@@ -1533,16 +1509,9 @@ async fn two_command_recovery_uses_single_command_transactions_without_deadlock(
 
     let store_a = fixture.store.clone();
     let store_b = fixture.store.clone();
-    let first_id = first.invocation_id.clone();
-    let second_id = second.invocation_id.clone();
-    let others = fixture
-        .exclude_other_invocations(&[first_id.clone(), second_id.clone()])
-        .await;
+    let exclude_second = [second.invocation_id.clone()];
+    let exclude_first = [first.invocation_id.clone()];
     let (a, b) = tokio::time::timeout(std::time::Duration::from_secs(5), async move {
-        let mut exclude_second = others.clone();
-        exclude_second.push(second_id);
-        let mut exclude_first = others;
-        exclude_first.push(first_id);
         tokio::join!(
             store_a.recover_harness_invocations_excluding(1, &exclude_second),
             store_b.recover_harness_invocations_excluding(1, &exclude_first),
@@ -1552,11 +1521,12 @@ async fn two_command_recovery_uses_single_command_transactions_without_deadlock(
     .expect("two-command recovery must not deadlock");
     assert_eq!(a.unwrap().len(), 1);
     assert_eq!(b.unwrap().len(), 1);
+    database.drop().await;
 }
 
 #[tokio::test]
 async fn stale_recovery_batch_refresh_converges_a_cancelled_sibling_before_counting() {
-    let Some(fixture) = HarnessStoreFixture::new().await else {
+    let Some((fixture, database)) = HarnessStoreFixture::isolated().await else {
         return;
     };
     let accepted = fixture.prepare("sha256:accepted-sibling").await.unwrap();
@@ -1579,17 +1549,7 @@ async fn stale_recovery_batch_refresh_converges_a_cancelled_sibling_before_count
         )
         .await
         .unwrap();
-    let excluded = fixture
-        .exclude_other_invocations(&[
-            accepted.invocation_id.clone(),
-            sibling.invocation_id.clone(),
-        ])
-        .await;
-    let selected = fixture
-        .store
-        .recover_harness_invocations_excluding(2, &excluded)
-        .await
-        .unwrap();
+    let selected = fixture.store.recover_harness_invocations(2).await.unwrap();
     assert_eq!(selected.len(), 2);
 
     sqlx::query(
@@ -1608,6 +1568,7 @@ async fn stale_recovery_batch_refresh_converges_a_cancelled_sibling_before_count
         .unwrap();
     assert_eq!(refreshed.state, HarnessInvocationState::Cancelled);
     assert!(refreshed.terminal);
+    database.drop().await;
 }
 
 #[tokio::test]
