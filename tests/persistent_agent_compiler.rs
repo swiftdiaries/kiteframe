@@ -191,6 +191,26 @@ fn goal_rules_fail_at_publish() {
 }
 
 #[test]
+fn evidence_types_that_start_would_refuse_fail_at_publish() {
+    let body = "  wake every 15m\n  limits { elapsed: 7d }";
+    let goal = |evidence_type: &str| agent(&format!("merged: \"{evidence_type}\""), body);
+    let sized = |length: usize| format!("github.{}.v1", "a".repeat(length - "github..v1".len()));
+
+    assert_eq!(
+        first_code(&goal("github.required-checks.v1")),
+        "invalid_evidence_type"
+    );
+    assert_eq!(first_code(&goal(&sized(129))), "invalid_evidence_type");
+    assert_eq!(
+        compile_agent(&goal(&sized(128)), &Limits::default())
+            .unwrap()
+            .goal["merged"]
+            .evidence_type,
+        sized(128)
+    );
+}
+
+#[test]
 fn wake_rules_fail_at_publish() {
     assert_eq!(
         first_code(&with_body("  limits { elapsed: 7d }")),
