@@ -4,12 +4,15 @@ use serde::Serialize;
 
 use crate::{ToolCatalogSnapshot, canonical_sha256};
 
+mod persistent_agent;
+
 use super::{
-    ArgumentAst, CallAst, CompiledCall, CompiledCallBinding, CompiledContextDeclaration,
-    CompiledDefinition, CompiledOutcome, CompiledStatement, CompiledTask, CompiledToolBinding,
-    CompiledType, CompiledValue, CompiledWaitDeclaration, CompletionContract, ContextMode,
-    ContextModeAst, DefinitionAst, DefinitionKind, Diagnostic, FieldAst, Limits, ModelRole,
-    ModelRoleAst, SourceFile, Span, StatementAst, TaskAst, TypeAst, ValueRefAst, parse_report,
+    AgentAst, ArgumentAst, CallAst, CompiledAgent, CompiledCall, CompiledCallBinding,
+    CompiledContextDeclaration, CompiledDefinition, CompiledOutcome, CompiledStatement,
+    CompiledTask, CompiledToolBinding, CompiledType, CompiledValue, CompiledWaitDeclaration,
+    CompletionContract, ContextMode, ContextModeAst, DefinitionAst, DefinitionKind, Diagnostic,
+    FieldAst, Limits, ModelRole, ModelRoleAst, SourceFile, Span, StatementAst, TaskAst, TypeAst,
+    ValueRefAst, WorkflowAst, parse_report,
 };
 
 const COMPILER_RESERVED_NAMES: &[&str] = &["complete_task", "outcome"];
@@ -61,11 +64,47 @@ pub fn compile(
     compile_report(source, catalog, ceilings).map(|value| value.definition)
 }
 
+/// Compiles a workflow or an agent written with `->`. An agent without `->` is refused here;
+/// use [`compile_source`] for it.
 pub fn compile_report(
     source: &str,
     catalog: &ToolCatalogSnapshot,
     ceilings: &Limits,
 ) -> Result<Compilation, Vec<Diagnostic>> {
+    match compile_source(source, catalog, ceilings)? {
+        CompiledSource::Definition(compilation) => Ok(*compilation),
+        CompiledSource::Agent(_) => Err(vec![Diagnostic::error(
+            "persistent_agent_form",
+            "an agent without `->` compiles to CompiledAgent through compile_source",
+            Span {
+                start: 0,
+                end: source.len(),
+            },
+        )]),
+    }
+}
+
+/// The result of compiling one source file, whichever form it declares.
+#[derive(Clone, Debug)]
+pub enum CompiledSource {
+    Definition(Box<Compilation>),
+    Agent(CompiledAgent),
+}
+
+impl CompiledSource {
+    pub const fn definition_kind(&self) -> DefinitionKind {
+        match self {
+            Self::Definition(compilation) => compilation.definition.definition_kind,
+            Self::Agent(_) => DefinitionKind::Agent,
+        }
+    }
+}
+
+pub fn compile_source(
+    source: &str,
+    catalog: &ToolCatalogSnapshot,
+    ceilings: &Limits,
+) -> Result<CompiledSource, Vec<Diagnostic>> {
     let parsed = parse_report(
         source,
         super::ParseLimits {
@@ -76,15 +115,25 @@ pub fn compile_report(
             max_diagnostics: MAX_DIAGNOSTICS,
         },
     )?;
+    let view = match &parsed.source.definition {
+        DefinitionAst::Workflow(workflow) => DefinitionView::workflow(workflow),
+        DefinitionAst::Agent(agent) => DefinitionView::agent(agent),
+        DefinitionAst::PersistentAgent(agent) => {
+            return persistent_agent::compile(source, &parsed.source, agent, ceilings)
+                .map(CompiledSource::Agent);
+        }
+    };
     Compiler::new(
         source,
         &parsed.source,
+        view,
         catalog,
         ceilings,
         parsed.diagnostics,
         MAX_DIAGNOSTICS,
     )
     .compile()
+    .map(|compilation| CompiledSource::Definition(Box::new(compilation)))
 }
 
 struct DefinitionView<'a> {
@@ -120,49 +169,56 @@ struct Compiler<'a> {
     all_tool_bindings: BTreeMap<String, CompiledToolBinding>,
 }
 
+impl<'a> DefinitionView<'a> {
+    fn workflow(workflow: &'a WorkflowAst) -> Self {
+        Self {
+            kind: DefinitionKind::Workflow,
+            dsl_version: 1,
+            name: &workflow.name,
+            inputs: &workflow.inputs,
+            result: &workflow.result,
+            entry: &workflow.entry,
+            limits: &workflow.limits,
+            events: Vec::new(),
+            context: None,
+            wait: None,
+            tasks: &workflow.tasks,
+            span: workflow.span,
+        }
+    }
+
+    fn agent(agent: &'a AgentAst) -> Self {
+        Self {
+            kind: DefinitionKind::Agent,
+            dsl_version: 2,
+            name: &agent.name,
+            inputs: &agent.inputs,
+            result: &agent.result,
+            entry: &agent.entry,
+            limits: &agent.limits,
+            events: agent
+                .events
+                .iter()
+                .map(|event| event.event_type.as_str())
+                .collect(),
+            context: agent.context.as_deref(),
+            wait: agent.wait.as_deref(),
+            tasks: &agent.tasks,
+            span: agent.span,
+        }
+    }
+}
+
 impl<'a> Compiler<'a> {
     fn new(
         source: &'a str,
         ast: &'a SourceFile,
+        view: DefinitionView<'a>,
         catalog: &'a ToolCatalogSnapshot,
         ceilings: &'a Limits,
         diagnostics: Vec<Diagnostic>,
         max_diagnostics: usize,
     ) -> Self {
-        let view = match &ast.definition {
-            DefinitionAst::Workflow(workflow) => DefinitionView {
-                kind: DefinitionKind::Workflow,
-                dsl_version: 1,
-                name: &workflow.name,
-                inputs: &workflow.inputs,
-                result: &workflow.result,
-                entry: &workflow.entry,
-                limits: &workflow.limits,
-                events: Vec::new(),
-                context: None,
-                wait: None,
-                tasks: &workflow.tasks,
-                span: workflow.span,
-            },
-            DefinitionAst::Agent(agent) => DefinitionView {
-                kind: DefinitionKind::Agent,
-                dsl_version: 2,
-                name: &agent.name,
-                inputs: &agent.inputs,
-                result: &agent.result,
-                entry: &agent.entry,
-                limits: &agent.limits,
-                events: agent
-                    .events
-                    .iter()
-                    .map(|event| event.event_type.as_str())
-                    .collect(),
-                context: agent.context.as_deref(),
-                wait: agent.wait.as_deref(),
-                tasks: &agent.tasks,
-                span: agent.span,
-            },
-        };
         Self {
             source,
             ast,

@@ -13,6 +13,7 @@ pub struct SourceFile {
 pub enum DefinitionAst {
     Workflow(WorkflowAst),
     Agent(AgentAst),
+    PersistentAgent(PersistentAgentAst),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -51,6 +52,30 @@ pub struct AgentAst {
     pub wait: Option<Box<WaitDeclarationAst>>,
     pub limits: BTreeMap<String, u64>,
     pub tasks: Vec<TaskAst>,
+    pub span: Span,
+}
+
+/// An agent declared without `->`: a goal, a timer wake and an elapsed limit.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PersistentAgentAst {
+    pub name: String,
+    pub inputs: Vec<FieldAst>,
+    pub goal: Vec<GoalConditionAst>,
+    pub wake_every: DurationAst,
+    pub elapsed: DurationAst,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct GoalConditionAst {
+    pub name: String,
+    pub evidence_type: String,
+    pub span: Span,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DurationAst {
+    pub seconds: u64,
     pub span: Span,
 }
 

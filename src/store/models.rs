@@ -539,6 +539,8 @@ pub enum StoreError {
     InvalidUserTask(String),
     #[error("agent definitions cannot start through the workflow runner")]
     AgentRuntimeUnavailable,
+    #[error("an agent declared without `->` cannot run through task/submit or agent/start")]
+    PersistentAgentUnsupported,
     #[error("agent transition is invalid: {0}")]
     AgentTransitionInvalid(String),
     #[error("user task revision conflict")]

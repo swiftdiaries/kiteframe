@@ -377,6 +377,10 @@ impl From<crate::StoreError> for ProtocolError {
                 message: "agent definitions require durable goal lifecycle and runtime authority"
                     .to_owned(),
             },
+            crate::StoreError::PersistentAgentUnsupported => Self::StableApplication {
+                code: "persistent_agent_unsupported",
+                message: "agents declared without `->` do not run through this method".to_owned(),
+            },
             crate::StoreError::AgentTransitionInvalid(_)
             | crate::StoreError::RuntimeStateInvalid(_) => Self::StableApplication {
                 code: "agent_transition_invalid",

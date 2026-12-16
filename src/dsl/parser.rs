@@ -4,6 +4,8 @@ use super::ast::*;
 use super::lexer::{Token, TokenKind, lex};
 use super::{Diagnostic, Span};
 
+mod persistent_agent;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ParseLimits {
     pub max_source_bytes: usize,
@@ -109,7 +111,7 @@ impl Parser {
                 }
             } else if self.keyword("agent") {
                 let declaration_span = self.previous_span();
-                let item = self.agent();
+                let item = self.agent_definition();
                 if saw_definition {
                     self.error(
                         "definition_count",
@@ -117,7 +119,7 @@ impl Parser {
                         declaration_span,
                     );
                 } else {
-                    definition = item.map(DefinitionAst::Agent);
+                    definition = item;
                     saw_definition = true;
                 }
             } else if self.keyword("task") {
@@ -167,6 +169,16 @@ impl Parser {
                     );
                 }
                 DefinitionAst::Agent(agent)
+            }
+            DefinitionAst::PersistentAgent(agent) => {
+                if let Some(task) = workflow_tasks.first() {
+                    self.error(
+                        "old_form_declaration",
+                        "an agent without `->` does not declare tasks",
+                        task.span,
+                    );
+                }
+                DefinitionAst::PersistentAgent(agent)
             }
         };
         Some(SourceFile {
@@ -308,10 +320,19 @@ impl Parser {
         })
     }
 
-    fn agent(&mut self) -> Option<AgentAst> {
+    fn agent_definition(&mut self) -> Option<DefinitionAst> {
         let start = self.previous_span().start;
         let name = self.identifier()?;
         let inputs = self.fields_in_parens()?;
+        if self.at_lbrace() {
+            self.persistent_agent(start, name, inputs)
+                .map(DefinitionAst::PersistentAgent)
+        } else {
+            self.agent(start, name, inputs).map(DefinitionAst::Agent)
+        }
+    }
+
+    fn agent(&mut self, start: usize, name: String, inputs: Vec<FieldAst>) -> Option<AgentAst> {
         self.expect_arrow();
         let result = self.ty(0)?;
         self.expect_lbrace();

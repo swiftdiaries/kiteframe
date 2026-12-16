@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
-use kiteframe::dsl::{CompiledDefinition, Limits, compile};
+use kiteframe::dsl::{CompiledDefinition, CompiledSource, Limits, compile, compile_source};
 use kiteframe::{
     AcceptedUserTask, AgentExecutionView, AgentKernel, AgentLifecycleAction,
     AgentLifecycleAuthorizer, AgentPolicyDecision, AgentRuntime, AgentRuntimeError, AgentSelector,
@@ -15,7 +15,7 @@ use kiteframe::{
     RuntimeCeilings, RuntimeCommandKey, RuntimeDisposition, RuntimeStart, RuntimeStateSnapshot,
     RuntimeTransition, SessionView, StartAgent, StoreError, StoreLimits, SubmitUserTask,
     SuccessCriterion, TaskLifecycle, TaskOwnerAuthorizer, TaskPreferences, TaskTarget,
-    ToolCatalogSnapshot,
+    ToolCatalogSnapshot, UserTaskId,
 };
 use serde_json::json;
 use sqlx::PgPool;
@@ -881,6 +881,97 @@ async fn built_in_runtime_atomically_starts_the_frozen_agent_payload() {
     assert_eq!(fixture.count("agent_runtime_snapshots").await, 1);
     assert_eq!(fixture.count("agent_transitions").await, 1);
     assert_eq!(fixture.count("agent_commands").await, 1);
+}
+
+#[tokio::test]
+async fn agent_start_refuses_a_version_three_agent_and_stores_nothing() {
+    let Some(fixture) = StartFixture::accepted_version_one().await else {
+        return;
+    };
+    let source = std::fs::read_to_string("examples/watch_pr.kite")
+        .unwrap()
+        .replace("watch_pr", &format!("watch_pr_{}", Uuid::now_v7().simple()));
+    let Ok(CompiledSource::Agent(agent)) =
+        compile_source(&source, &fixture.catalog, &Limits::default())
+    else {
+        panic!("example compiles as a version-3 agent");
+    };
+    let published = fixture.store.publish_agent(&agent).await.unwrap();
+    // task/submit refuses version 3, so write the task rows a later assignment start would own.
+    let task_id = UserTaskId::new(Uuid::now_v7());
+    let request_digest = SubmitUserTask {
+        session_id: fixture.session.id.clone(),
+        agent: AgentSelector {
+            name: published.name.clone(),
+            version: Some(published.version),
+        },
+        target: fixture.accepted.target.clone(),
+        preferences: fixture.accepted.preferences.clone(),
+        goal: fixture.accepted.goal.clone(),
+        idempotency_key: IdempotencyKey::new("version-three-task").unwrap(),
+    }
+    .request_digest()
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO user_tasks \
+         (id, session_id, principal, definition_id, submission_idempotency_key, \
+          request_digest, target, preferences) \
+         SELECT $1, session_id, principal, $2, 'version-three-task', $3, target, preferences \
+         FROM user_tasks WHERE id = $4",
+    )
+    .bind(task_id.as_uuid())
+    .bind(published.id)
+    .bind(&request_digest)
+    .bind(fixture.accepted.id.as_uuid())
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO goal_contracts \
+         (id, task_id, contract_version, objective, success_criteria, constraints, \
+          blocked_when, contract_digest) \
+         SELECT $1, $2, contract_version, objective, success_criteria, constraints, \
+                blocked_when, contract_digest \
+         FROM goal_contracts WHERE task_id = $3",
+    )
+    .bind(Uuid::now_v7())
+    .bind(task_id.as_uuid())
+    .bind(fixture.accepted.id.as_uuid())
+    .execute(&fixture.pool)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO goal_states (task_id, phase, revision) VALUES ($1, 'active', 0)")
+        .bind(task_id.as_uuid())
+        .execute(&fixture.pool)
+        .await
+        .unwrap();
+
+    let request = StartAgent {
+        task_id: task_id.clone(),
+        ..fixture.start_request("version-three-start")
+    };
+    assert!(matches!(
+        fixture
+            .kernel
+            .start_agent(&fixture.principal, request)
+            .await,
+        Err(StoreError::PersistentAgentUnsupported)
+    ));
+    assert!(fixture.runtime.validated_hashes().is_empty());
+    for table in [
+        "agent_runtime_snapshots",
+        "agent_transitions",
+        "agent_commands",
+        "agent_task_events",
+    ] {
+        let count: i64 =
+            sqlx::query_scalar(&format!("SELECT COUNT(*) FROM {table} WHERE task_id = $1"))
+                .bind(task_id.as_uuid())
+                .fetch_one(&fixture.pool)
+                .await
+                .unwrap();
+        assert_eq!(count, 0, "{table}");
+    }
 }
 
 fn compiled_agent(

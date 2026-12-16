@@ -1,0 +1,9 @@
+agent watch_pr(repository: string, pull_request: integer) {
+  goal {
+    reviews: "github.unresolved_reviews.v1"
+    checks:  "github.required_checks.v1"
+    merged:  "github.pull_request_state.v1"
+  }
+  wake every 15m
+  limits { elapsed: 7d }
+}

@@ -3,7 +3,7 @@ use sqlx::{Postgres, Row, Transaction, postgres::PgRow};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::agent::principal_resumed_event_id;
-use crate::dsl::{CompiledDefinition, CompiledToolBinding, DefinitionKind};
+use crate::dsl::{CompiledAgent, CompiledDefinition, CompiledToolBinding, DefinitionKind};
 use crate::{
     AgentCommandId, AgentExecutionView, AgentStartCommit, BlockGoal, CancelUserTask,
     CatalogEpochId, CatalogTool, ClaimAgentCommand, CompleteAgentCommand, CompleteGoal, EvidenceId,
@@ -3639,11 +3639,25 @@ pub(super) fn agent_execution_from_row(
     })
 }
 
+/// `task/submit` and `agent/start` run only version-2 agents, never an agent without `->`.
+pub(super) fn require_scripted_agent(dsl_version: &Value) -> Result<(), StoreError> {
+    match dsl_version.as_u64() {
+        Some(2) => Ok(()),
+        Some(version) if version == u64::from(CompiledAgent::DSL_VERSION) => {
+            Err(StoreError::PersistentAgentUnsupported)
+        }
+        _ => Err(StoreError::InvalidData(
+            "stored agent definition is malformed".to_owned(),
+        )),
+    }
+}
+
 pub(super) fn definition_from_agent_row(row: &PgRow) -> Result<CompiledDefinition, StoreError> {
     if definition_kind(&row.get::<String, _>("definition_kind"))? != DefinitionKind::Agent {
         return Err(StoreError::AgentDefinitionRequired);
     }
     let compiled_value: Value = row.get("compiled_definition");
+    require_scripted_agent(compiled_value.get("dsl_version").unwrap_or(&Value::Null))?;
     let tool_bindings = compiled_tool_bindings(&compiled_value)?;
     let mut definition: CompiledDefinition = serde_json::from_value(compiled_value)
         .map_err(|error| StoreError::InvalidData(error.to_string()))?;
@@ -4189,5 +4203,31 @@ mod reconciliation_tests {
             Err(StoreError::AgentTransitionInvalid(message))
                 if message.contains("consumed source wait")
         ));
+    }
+}
+
+#[cfg(test)]
+mod scripted_agent_gate_tests {
+    use serde_json::json;
+
+    use super::require_scripted_agent;
+    use crate::StoreError;
+
+    #[test]
+    fn only_version_two_runs_through_the_scripted_path() {
+        assert!(require_scripted_agent(&json!(2)).is_ok());
+        assert!(matches!(
+            require_scripted_agent(&json!(3)),
+            Err(StoreError::PersistentAgentUnsupported)
+        ));
+        for malformed in [json!(1), json!(4), json!("3"), json!(null)] {
+            assert!(
+                matches!(
+                    require_scripted_agent(&malformed),
+                    Err(StoreError::InvalidData(_))
+                ),
+                "{malformed}"
+            );
+        }
     }
 }
