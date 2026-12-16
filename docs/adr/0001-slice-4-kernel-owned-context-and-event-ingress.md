@@ -2,7 +2,10 @@
 
 ## Status
 
-Accepted for Slice 4.
+Accepted for Slice 4. [ADR 0003](0003-controller-performs-approved-actions.md)
+amends the deferral of connector actions, and
+[ADR 0005](0005-connectors-judge-conditions-controller-completes-goals.md)
+amends the deferral of connector authority over goals.
 
 ## Decision
 
