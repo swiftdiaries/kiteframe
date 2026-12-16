@@ -153,10 +153,13 @@ build against the completed boundary without depending on these future seams.
 
 Configure `DATABASE_URL` in the ignored worktree-local `.env`, install the
 locked client dependencies, and run the complete checks from the repository
-root:
+root. Some tests start the harness binary, so the build also needs
+`KITEFRAME_SOURCE_REVISION` (see [Local stdio](#local-stdio)). A test build
+from uncommitted changes still uses `HEAD`; never ship that binary.
 
 ```console
 set -a; source .env; set +a
+export KITEFRAME_SOURCE_REVISION="$(git rev-parse HEAD)"
 cargo fmt --all -- --check
 cargo clippy --all-targets --all-features -- -D warnings
 cargo test --all-features
