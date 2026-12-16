@@ -686,6 +686,63 @@ impl PostgresStore {
         })
     }
 
+    /// Loads a command's context, finding its session and task from the command.
+    /// A missing command or task is `Database(RowNotFound)`; one that disappears
+    /// before the load is `UserTaskNotFound` or `RevisionConflict`.
+    pub(crate) async fn load_agent_command_context_by_id(
+        &self,
+        command_id: AgentCommandId,
+    ) -> Result<AgentCommandContext, StoreError> {
+        let (session_id, task_id): (uuid::Uuid, uuid::Uuid) = sqlx::query_as(
+            "SELECT tasks.session_id, commands.task_id FROM agent_commands commands \
+             JOIN user_tasks tasks ON tasks.id = commands.task_id \
+             WHERE commands.id = $1",
+        )
+        .bind(command_id.as_uuid())
+        .fetch_one(self.pool())
+        .await?;
+        self.load_agent_command_context(
+            SessionId::new(session_id),
+            UserTaskId::new(task_id),
+            command_id,
+        )
+        .await
+    }
+
+    /// Loads a command's context, finding its session from the task.
+    /// A missing task is `Database(RowNotFound)`; a command outside the task is
+    /// `RevisionConflict`.
+    pub(crate) async fn load_agent_command_context_in_task(
+        &self,
+        task_id: UserTaskId,
+        command_id: AgentCommandId,
+    ) -> Result<AgentCommandContext, StoreError> {
+        let session_id = sqlx::query_scalar("SELECT session_id FROM user_tasks WHERE id = $1")
+            .bind(task_id.as_uuid())
+            .fetch_one(self.pool())
+            .await?;
+        self.load_agent_command_context(SessionId::new(session_id), task_id, command_id)
+            .await
+    }
+
+    /// Reports whether a command is cancelled. A missing command is
+    /// `Database(RowNotFound)`.
+    pub(crate) async fn agent_command_is_cancelled(
+        &self,
+        command_id: &AgentCommandId,
+    ) -> Result<bool, StoreError> {
+        let state: String = sqlx::query_scalar("SELECT state FROM agent_commands WHERE id = $1")
+            .bind(command_id.as_uuid())
+            .fetch_one(self.pool())
+            .await?;
+        // The column's CHECK constraint admits only known states; should one slip
+        // through, it reads as not cancelled rather than failing the poll.
+        Ok(matches!(
+            agent_command_state(&state),
+            Ok(AgentCommandState::Cancelled)
+        ))
+    }
+
     pub async fn replay_agent_command_completion(
         &self,
         principal: &PrincipalId,

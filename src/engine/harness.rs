@@ -22,7 +22,7 @@ use crate::{
     ContextArtifactContentLoader, ContextBundle, ContextBundleRequest, ContextTruncation,
     DenyContextArtifactContentLoader, EvidenceId, FailAgentCommand, GoalPhase, IdempotencyKey,
     KernelCommandPayload, MAX_CONTEXT_BUNDLE_INPUT_BYTES, OperationalStatus, PrincipalId,
-    RuntimeEvent, SessionId, StoreError, TaskLifecycle,
+    RuntimeEvent, StoreError, TaskLifecycle,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -375,7 +375,11 @@ impl AgentCommandDispatcher {
                     .is_some()
             {
                 report.terminal += 1;
-                let context = self.recovered_command_context(&invocation).await?;
+                let context = self
+                    .kernel
+                    .store()
+                    .load_agent_command_context_by_id(invocation.command_id.clone())
+                    .await?;
                 self.settle_pre_accept_exhausted(&context.execution, &context.command, &invocation)
                     .await?;
                 self.recovery_seen
@@ -390,7 +394,11 @@ impl AgentCommandDispatcher {
                 }
                 HarnessInvocationState::Accepted | HarnessInvocationState::OutcomeUnknown => {
                     report.outcome_unknown += 1;
-                    let context = self.recovered_command_context(&invocation).await?;
+                    let context = self
+                        .kernel
+                        .store()
+                        .load_agent_command_context_by_id(invocation.command_id.clone())
+                        .await?;
                     self.settle_outcome_unknown(
                         &context.execution,
                         &context.command,
@@ -403,7 +411,11 @@ impl AgentCommandDispatcher {
                 | HarnessInvocationState::Cancelled
                 | HarnessInvocationState::Failed => {
                     report.terminal += 1;
-                    let context = self.recovered_command_context(&invocation).await?;
+                    let context = self
+                        .kernel
+                        .store()
+                        .load_agent_command_context_by_id(invocation.command_id.clone())
+                        .await?;
                     if context.command.state == AgentCommandState::Claimed {
                         self.settle_harness_terminal(
                             &context.execution,
@@ -421,28 +433,6 @@ impl AgentCommandDispatcher {
                 .insert(invocation.invocation_id);
         }
         Ok(report)
-    }
-
-    async fn recovered_command_context(
-        &self,
-        invocation: &HarnessInvocationView,
-    ) -> Result<crate::AgentCommandContext, StoreError> {
-        let (session_id, task_id): (uuid::Uuid, uuid::Uuid) = sqlx::query_as(
-            "SELECT tasks.session_id, commands.task_id FROM agent_commands commands \
-             JOIN user_tasks tasks ON tasks.id = commands.task_id \
-             WHERE commands.id = $1",
-        )
-        .bind(invocation.command_id.as_uuid())
-        .fetch_one(self.kernel.store().pool())
-        .await?;
-        self.kernel
-            .store()
-            .load_agent_command_context(
-                SessionId::new(session_id),
-                crate::UserTaskId::new(task_id),
-                invocation.command_id.clone(),
-            )
-            .await
     }
 
     pub async fn tick_agent_commands(&self, limit: i64) -> Result<usize, HarnessDispatcherError> {
@@ -481,17 +471,10 @@ impl AgentCommandDispatcher {
     ) -> Result<usize, HarnessDispatcherError> {
         let mut processed = 0;
         for listed in listed {
-            let session_id = SessionId::new(
-                sqlx::query_scalar("SELECT session_id FROM user_tasks WHERE id = $1")
-                    .bind(listed.task_id.as_uuid())
-                    .fetch_one(self.kernel.store().pool())
-                    .await
-                    .map_err(StoreError::from)?,
-            );
             let context = self
                 .kernel
                 .store()
-                .load_agent_command_context(session_id, listed.task_id.clone(), listed.id.clone())
+                .load_agent_command_context_in_task(listed.task_id.clone(), listed.id.clone())
                 .await?;
             if context.execution.lifecycle != TaskLifecycle::Running
                 || context.execution.goal_phase != GoalPhase::Active
@@ -780,11 +763,11 @@ impl AgentCommandDispatcher {
                     }
                     #[cfg(feature = "test-support")]
                     self.fail_test_fault(HarnessDispatcherTestFaultPoint::WorkspaceLoad)?;
-                    let workspace: String =
-                        sqlx::query_scalar("SELECT working_directory FROM sessions WHERE id = $1")
-                            .bind(execution.task.session_id.as_uuid())
-                            .fetch_one(self.kernel.store().pool())
-                            .await?;
+                    let workspace = self
+                        .kernel
+                        .store()
+                        .session_working_directory(&execution.task.session_id)
+                        .await?;
                     let request = HarnessInvocationRequest {
                         invocation_id: prepared.invocation_id.clone(),
                         command_id: claimed.id.clone(),
@@ -1347,11 +1330,10 @@ impl AgentCommandDispatcher {
     ) -> Result<bool, StoreError> {
         #[cfg(feature = "test-support")]
         self.fail_test_fault(HarnessDispatcherTestFaultPoint::CancellationPoll)?;
-        let state: String = sqlx::query_scalar("SELECT state FROM agent_commands WHERE id = $1")
-            .bind(command_id.as_uuid())
-            .fetch_one(self.kernel.store().pool())
-            .await?;
-        Ok(state == "cancelled")
+        self.kernel
+            .store()
+            .agent_command_is_cancelled(command_id)
+            .await
     }
 
     async fn settle_late_terminal_after_cancel(
