@@ -187,10 +187,12 @@ impl Parser {
             self.expect_colon();
             let type_span = self.current_span();
             let evidence_type = self.string()?;
-            if !crate::ingress::valid_semantic_name(&evidence_type) {
+            if !crate::ingress::valid_semantic_name(&evidence_type)
+                || !crate::goal::evidence_type(&evidence_type)
+            {
                 self.error(
                     "invalid_evidence_type",
-                    "goal condition type must be a lowercase dotted semantic name ending in .v<positive integer>",
+                    "goal condition type must be dotted parts of lowercase letters, digits and underscores, each starting with a letter, ending in .v<positive integer>, at most 128 bytes",
                     type_span,
                 );
             }

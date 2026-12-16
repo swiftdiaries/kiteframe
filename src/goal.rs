@@ -130,7 +130,7 @@ fn criterion_id(value: &str) -> bool {
     value.len() <= 64 && lower_segment(value)
 }
 
-fn evidence_type(value: &str) -> bool {
+pub(crate) fn evidence_type(value: &str) -> bool {
     value.len() <= 128 && value.split('.').count() >= 2 && value.split('.').all(lower_segment)
 }
 
