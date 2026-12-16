@@ -201,8 +201,8 @@ impl Application {
         match command {
             ApplicationCommand::Publish(request) => {
                 let catalog = self.store.current_catalog(session_id.clone()).await?;
-                let compilation =
-                    crate::dsl::compile_report(&request.source, &catalog, &self.definition_limits)
+                let compiled =
+                    crate::dsl::compile_source(&request.source, &catalog, &self.definition_limits)
                         .map_err(|errors| {
                             ProtocolError::Application(
                                 errors
@@ -214,13 +214,21 @@ impl Application {
                         })?;
                 if request
                     .expected_kind
-                    .is_some_and(|expected| expected != compilation.definition.definition_kind)
+                    .is_some_and(|expected| expected != compiled.definition_kind())
                 {
                     return Err(ProtocolError::StableApplication {
                         code: "definition_kind_mismatch",
                         message: "published definition kind did not match the method".to_owned(),
                     });
                 }
+                let compilation = match compiled {
+                    crate::dsl::CompiledSource::Definition(compilation) => *compilation,
+                    crate::dsl::CompiledSource::Agent(agent) => {
+                        return Ok(ApplicationResult::Published(
+                            self.store.publish_agent(&agent).await?,
+                        ));
+                    }
+                };
                 for diagnostic in &compilation.diagnostics {
                     if diagnostic.code == "deprecated_workflow" {
                         tracing::warn!(

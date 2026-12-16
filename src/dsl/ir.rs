@@ -262,5 +262,29 @@ pub struct CompiledDefinition {
     pub tool_bindings: Vec<CompiledToolBinding>,
 }
 
+/// An agent declared without `->`. Stored with definition kind `agent` and `dsl_version` 3.
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompiledAgent {
+    pub dsl_version: u8,
+    pub name: String,
+    pub source: String,
+    pub definition_hash: String,
+    pub inputs: BTreeMap<String, CompiledType>,
+    pub goal: BTreeMap<String, GoalCondition>,
+    pub wake_every_seconds: u64,
+    pub elapsed_seconds: u64,
+}
+
+impl CompiledAgent {
+    pub const DSL_VERSION: u8 = 3;
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GoalCondition {
+    pub evidence_type: String,
+}
+
 #[deprecated(note = "use CompiledDefinition")]
 pub type CompiledWorkflow = CompiledDefinition;

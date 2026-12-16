@@ -1,7 +1,7 @@
 use serde_json::{Value, json};
 use sqlx::{PgPool, Row, postgres::PgPoolOptions};
 
-use crate::dsl::{CompiledDefinition, DefinitionKind};
+use crate::dsl::{CompiledAgent, CompiledDefinition, DefinitionKind};
 use crate::{
     CatalogEpochId, CatalogTool, GoalContract, PolicyRevision, PrincipalId, SessionId,
     SubmitUserTask, TaskPreferences, TaskTarget, ToolCatalogSnapshot, UserTaskId, canonical_sha256,
@@ -2166,34 +2166,66 @@ impl PostgresStore {
         self.verify_bindings(session, workflow).await?;
         let compiled =
             serde_json::to_value(workflow).map_err(|e| StoreError::InvalidData(e.to_string()))?;
-        let bindings = bindings_json(workflow);
+        self.insert_definition(NewDefinition {
+            kind: workflow.definition_kind,
+            name: &workflow.name,
+            definition_hash: &workflow.definition_hash,
+            source,
+            compiled,
+            bindings: bindings_json(workflow),
+        })
+        .await
+    }
+
+    /// Publishes an agent declared without `->`. It binds no catalog tools.
+    pub async fn publish_agent(
+        &self,
+        agent: &CompiledAgent,
+    ) -> Result<PublishedDefinition, StoreError> {
+        let compiled =
+            serde_json::to_value(agent).map_err(|e| StoreError::InvalidData(e.to_string()))?;
+        self.insert_definition(NewDefinition {
+            kind: DefinitionKind::Agent,
+            name: &agent.name,
+            definition_hash: &agent.definition_hash,
+            source: &agent.source,
+            compiled,
+            bindings: json!([]),
+        })
+        .await
+    }
+
+    async fn insert_definition(
+        &self,
+        definition: NewDefinition<'_>,
+    ) -> Result<PublishedDefinition, StoreError> {
         let mut tx = self.pool.begin().await?;
-        if let Some(row) = sqlx::query("SELECT id, definition_kind, name, version, definition_hash FROM workflow_definitions WHERE definition_hash = $1").bind(&workflow.definition_hash).fetch_optional(&mut *tx).await? {
+        if let Some(row) = sqlx::query("SELECT id, definition_kind, name, version, definition_hash FROM workflow_definitions WHERE definition_hash = $1").bind(definition.definition_hash).fetch_optional(&mut *tx).await? {
             return definition_from_row(&row);
         }
         sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
-            .bind(&workflow.name)
+            .bind(definition.name)
             .execute(&mut *tx)
             .await?;
-        if let Some(row) = sqlx::query("SELECT id, definition_kind, name, version, definition_hash FROM workflow_definitions WHERE definition_hash = $1").bind(&workflow.definition_hash).fetch_optional(&mut *tx).await? {
+        if let Some(row) = sqlx::query("SELECT id, definition_kind, name, version, definition_hash FROM workflow_definitions WHERE definition_hash = $1").bind(definition.definition_hash).fetch_optional(&mut *tx).await? {
             return definition_from_row(&row);
         }
         let version: i32 = sqlx::query(
             "SELECT COALESCE(MAX(version), 0) + 1 AS version FROM workflow_definitions WHERE name = $1",
         )
-        .bind(&workflow.name)
+        .bind(definition.name)
         .fetch_one(&mut *tx)
         .await?
         .get("version");
         let id = uuid::Uuid::now_v7();
-        sqlx::query("INSERT INTO workflow_definitions (id, definition_kind, name, version, definition_hash, source, compiled_definition, tool_bindings) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)").bind(id).bind(definition_kind_name(workflow.definition_kind)).bind(&workflow.name).bind(version).bind(&workflow.definition_hash).bind(source).bind(compiled).bind(bindings).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO workflow_definitions (id, definition_kind, name, version, definition_hash, source, compiled_definition, tool_bindings) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)").bind(id).bind(definition_kind_name(definition.kind)).bind(definition.name).bind(version).bind(definition.definition_hash).bind(definition.source).bind(definition.compiled).bind(definition.bindings).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(PublishedDefinition {
             id,
-            kind: workflow.definition_kind,
-            name: workflow.name.clone(),
+            kind: definition.kind,
+            name: definition.name.to_owned(),
             version: version as u32,
-            definition_hash: workflow.definition_hash.clone(),
+            definition_hash: definition.definition_hash.to_owned(),
         })
     }
 
@@ -2240,6 +2272,15 @@ impl PostgresStore {
     }
 }
 
+struct NewDefinition<'a> {
+    kind: DefinitionKind,
+    name: &'a str,
+    definition_hash: &'a str,
+    source: &'a str,
+    compiled: Value,
+    bindings: Value,
+}
+
 async fn resolve_agent_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     name: &str,
@@ -2247,7 +2288,8 @@ async fn resolve_agent_in_tx(
 ) -> Result<PublishedDefinition, StoreError> {
     let row = if let Some(version) = version {
         sqlx::query(
-            "SELECT id, definition_kind, name, version, definition_hash \
+            "SELECT id, definition_kind, name, version, definition_hash, \
+                    compiled_definition -> 'dsl_version' AS dsl_version \
              FROM workflow_definitions \
              WHERE name = $1 AND version = $2 AND definition_kind = 'agent'",
         )
@@ -2257,7 +2299,8 @@ async fn resolve_agent_in_tx(
         .await?
     } else {
         sqlx::query(
-            "SELECT id, definition_kind, name, version, definition_hash \
+            "SELECT id, definition_kind, name, version, definition_hash, \
+                    compiled_definition -> 'dsl_version' AS dsl_version \
              FROM workflow_definitions \
              WHERE name = $1 AND definition_kind = 'agent' \
              ORDER BY version DESC LIMIT 1",
@@ -2267,6 +2310,10 @@ async fn resolve_agent_in_tx(
         .await?
     };
     if let Some(row) = row {
+        super::agent::require_scripted_agent(
+            &row.get::<Option<Value>, _>("dsl_version")
+                .unwrap_or(Value::Null),
+        )?;
         return definition_from_row(&row);
     }
 

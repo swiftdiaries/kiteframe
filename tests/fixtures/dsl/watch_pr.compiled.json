@@ -1,0 +1,27 @@
+{
+  "dsl_version": 3,
+  "name": "watch_pr",
+  "source": "agent watch_pr(repository: string, pull_request: integer) {\n  goal {\n    reviews: \"github.unresolved_reviews.v1\"\n    checks:  \"github.required_checks.v1\"\n    merged:  \"github.pull_request_state.v1\"\n  }\n  wake every 15m\n  limits { elapsed: 7d }\n}\n",
+  "definition_hash": "9ed6dcd29e7e3056860ea73573143df8de6326ba050548de6ead4dbb03b339b3",
+  "inputs": {
+    "pull_request": {
+      "kind": "integer"
+    },
+    "repository": {
+      "kind": "string"
+    }
+  },
+  "goal": {
+    "checks": {
+      "evidence_type": "github.required_checks.v1"
+    },
+    "merged": {
+      "evidence_type": "github.pull_request_state.v1"
+    },
+    "reviews": {
+      "evidence_type": "github.unresolved_reviews.v1"
+    }
+  },
+  "wake_every_seconds": 900,
+  "elapsed_seconds": 604800
+}

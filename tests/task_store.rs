@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
-use kiteframe::dsl::{CompiledDefinition, DefinitionKind, Limits, compile};
+use kiteframe::dsl::{
+    CompiledDefinition, CompiledSource, DefinitionKind, Limits, compile, compile_source,
+};
 use kiteframe::{
     AgentSelector, CreateSession, GoalContract, HarnessRole, IdempotencyKey, PostgresStore,
     PrincipalId, PublishedDefinition, SessionId, SessionView, StoreError, SubmitUserTask,
@@ -431,6 +433,40 @@ async fn rejected_submissions_leave_no_partial_rows() {
     ));
     assert_eq!(task_count(&pool, &session.id).await, 0);
     assert_eq!(goal_count(&pool, &session.id).await, 0);
+}
+
+#[tokio::test]
+async fn submitting_a_version_three_agent_stores_no_row() {
+    let Some((store, pool, session, principal, _)) = setup_agent_store().await else {
+        return;
+    };
+    let source = std::fs::read_to_string("examples/watch_pr.kite")
+        .unwrap()
+        .replace("watch_pr", &format!("watch_pr_{}", Uuid::now_v7().simple()));
+    let catalog =
+        kiteframe::ToolCatalogSnapshot::new(SessionId::new(Uuid::nil()), Uuid::from_u128(7), [])
+            .unwrap();
+    let Ok(CompiledSource::Agent(agent)) = compile_source(&source, &catalog, &Limits::default())
+    else {
+        panic!("example compiles as a version-3 agent");
+    };
+    let published = store.publish_agent(&agent).await.unwrap();
+    assert_eq!(published.kind, DefinitionKind::Agent);
+
+    for version in [None, Some(published.version)] {
+        assert!(matches!(
+            store
+                .submit_user_task(
+                    &principal,
+                    submit_request(session.id.clone(), published.name.clone(), version),
+                )
+                .await,
+            Err(StoreError::PersistentAgentUnsupported),
+        ));
+    }
+    assert_eq!(task_count(&pool, &session.id).await, 0);
+    assert_eq!(goal_count(&pool, &session.id).await, 0);
+    assert_eq!(goal_state_count(&pool, &session.id).await, 0);
 }
 
 #[tokio::test]

@@ -227,3 +227,122 @@ async fn deprecated_workflow_warning_contains_metadata_but_not_source() {
     assert!(logs.contains("span_end"));
     assert!(!logs.contains(sentinel));
 }
+
+fn watch_source(name: &str, wake: &str) -> String {
+    std::fs::read_to_string("examples/watch_pr.kite")
+        .unwrap()
+        .replace("watch_pr", name)
+        .replace("15m", wake)
+}
+
+#[tokio::test]
+async fn publication_stores_a_version_three_agent_through_the_existing_path() {
+    let Some((application, bound_context, pool)) = application_fixture().await else {
+        eprintln!("skipping agent publication test: DATABASE_URL is not configured");
+        return;
+    };
+    let name = format!("watch_{}", Uuid::now_v7().simple());
+    let publish = |source: String, expected_kind| {
+        application.dispatch(
+            &bound_context,
+            ApplicationCommand::Publish(PublishDefinition {
+                expected_kind,
+                source,
+            }),
+        )
+    };
+    let Ok(ApplicationResult::Published(first)) =
+        publish(watch_source(&name, "15m"), Some(DefinitionKind::Agent)).await
+    else {
+        panic!("version-3 agent publishes");
+    };
+    let Ok(ApplicationResult::Published(replay)) = publish(watch_source(&name, "15m"), None).await
+    else {
+        panic!("identical source replays");
+    };
+    let Ok(ApplicationResult::Published(second)) = publish(watch_source(&name, "30m"), None).await
+    else {
+        panic!("changed source advances the version");
+    };
+    assert_eq!(first.kind, DefinitionKind::Agent);
+    assert_eq!((first.id, first.version), (replay.id, replay.version));
+    assert_eq!(second.version, first.version + 1);
+
+    let (kind, compiled, bindings): (String, serde_json::Value, serde_json::Value) =
+        sqlx::query_as(
+            "SELECT definition_kind, compiled_definition, tool_bindings \
+             FROM workflow_definitions WHERE id = $1",
+        )
+        .bind(first.id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(kind, "agent");
+    assert_eq!(compiled["dsl_version"], 3);
+    assert_eq!(compiled["wake_every_seconds"], 900);
+    assert_eq!(compiled["definition_hash"], first.definition_hash.as_str());
+    assert_eq!(bindings, serde_json::json!([]));
+
+    let mismatch = publish(
+        watch_source(&format!("{name}_x"), "15m"),
+        Some(DefinitionKind::Workflow),
+    )
+    .await
+    .expect_err("workflow method refuses an agent");
+    assert!(matches!(
+        mismatch,
+        ProtocolError::StableApplication {
+            code: "definition_kind_mismatch",
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
+async fn every_publish_rule_failure_stores_no_row() {
+    let Some((application, bound_context, pool)) = application_fixture().await else {
+        eprintln!("skipping agent publication test: DATABASE_URL is not configured");
+        return;
+    };
+    let name = format!("refused_{}", Uuid::now_v7().simple());
+    let valid = watch_source(&name, "15m");
+    for source in [
+        valid.replace(
+            "    merged:  \"github.pull_request_state.v1\"\n",
+            "    merged:  \"bad\"\n",
+        ),
+        valid.replace("15m", "30s"),
+        valid.replace("  limits { elapsed: 7d }\n", ""),
+        valid.replace(
+            "  wake every 15m\n",
+            "  wake every 15m\n  run coding \"\"\"x\"\"\"\n",
+        ),
+        valid.replace(
+            "  wake every 15m\n",
+            "  wake every 15m\n  events [\"x.y.v1\"]\n",
+        ),
+    ] {
+        assert!(
+            matches!(
+                application
+                    .dispatch(
+                        &bound_context,
+                        ApplicationCommand::Publish(PublishDefinition {
+                            expected_kind: None,
+                            source: source.clone(),
+                        }),
+                    )
+                    .await,
+                Err(ProtocolError::Application(_))
+            ),
+            "{source}"
+        );
+    }
+    let count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM workflow_definitions WHERE name = $1")
+            .bind(name)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(count, 0);
+}

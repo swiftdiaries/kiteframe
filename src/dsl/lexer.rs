@@ -18,6 +18,7 @@ pub(crate) enum TokenKind {
     Comma,
     Equals,
     Question,
+    Dot,
     Eof,
 }
 
@@ -132,6 +133,10 @@ impl Lexer<'_> {
                     '?' => {
                         self.offset += 1;
                         Some(TokenKind::Question)
+                    }
+                    '.' => {
+                        self.offset += 1;
+                        Some(TokenKind::Dot)
                     }
                     '"' => self.lex_quoted_string(start),
                     '-' if rest[1..]
