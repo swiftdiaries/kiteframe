@@ -8,7 +8,8 @@ execution remains behind the validated `AgentRuntime` boundary.
 
 ```text
 source              = { record-definition }, definition ;
-definition          = workflow-definition | agent-definition ;
+definition          = workflow-definition | agent-definition |
+                      persistent-agent-definition ;
 agent-definition    = "agent", identifier, fields, "->", type, "{",
                       entry, [ events ], [ limits ], task-definition,
                       { task-definition }, "}" ;
@@ -25,6 +26,7 @@ fork-statement      = "fork", "{", call-statement,
                       { call-statement }, "}", "join" ;
 context-mode        = "context", ( "isolated" | "kept" ) ;
 workflow-definition = (* existing grammar; deprecated *) ;
+persistent-agent-definition = (* see "Persistent agents" *) ;
 ```
 
 The existing productions used above retain their current meanings. The
@@ -106,6 +108,9 @@ commas. The `evidence` and `unlock` lists use commas between multiple values.
 
 ## Agent structure and validation
 
+This section covers agents declared with `->`. An agent declared without
+`->` follows the rules in [Persistent agents](#persistent-agents).
+
 Each source contains exactly one definition after any record definitions. An
 agent contains exactly one `entry`, optional single `events` and `limits`
 blocks, and one or more nested tasks. Agent tasks occur only inside the agent
@@ -152,10 +157,11 @@ BlockGoal {
 Diagnostics use stable snake-case codes and include a source span. A valid
 legacy workflow produces the bounded warning code `deprecated_workflow`.
 Both definition kinds retain their established versions: a workflow has
-`dsl_version = 1` and an agent has `dsl_version = 2`.
+`dsl_version = 1` and an agent with `->` has `dsl_version = 2`. A persistent
+agent has `dsl_version = 3`.
 Agents are immutable and publishable. Legacy `StartRun` still rejects agents
-with `agent_runtime_unavailable`; Slice 2 agent execution uses `StartAgent` and
-the separate validated runtime contract. Corrupt legacy IR containing either
+with `agent_runtime_unavailable`; Slice 2 execution of agents with `->` uses
+`StartAgent` and the separate validated runtime contract. Corrupt legacy IR containing either
 goal-authority statement fails closed rather than gaining workflow semantics.
 
 Goal-authority diagnostics are stable:
@@ -179,10 +185,10 @@ Warnings and errors consume the same configured diagnostic budget. Existing
 source-size, token, identifier, and type-nesting limits remain in force.
 
 Compiled definition identity includes definition kind, normalized agent
-metadata, exact source, and immutable tool descriptors. Compiled agents are
-available to authoring, compile-time tooling, immutable publication, and the
-separate `StartAgent` execution path; legacy workflows remain publishable and
-executable with unchanged bytes and runtime semantics.
+metadata, exact source, and immutable tool descriptors. Compiled agents with
+`->` are available to authoring, compile-time tooling, immutable publication,
+and the separate `StartAgent` execution path; legacy workflows remain
+publishable and executable with unchanged bytes and runtime semantics.
 
 The reviewed [babysit PR example](../../examples/babysit_pr.kite) remains an
 authoring/compiler/runtime fixture. The built-in runtime, revisioned durable
@@ -208,3 +214,217 @@ not a stable plugin protocol. Agent execution and control likewise use the
 private `_kiteframe/agent/start`, `_kiteframe/agent/get`,
 `_kiteframe/task/pause`, `_kiteframe/task/resume`,
 `_kiteframe/task/cancel`, and `_kiteframe/task/events` methods.
+
+## Persistent agents
+
+An agent declared without `->` is a persistent agent. It declares a goal, how
+often it wakes, and how long it may run. The
+[step 1 design](../persistent-agents-step-1-watch.md) explains how it is meant
+to run. This section describes what the compiler accepts today.
+
+```kite
+agent watch_pr(repository: string, pull_request: integer) {
+  goal {
+    reviews: "github.unresolved_reviews.v1"
+    checks:  "github.required_checks.v1"
+    merged:  "github.pull_request_state.v1"
+  }
+  wake every 15m
+  limits { elapsed: 7d }
+}
+```
+
+This is [examples/watch_pr.kite](../../examples/watch_pr.kite).
+
+### How the form is recognized
+
+The parser reads `agent`, the name and the inputs. If `{` comes next, the
+agent is persistent. If `->` comes next, it is an agent with a result type, as
+described above. Nothing else marks the form.
+
+| | Agent with `->` | Persistent agent |
+|---|---|---|
+| After the inputs | `-> type {` | `{` |
+| Body | `entry`, tasks, optional `events` and `limits` | `goal`, `wake every`, `limits { elapsed }` |
+| `type` declarations in the source | allowed | refused |
+| Compiles to | `CompiledDefinition` | `CompiledAgent` |
+| `dsl_version` | 2 | 3 |
+| Runs | through `_kiteframe/agent/start` | not yet; see [Running](#running) |
+
+Use `compile_source` to compile a persistent agent. `compile` and
+`compile_report` refuse it with `persistent_agent_form`, because they return
+`CompiledDefinition` only.
+
+The definition hash covers `dsl_version`, the definition kind and the exact
+source. Any change to the source, even whitespace, gives a new hash.
+
+### Grammar
+
+```text
+persistent-agent-definition = "agent", identifier, fields, "{",
+                              { persistent-declaration }, "}" ;
+persistent-declaration      = goal | wake | elapsed-limits ;
+goal                        = "goal", "{", { goal-condition, [ "," ] }, "}" ;
+goal-condition              = identifier, ":", string ;
+wake                        = "wake", "every", duration ;
+elapsed-limits              = "limits", "{", "elapsed", ":", duration,
+                              [ "," ], "}" ;
+duration                    = digits, unit ;  (* no space between them *)
+unit                        = "s" | "m" | "h" | "d" ;
+```
+
+The body needs exactly one `goal`, one `wake every` and one `limits` block,
+in any order. `fields` is the shared production above.
+
+### Inputs
+
+Inputs use the usual field syntax. Each input type is built from `string`,
+`integer`, `number` and `boolean`. A list `[T]` and an optional `T?` of those
+types are also allowed, and they nest, as in `[[string]]` or `[integer]?`.
+
+Record types are refused. An input of a named type fails with
+`unsupported_input_type`. A `type` declaration anywhere in the source fails
+with `unsupported_type_declaration`. A repeated input name fails with
+`duplicate_agent_input`. Input names follow the identifier rule. This form
+does not reserve `current_evidence` or the language words as input names.
+
+### `goal`
+
+`goal` holds 1 to 32 conditions. Each condition is a name, a colon and an
+evidence type in quotes. Commas between conditions are optional. The order is
+not kept: the compiled goal is sorted by name.
+
+A condition name follows the goal criterion id rule:
+`^[a-z][a-z0-9_]{0,63}$`. An uppercase letter fails with
+`invalid_goal_condition`. A `-` fails earlier, with `unexpected_character`,
+because `-` cannot appear in an identifier. Names are unique within a goal.
+
+An evidence type is a dotted name such as `github.required_checks.v1`:
+
+- It has at least one part before the version part.
+- Each of those parts starts with a lowercase letter and continues with
+  lowercase letters, digits or `_`. A `-` is not allowed.
+- The last part is `v` and a positive whole number with no leading zero,
+  such as `v1` or `v12`.
+- The whole name is at most 128 bytes.
+
+The compiler does not check that any connector supplies the type.
+
+### `wake every`
+
+`wake every` sets how often the agent wakes. A duration is a whole number with
+a unit directly after it: `s`, `m`, `h` or `d`. `15m` and `90s` are valid.
+`15 m`, `1.5h` and `15ms` are not. The value must be from 1m to 24h,
+inclusive.
+
+### `limits { elapsed }`
+
+`limits` holds one key, `elapsed`, and it is required. It sets how long the
+agent may run before it ends. It uses the same duration syntax as
+`wake every`. The value must be from 1m to 365d, inclusive.
+
+A deployment can lower the maximum through the compiler's
+`Limits::elapsed_seconds` ceiling. The maximum is then that ceiling, in
+seconds. `_kiteframe/definition/publish` sets no lower ceiling today, so 365d
+applies there.
+
+The compiler does not compare `wake every` with `elapsed`. An agent that
+wakes every hour with a 30-minute limit compiles.
+
+### Declarations not yet supported
+
+Some declarations belong to later steps. They fail at publish rather than
+being stored and ignored. The message names the step that adds each one.
+
+| Declaration | Code | Supported by |
+|---|---|---|
+| `run` | `not_yet_supported` | step 2 (Repair) |
+| `may { ... }` | `not_yet_supported` | step 2 (Repair) |
+| limits `runs` and `spend` | `not_yet_supported` | step 2 (Repair) |
+| `for <duration>` after a goal condition | `not_yet_supported` | step 4 (Follow) |
+| `when met` | `not_yet_supported` | step 4 (Follow) |
+| limit `chain` | `not_yet_supported` | step 4 (Follow) |
+| `wake on` | `not_yet_supported` | no step yet |
+| `entry`, `task`, `events`, `context`, `wait` | `old_form_declaration` | agents with `->` only |
+| a top-level `task` after the agent | `old_form_declaration` | agents with `->` only |
+| limits `steps`, `model_turns_per_task`, `tool_calls_per_response`, `parallel_branches`, `response_item_bytes`, `active_execution_seconds`, `elapsed_seconds` | `old_form_declaration` | agents with `->` only |
+
+```kite
+agent repair_pr(repository: string) {
+  goal { merged: "github.pull_request_state.v1" }
+  wake every 15m
+  run coding """Fix what the checks ask for."""
+  limits { elapsed: 7d }
+}
+```
+
+This source fails with one `not_yet_supported` error that names step 2.
+
+### Diagnostics
+
+Syntax errors stop compilation. The range and type checks (goal size,
+`wake every`, `elapsed` and inputs) run only once the source parses. So fixing
+one error can reveal another.
+
+```kite
+agent watch_pr(repository: string) {
+  goal { merged: "github.pull_request_state.v1" }
+  wake every 30s
+  limits { elapsed: 7d }
+}
+```
+
+This source fails with `wake_out_of_range`. Use `1m` or more.
+
+| Code | Cause | What to do |
+|---|---|---|
+| `missing_goal` | no `goal` block | Add `goal { name: "type.v1" }` |
+| `duplicate_goal` | two `goal` blocks | Merge them into one |
+| `goal_condition_count` | `goal` is empty or has more than 32 conditions | Keep 1 to 32 conditions |
+| `invalid_goal_condition` | a condition name breaks the name rule | Use lowercase letters, digits and `_`, starting with a letter, up to 64 bytes |
+| `duplicate_goal_condition` | a condition name appears twice | Rename or remove one |
+| `invalid_evidence_type` | an evidence type breaks the type rule | Use a dotted lowercase name ending in `.v1` or another version |
+| `missing_wake` | no `wake every` | Add `wake every 15m` or another duration |
+| `duplicate_wake` | more than one `wake every` | Keep one |
+| `invalid_wake` | `wake` is followed by something other than `every` or `on` | Write `wake every <duration>` |
+| `wake_out_of_range` | `wake every` is under 1m or over 24h | Use 1m to 24h |
+| `missing_elapsed_limit` | no `limits` block, or one without `elapsed` | Add `limits { elapsed: 7d }` or another duration |
+| `duplicate_agent_limits` | two `limits` blocks | Merge them into one |
+| `duplicate_agent_limit` | `elapsed` appears twice | Keep one |
+| `elapsed_out_of_range` | `elapsed` is under 1m or over the maximum | Use 1m to 365d, or to the deployment ceiling if lower |
+| `unsupported_agent_limit` | a limit key the language does not know | Remove it |
+| `expected_positive_integer` | an unsupported limit has no number after its colon | Remove the limit |
+| `invalid_duration` | a duration is zero, has no unit, has a space before the unit, has an unknown unit, is not a whole number, or overflows | Write a whole number then `s`, `m`, `h` or `d`, such as `15m` |
+| `unsupported_input_type` | an input has a record type | Use `string`, `integer`, `number` or `boolean`, optionally in a list or optional |
+| `duplicate_agent_input` | an input name appears twice | Rename or remove one |
+| `unsupported_type_declaration` | the source has a `type` declaration | Remove it |
+| `invalid_agent_body` | the body has something other than a known declaration | Remove it |
+| `nested_agent_not_allowed` | an `agent` inside the body | Move it to its own source |
+| `not_yet_supported` | a declaration a later step adds | Remove it; see the table above |
+| `old_form_declaration` | a declaration of an agent with `->` | Remove it, or write an agent with `->` instead |
+| `persistent_agent_form` | `compile` or `compile_report` received a persistent agent | Call `compile_source` |
+| `compiler_error` | the definition hash could not be computed | Report it; this is a bug, not a source error |
+
+The form also shares the general syntax codes with every other source.
+`expected_token`, `expected_identifier`, `expected_string` and
+`expected_field_separator` mean a brace, colon, name, quoted string or
+separator is missing. `definition_count` means the source declares more than
+one definition, and `expected_top_level_declaration` means stray text outside
+it. Text after the agent is read as another top-level declaration, so a stray
+`workflow`, `task` or `agent` can also report that declaration's own codes,
+such as `workflow_definition_count` or `missing_agent_entry`. The lexer
+reports `unexpected_character`, `unterminated_string`,
+`invalid_string_escape`, `unterminated_string_escape`,
+`unterminated_triple_quoted_prompt` and `missing_decimal_digits`. The size
+limits report `source_byte_limit`, `token_count_limit`,
+`identifier_byte_limit` and `type_nesting_limit`.
+
+The compiler returns each diagnostic with its code, message and source span.
+`_kiteframe/definition/publish` returns only the messages, joined by `; `.
+
+### Running
+
+Nothing runs a persistent agent yet. Publishing stores it with
+`definition_kind = agent` and `dsl_version = 3`. `_kiteframe/task/submit` and
+`_kiteframe/agent/start` refuse it with `persistent_agent_unsupported`.
+`task/submit` stores no task, goal or goal state for it.
