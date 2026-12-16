@@ -88,12 +88,17 @@ Before considering a feature ready:
 
    ```console
    set -a; source .env; set +a
+   export KITEFRAME_SOURCE_REVISION="$(git rev-parse HEAD)"
    cargo fmt --all -- --check
    cargo clippy --all-targets --all-features -- -D warnings
    cargo test --all-features
    cd clients/python && uv run ruff check . && uv run pyright && uv run pytest
    cd ../typescript && bun run typecheck && bun test && bun run build
    ```
+
+Tests that start the harness binary fail without `KITEFRAME_SOURCE_REVISION`
+at build time. The README's [Local stdio](../../README.md#local-stdio) section
+explains why.
 
 `DATABASE_URL` must target disposable PostgreSQL whenever a change needs
 durable integration evidence. A skipped or unconfigured database test is not
@@ -204,6 +209,7 @@ implementation evidence. Use an isolated disposable PostgreSQL instance for
 the database suites below, then remove it after the matrix.
 
 ```bash
+export KITEFRAME_SOURCE_REVISION="$(git rev-parse HEAD)"
 cargo fmt --all -- --check
 cargo clippy --all-targets --all-features -- -D warnings
 cargo check --all-targets --all-features
