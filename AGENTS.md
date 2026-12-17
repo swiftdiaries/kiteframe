@@ -14,3 +14,8 @@ Use the canonical local labels documented in `docs/agents/triage-labels.md`.
 
 This is a single-context repository with `CONTEXT.md` and system ADRs under
 `docs/adr/`. See `docs/agents/domain.md`.
+
+### Rust style
+
+Before writing or reviewing Rust, read `docs/agents/rust-style.md`. It covers
+the design rules for this refactor and a review checklist.

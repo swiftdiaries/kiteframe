@@ -153,6 +153,20 @@ impl PostgresStore {
         Err(StoreError::SessionClosed)
     }
 
+    /// Returns the working directory a session was created with.
+    /// A missing session is `Database(RowNotFound)`, not `SessionNotFound`.
+    pub(crate) async fn session_working_directory(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<String, StoreError> {
+        Ok(
+            sqlx::query_scalar("SELECT working_directory FROM sessions WHERE id = $1")
+                .bind(session_id.as_uuid())
+                .fetch_one(&self.pool)
+                .await?,
+        )
+    }
+
     pub async fn append_catalog_epoch(
         &self,
         epoch: &ToolCatalogSnapshot,

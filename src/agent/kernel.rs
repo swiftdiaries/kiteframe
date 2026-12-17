@@ -1,10 +1,11 @@
 use std::sync::Arc;
 
 use crate::{
-    AcceptedUserTask, AgentCommandState, AgentExecutionView, AgentRecoveryReport, CancelUserTask,
-    CompleteAgentCommand, FailAgentCommand, GoalPhase, KernelCommand, KernelCommandPayload,
-    OperationalStatus, PauseUserTask, PolicyRevision, PostgresStore, PrincipalId, ResumeUserTask,
-    RuntimeCeilings, RuntimeEvent, StartAgent, StoreError, TaskLifecycle, validate_transition,
+    AcceptedUserTask, AgentCommandContext, AgentCommandState, AgentExecutionView,
+    AgentRecoveryReport, CancelUserTask, CompleteAgentCommand, FailAgentCommand, GoalPhase,
+    KernelCommand, KernelCommandPayload, OperationalStatus, PauseUserTask, PolicyRevision,
+    PostgresStore, PrincipalId, ResumeUserTask, RuntimeCeilings, RuntimeEvent, RuntimeTransition,
+    StartAgent, StoreError, TaskLifecycle, validate_transition,
 };
 
 use super::{
@@ -176,15 +177,21 @@ impl AgentKernel {
             .await
     }
 
+    /// Commits the transition a claimed command's event produces; an exact repeat returns the recorded result, and a stale command, invalid transition or denied goal policy is an error.
     pub async fn complete_command(
         &self,
         principal: &PrincipalId,
         request: CompleteAgentCommand,
     ) -> Result<AgentExecutionView, StoreError> {
-        self.complete_command_with_shape(principal, request, false)
-            .await
+        match self.propose_completion(principal, request).await? {
+            CommandCompletion::Replayed(view) => Ok(*view),
+            CommandCompletion::Proposed(proposed) => {
+                self.authorize_and_commit(principal, proposed).await
+            }
+        }
     }
 
+    /// Fails a claimed command with a code; returns `AgentTransitionInvalid` for a code that is empty or over 128 bytes, or when the runtime does not answer with exactly one `FailTask`.
     pub async fn fail_command(
         &self,
         principal: &PrincipalId,
@@ -219,22 +226,35 @@ impl AgentKernel {
                 code: request.code,
             },
         };
-        self.complete_command_with_shape(principal, completion, true)
-            .await
+        let proposed = match self.propose_completion(principal, completion).await? {
+            CommandCompletion::Replayed(view) => return Ok(*view),
+            CommandCompletion::Proposed(proposed) => proposed,
+        };
+        if !matches!(
+            proposed.transition.commands.as_slice(),
+            [KernelCommand {
+                payload: KernelCommandPayload::FailTask(_),
+                ..
+            }]
+        ) {
+            return Err(StoreError::AgentTransitionInvalid(
+                "command failure must produce exactly one FailTask".to_owned(),
+            ));
+        }
+        self.authorize_and_commit(principal, proposed).await
     }
 
-    async fn complete_command_with_shape(
+    async fn propose_completion(
         &self,
         principal: &PrincipalId,
         request: CompleteAgentCommand,
-        require_fail_task: bool,
-    ) -> Result<AgentExecutionView, StoreError> {
+    ) -> Result<CommandCompletion, StoreError> {
         if let Some(replay) = self
             .store
             .replay_agent_command_completion(principal, &request)
             .await?
         {
-            return Ok(replay);
+            return Ok(CommandCompletion::Replayed(Box::new(replay)));
         }
         #[cfg(feature = "test-support")]
         if let Some(hook) = &self.completion_probe_hook {
@@ -269,7 +289,7 @@ impl AgentKernel {
                 .replay_agent_command_completion(principal, &request)
                 .await?
             {
-                return Ok(replay);
+                return Ok(CommandCompletion::Replayed(Box::new(replay)));
             }
             return Err(error);
         }
@@ -288,19 +308,23 @@ impl AgentKernel {
             .map_err(|error| StoreError::AgentTransitionInvalid(error.to_string()))?;
         validate_transition(&transition, &context.execution, &self.ceilings)
             .map_err(|error| StoreError::AgentTransitionInvalid(error.to_string()))?;
-        if require_fail_task
-            && !matches!(
-                transition.commands.as_slice(),
-                [KernelCommand {
-                    payload: KernelCommandPayload::FailTask(_),
-                    ..
-                }]
-            )
-        {
-            return Err(StoreError::AgentTransitionInvalid(
-                "command failure must produce exactly one FailTask".to_owned(),
-            ));
-        }
+        Ok(CommandCompletion::Proposed(Box::new(ProposedCompletion {
+            request,
+            context,
+            transition,
+        })))
+    }
+
+    async fn authorize_and_commit(
+        &self,
+        principal: &PrincipalId,
+        proposed: Box<ProposedCompletion>,
+    ) -> Result<AgentExecutionView, StoreError> {
+        let ProposedCompletion {
+            request,
+            context,
+            transition,
+        } = *proposed;
         let policy = match transition.commands.as_slice() {
             [
                 KernelCommand {
@@ -406,4 +430,17 @@ impl AgentKernel {
     ) -> Result<AgentExecutionView, StoreError> {
         self.store.cancel_user_task(principal, request).await
     }
+}
+
+/// Both variants are boxed: held inline, they grow every future that awaits a completion, and the Slice 4 release gate overflowed its test thread's stack.
+enum CommandCompletion {
+    Replayed(Box<AgentExecutionView>),
+    Proposed(Box<ProposedCompletion>),
+}
+
+/// Keeps a request with the context it was checked against and the transition the runtime returned for it, so the commit cannot pair one with another's. Code outside this file cannot build one; inside it, only `propose_completion` does.
+struct ProposedCompletion {
+    request: CompleteAgentCommand,
+    context: AgentCommandContext,
+    transition: RuntimeTransition,
 }

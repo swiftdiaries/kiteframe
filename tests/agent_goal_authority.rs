@@ -73,6 +73,68 @@ impl AgentRuntime for RecordingRuntime {
     }
 }
 
+/// Answers every command failure with the "finished" harness result, so only the kernel's failure rule stops a goal completion.
+struct FailureAsCompletionRuntime {
+    inner: KiteAgentRuntime,
+}
+
+impl AgentRuntime for FailureAsCompletionRuntime {
+    fn validate_agent(
+        &self,
+        definition: &kiteframe::dsl::CompiledDefinition,
+    ) -> Result<(), AgentRuntimeError> {
+        self.inner.validate_agent(definition)
+    }
+
+    fn start(&self, input: RuntimeStart<'_>) -> Result<RuntimeTransition, AgentRuntimeError> {
+        self.inner.start(input)
+    }
+
+    fn handle(&self, input: RuntimeHandle<'_>) -> Result<RuntimeTransition, AgentRuntimeError> {
+        let RuntimeEvent::CommandFailed {
+            event_id,
+            command_key,
+            ..
+        } = input.event
+        else {
+            return self.inner.handle(input);
+        };
+        let event = RuntimeEvent::HarnessResult {
+            event_id: event_id.clone(),
+            command_key: command_key.clone(),
+            outcome: "finished".to_owned(),
+            fields: json!({}),
+            evidence_id: EvidenceId::new(Uuid::now_v7()),
+            history: vec![],
+        };
+        self.inner.handle(RuntimeHandle {
+            event: &event,
+            ..input
+        })
+    }
+}
+
+struct DenyingAuthorizer {
+    calls: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl AgentLifecycleAuthorizer for DenyingAuthorizer {
+    async fn authorize(
+        &self,
+        _principal: &PrincipalId,
+        _task: &kiteframe::AcceptedUserTask,
+        _action: AgentLifecycleAction,
+    ) -> Result<AgentPolicyDecision, StoreError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(AgentPolicyDecision {
+            allowed: false,
+            policy_revision: PolicyRevision::new(0),
+            reason_code: "denied".to_owned(),
+        })
+    }
+}
+
 impl GoalFixture {
     async fn three_harness_criteria() -> Option<Self> {
         Self::started(
@@ -1984,4 +2046,46 @@ fn runtime_cannot_impersonate_principal_lifecycle_authority() {
             "{path} must not impersonate authenticated resume",
         );
     }
+}
+
+#[tokio::test]
+async fn command_failure_shape_is_checked_before_goal_policy() {
+    let Some(fixture) = GoalFixture::complete_or_block().await else {
+        return;
+    };
+    let source = fixture.claim_next().await;
+    let authorizer = Arc::new(DenyingAuthorizer {
+        calls: AtomicUsize::new(0),
+    });
+    let kernel = AgentKernel::with_test_runtime(
+        Arc::clone(&fixture.store),
+        Arc::new(FailureAsCompletionRuntime {
+            inner: KiteAgentRuntime::new(RuntimeCeilings::default()),
+        }),
+        authorizer.clone(),
+    );
+    let before = fixture.database_fingerprint().await;
+    let result = kernel
+        .fail_command(
+            &fixture.principal,
+            FailAgentCommand {
+                session_id: fixture.session.id.clone(),
+                task_id: fixture.task_id.clone(),
+                command_id: source.id,
+                expected_command_revision: source.revision,
+                idempotency_key: IdempotencyKey::new(format!("fail-{}", Uuid::now_v7())).unwrap(),
+                code: "harness_failed".to_owned(),
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            &result,
+            Err(StoreError::AgentTransitionInvalid(message))
+                if message == "command failure must produce exactly one FailTask"
+        ),
+        "{result:?}"
+    );
+    assert_eq!(authorizer.calls.load(Ordering::SeqCst), 0);
+    assert_eq!(fixture.database_fingerprint().await, before);
 }
