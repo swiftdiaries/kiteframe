@@ -184,7 +184,7 @@ impl AgentKernel {
         request: CompleteAgentCommand,
     ) -> Result<AgentExecutionView, StoreError> {
         match self.propose_completion(principal, request).await? {
-            CommandCompletion::Replayed(view) => Ok(view),
+            CommandCompletion::Replayed(view) => Ok(*view),
             CommandCompletion::Proposed(proposed) => {
                 self.authorize_and_commit(principal, proposed).await
             }
@@ -227,7 +227,7 @@ impl AgentKernel {
             },
         };
         let proposed = match self.propose_completion(principal, completion).await? {
-            CommandCompletion::Replayed(view) => return Ok(view),
+            CommandCompletion::Replayed(view) => return Ok(*view),
             CommandCompletion::Proposed(proposed) => proposed,
         };
         if !matches!(
@@ -254,7 +254,7 @@ impl AgentKernel {
             .replay_agent_command_completion(principal, &request)
             .await?
         {
-            return Ok(CommandCompletion::Replayed(replay));
+            return Ok(CommandCompletion::Replayed(Box::new(replay)));
         }
         #[cfg(feature = "test-support")]
         if let Some(hook) = &self.completion_probe_hook {
@@ -289,7 +289,7 @@ impl AgentKernel {
                 .replay_agent_command_completion(principal, &request)
                 .await?
             {
-                return Ok(CommandCompletion::Replayed(replay));
+                return Ok(CommandCompletion::Replayed(Box::new(replay)));
             }
             return Err(error);
         }
@@ -308,23 +308,23 @@ impl AgentKernel {
             .map_err(|error| StoreError::AgentTransitionInvalid(error.to_string()))?;
         validate_transition(&transition, &context.execution, &self.ceilings)
             .map_err(|error| StoreError::AgentTransitionInvalid(error.to_string()))?;
-        Ok(CommandCompletion::Proposed(ProposedCompletion {
+        Ok(CommandCompletion::Proposed(Box::new(ProposedCompletion {
             request,
             context,
             transition,
-        }))
+        })))
     }
 
     async fn authorize_and_commit(
         &self,
         principal: &PrincipalId,
-        proposed: ProposedCompletion,
+        proposed: Box<ProposedCompletion>,
     ) -> Result<AgentExecutionView, StoreError> {
         let ProposedCompletion {
             request,
             context,
             transition,
-        } = proposed;
+        } = *proposed;
         let policy = match transition.commands.as_slice() {
             [
                 KernelCommand {
@@ -432,13 +432,10 @@ impl AgentKernel {
     }
 }
 
-#[expect(
-    clippy::large_enum_variant,
-    reason = "built once per completion and destructured at once; boxing only adds an allocation"
-)]
+/// Both variants are boxed: held inline, they grow every future that awaits a completion, and the Slice 4 release gate overflowed its test thread's stack.
 enum CommandCompletion {
-    Replayed(AgentExecutionView),
-    Proposed(ProposedCompletion),
+    Replayed(Box<AgentExecutionView>),
+    Proposed(Box<ProposedCompletion>),
 }
 
 /// Keeps a request with the context it was checked against and the transition the runtime returned for it, so the commit cannot pair one with another's. Code outside this file cannot build one; inside it, only `propose_completion` does.
