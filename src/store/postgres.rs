@@ -2433,25 +2433,37 @@ pub(super) fn user_task_from_row(
     let principal = PrincipalId::new(row.get::<String, _>("principal"))
         .map_err(|error| StoreError::InvalidData(error.to_string()))?;
 
-    let validation_request = SubmitUserTask {
-        session_id: SessionId::new(row.get("session_id")),
-        agent: crate::AgentSelector {
-            name: definition.name.clone(),
-            version: Some(definition.version),
-        },
-        target: target.clone(),
-        preferences: preferences.clone(),
-        goal: goal.clone(),
-        idempotency_key: crate::IdempotencyKey::new("stored-user-task")
-            .expect("static idempotency key is valid"),
+    let session_id = SessionId::new(row.get("session_id"));
+    let agent = crate::AgentSelector {
+        name: definition.name.clone(),
+        version: Some(definition.version),
     };
-    validation_request
-        .validate()
-        .map_err(|error| StoreError::InvalidData(error.to_string()))?;
+    let idempotency_key =
+        crate::IdempotencyKey::new("stored-user-task").expect("static idempotency key is valid");
+    let recomputed_request_digest = match &target {
+        TaskTarget::GithubPullRequest { .. } => {
+            let request = SubmitUserTask {
+                session_id: session_id.clone(),
+                agent,
+                target: target.clone(),
+                preferences: preferences.clone(),
+                goal: goal.clone(),
+                idempotency_key,
+            };
+            request.validate().and_then(|()| request.request_digest())
+        }
+        TaskTarget::AgentInput { input } => {
+            let request = crate::StartAssignment {
+                session_id: session_id.clone(),
+                agent,
+                input: input.clone(),
+                idempotency_key,
+            };
+            request.validate().and_then(|()| request.request_digest())
+        }
+    }
+    .map_err(|error| StoreError::InvalidData(error.to_string()))?;
     let request_digest: String = row.get("request_digest");
-    let recomputed_request_digest = validation_request
-        .request_digest()
-        .map_err(|error| StoreError::InvalidData(error.to_string()))?;
     if request_digest != recomputed_request_digest {
         return Err(stored_data(
             "user task request digest does not match its contents",
@@ -2460,7 +2472,7 @@ pub(super) fn user_task_from_row(
 
     Ok(AcceptedUserTask {
         id: UserTaskId::new(row.get("task_id")),
-        session_id: validation_request.session_id,
+        session_id,
         principal,
         definition,
         target,
@@ -2512,7 +2524,9 @@ async fn resolve_definition_for_start(
     definition_from_row(&row)
 }
 
-fn definition_from_row(row: &sqlx::postgres::PgRow) -> Result<PublishedDefinition, StoreError> {
+pub(super) fn definition_from_row(
+    row: &sqlx::postgres::PgRow,
+) -> Result<PublishedDefinition, StoreError> {
     Ok(PublishedDefinition {
         id: row.get("id"),
         kind: definition_kind(&row.get::<String, _>("definition_kind"))?,

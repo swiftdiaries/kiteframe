@@ -87,7 +87,14 @@ pub struct AgentExecutionView {
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TaskTarget {
-    GithubPullRequest { repository: String, number: u64 },
+    GithubPullRequest {
+        repository: String,
+        number: u64,
+    },
+    /// The whole input of an assignment. Only `assignment/start` creates it.
+    AgentInput {
+        input: serde_json::Value,
+    },
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -135,13 +142,19 @@ pub enum UserTaskError {
     InvalidRepository,
     #[error("GitHub pull request number must be greater than zero")]
     InvalidPullRequestNumber,
+    #[error(
+        "task/submit targets a GitHub pull request; an agent input starts through assignment/start"
+    )]
+    AgentInputTarget,
     #[error("task idempotency key must not be blank")]
     InvalidIdempotencyKey,
+    #[error("agent input is invalid: {0}")]
+    InvalidAgentInput(String),
     #[error("task canonicalization failed: {0}")]
     Canonicalization(String),
 }
 
-fn valid_agent_name(value: &str) -> bool {
+pub(crate) fn valid_agent_name(value: &str) -> bool {
     let mut bytes = value.bytes();
     value.len() <= 256
         && matches!(bytes.next(), Some(b'A'..=b'Z' | b'a'..=b'z' | b'_'))
@@ -169,7 +182,9 @@ impl SubmitUserTask {
         if self.agent.version == Some(0) {
             return Err(UserTaskError::InvalidAgentVersion);
         }
-        let TaskTarget::GithubPullRequest { repository, number } = &self.target;
+        let TaskTarget::GithubPullRequest { repository, number } = &self.target else {
+            return Err(UserTaskError::AgentInputTarget);
+        };
         if !valid_repository(repository) {
             return Err(UserTaskError::InvalidRepository);
         }

@@ -641,7 +641,7 @@ fn ensure_definition_matches_reservation(
     Ok(())
 }
 
-struct CurrentContextDefinition {
+pub(super) struct CurrentContextDefinition {
     connector_id: String,
     configuration_version: u64,
     configuration_digest: String,
@@ -656,6 +656,34 @@ async fn current_context_definition(
     task_id: &UserTaskId,
     request: &RequestContext,
 ) -> Result<CurrentContextDefinition, StoreError> {
+    let owner: Option<String> =
+        sqlx::query_scalar("SELECT principal FROM user_tasks WHERE id = $1")
+            .bind(task_id.as_uuid())
+            .fetch_optional(&mut **tx)
+            .await?;
+    let mut matches = match owner {
+        Some(owner) => {
+            current_context_routes(tx, &owner, &request.evidence_type, &request.subject).await?
+        }
+        None => Vec::new(),
+    };
+    if matches.len() != 1 {
+        return Err(StoreError::AgentTransitionInvalid(
+            "RequestContext must resolve to exactly one current applicable Context definition"
+                .to_owned(),
+        ));
+    }
+    Ok(matches.remove(0))
+}
+
+/// Every current context definition of `evidence_type` that `owner` registered and whose
+/// subject schema accepts `subject`. Exactly one is a route; none or several are not.
+pub(super) async fn current_context_routes(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: &str,
+    evidence_type: &str,
+    subject: &Value,
+) -> Result<Vec<CurrentContextDefinition>, StoreError> {
     let rows = sqlx::query(
         "SELECT definitions.connector_id, definitions.configuration_version, definitions.role_id, \
                 versions.configuration_digest, definitions.definition_digest, \
@@ -666,8 +694,7 @@ async fn current_context_definition(
           AND versions.version = definitions.configuration_version \
          JOIN connector_configurations AS configurations \
            ON configurations.connector_id = definitions.connector_id \
-         JOIN user_tasks AS tasks ON tasks.principal = configurations.owner_principal \
-         WHERE definitions.evidence_type = $1 AND tasks.id = $2 \
+         WHERE definitions.evidence_type = $1 AND configurations.owner_principal = $2 \
            AND definitions.configuration_version = ( \
                SELECT MAX(current_versions.version) \
                FROM connector_configuration_versions AS current_versions \
@@ -675,18 +702,18 @@ async fn current_context_definition(
            ) \
          ORDER BY definitions.connector_id, definitions.role_id",
     )
-    .bind(&request.evidence_type)
-    .bind(task_id.as_uuid())
+    .bind(evidence_type)
+    .bind(owner)
     .fetch_all(&mut **tx)
     .await?;
     let mut matches = Vec::new();
     for row in rows {
         let subject_schema: Value = row.get("subject_schema");
         let artifact_schema: Value = row.get("artifact_schema");
-        let subject =
+        let subject_schema_parsed =
             ClosedSchema::from_normalized(&subject_schema).map_err(StoreError::InvalidData)?;
         ClosedSchema::from_normalized(&artifact_schema).map_err(StoreError::InvalidData)?;
-        if subject.validate(&request.subject).is_ok() {
+        if subject_schema_parsed.validate(subject).is_ok() {
             matches.push(CurrentContextDefinition {
                 connector_id: row.get("connector_id"),
                 configuration_version: nonnegative_u64(
@@ -701,21 +728,7 @@ async fn current_context_definition(
             });
         }
     }
-    let [definition] = matches.as_slice() else {
-        return Err(StoreError::AgentTransitionInvalid(
-            "RequestContext must resolve to exactly one current applicable Context definition"
-                .to_owned(),
-        ));
-    };
-    Ok(CurrentContextDefinition {
-        connector_id: definition.connector_id.clone(),
-        configuration_version: definition.configuration_version,
-        configuration_digest: definition.configuration_digest.clone(),
-        context_role_id: definition.context_role_id.clone(),
-        definition_digest: definition.definition_digest.clone(),
-        subject_schema_digest: definition.subject_schema_digest.clone(),
-        artifact_schema_digest: definition.artifact_schema_digest.clone(),
-    })
+    Ok(matches)
 }
 
 async fn load_context_limits(

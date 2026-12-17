@@ -13,9 +13,10 @@ pub use transport::{
 };
 pub use types::{
     AGENT_RUNTIME_UNAVAILABLE, AgentEventCursor, ApplicationCommand, ApplicationContext,
-    ApplicationResult, ApplicationSession, CloseSession, EventCursor, GetAgentExecution, GetRun,
-    GetUserTask, NegotiatedProtocol, NewSession, PermissionResponseContext, ProtocolAdapter,
-    ProtocolError, ProtocolNegotiation, PublishDefinition, ResumeSession, UpdateSessionPolicy,
+    ApplicationResult, ApplicationSession, CloseSession, EventCursor, GetAgentExecution,
+    GetAssignment, GetRun, GetUserTask, NegotiatedProtocol, NewSession, PermissionResponseContext,
+    ProtocolAdapter, ProtocolError, ProtocolNegotiation, PublishDefinition, ResumeSession,
+    UpdateSessionPolicy,
 };
 pub(crate) use types::{
     command_session, decode_connector_event, decode_connector_registration,

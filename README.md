@@ -105,6 +105,8 @@ _kiteframe/task/pause
 _kiteframe/task/resume
 _kiteframe/task/cancel
 _kiteframe/task/events
+_kiteframe/assignment/start
+_kiteframe/assignment/get
 ```
 
 Root `done`, a successful harness invocation, task success, task failure,

@@ -2001,7 +2001,7 @@ impl PostgresStore {
         rows.iter().map(agent_task_event_from_row).collect()
     }
 
-    async fn agent_row(
+    pub(super) async fn agent_row(
         &self,
         session_id: &SessionId,
         task_id: &UserTaskId,
@@ -3507,7 +3507,7 @@ const fn goal_phase_name(phase: GoalPhase) -> &'static str {
     }
 }
 
-fn valid_reason_code(value: &str) -> bool {
+pub(super) fn valid_reason_code(value: &str) -> bool {
     let mut bytes = value.bytes();
     matches!(bytes.next(), Some(first) if first.is_ascii_lowercase())
         && value.len() <= 64

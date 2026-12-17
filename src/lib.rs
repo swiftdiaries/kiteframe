@@ -4,6 +4,7 @@ pub mod agent;
 pub mod config;
 pub mod context_bundle;
 pub mod context_result;
+pub mod controller;
 pub mod domain;
 pub mod dsl;
 pub mod engine;
@@ -47,6 +48,9 @@ pub use context_result::{ContextResultDispatcher, ContextResultRecoveryReport};
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
 pub use context_result::{ContextResultDispatcherTestFault, ContextResultDispatcherTestFaultPoint};
+pub use controller::{
+    AssignmentView, ConditionView, Controller, ObservationView, Phase, StartAssignment, Verdict,
+};
 pub use domain::{
     Capability, CatalogEpochId, FrameId, IdempotencyKey, PermissionRequestId, PolicyRevision,
     PrincipalId, RunId, Secret, SessionId, UserTaskId,
@@ -109,10 +113,10 @@ pub use protocol::V2Adapter;
 pub use protocol::{
     AGENT_RUNTIME_UNAVAILABLE, AgentEventCursor, Application, ApplicationCommand,
     ApplicationContext, ApplicationResult, ApplicationSession, AuthenticatedConnection,
-    CloseSession, EventCursor, GetAgentExecution, GetRun, GetUserTask, NegotiatedProtocol,
-    NewSession, PermissionResponseContext, ProtocolAdapter, ProtocolConnection, ProtocolError,
-    ProtocolNegotiation, PublishDefinition, ResumeSession, StaticBearerAuthenticator,
-    TransportKind, UpdateSessionPolicy, V1Adapter, serve_ndjson,
+    CloseSession, EventCursor, GetAgentExecution, GetAssignment, GetRun, GetUserTask,
+    NegotiatedProtocol, NewSession, PermissionResponseContext, ProtocolAdapter, ProtocolConnection,
+    ProtocolError, ProtocolNegotiation, PublishDefinition, ResumeSession,
+    StaticBearerAuthenticator, TransportKind, UpdateSessionPolicy, V1Adapter, serve_ndjson,
 };
 pub use schema::{ClosedSchema, PrimitiveValue, SchemaError};
 pub use store::{

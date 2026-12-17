@@ -1,4 +1,5 @@
 mod agent;
+mod assignment;
 mod connector;
 mod context_bundle;
 pub(crate) mod context_result;

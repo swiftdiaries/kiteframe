@@ -1,0 +1,31 @@
+[project]
+name = "kiteframe-connectors"
+version = "0.1.0"
+description = "Read-only provider readers that judge Kiteframe goal conditions"
+requires-python = ">=3.11"
+dependencies = ["httpx>=0.28,<0.29"]
+
+[dependency-groups]
+dev = [
+  "pytest>=8,<9",
+  "pytest-asyncio>=0.25,<1",
+  "ruff>=0.12,<1",
+  "pyright>=1.1,<2",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+pythonpath = ["src"]
+
+[tool.pyright]
+include = ["src", "tests"]
+pythonVersion = "3.11"
+venvPath = "."
+venv = ".venv"
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
