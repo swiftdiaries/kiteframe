@@ -20,10 +20,10 @@ fn harness_recovery_report_counts_each_durable_classification() {
 mod postgres_recovery_boundaries {
     use std::sync::Arc;
 
-    use kiteframe::harness::{HarnessInvocationId, HarnessProfileId, HarnessTransport};
-    use kiteframe::store::{
-        HarnessInvocationState, HarnessPluginRegistration, PrepareHarnessInvocation,
+    use kiteframe::harness::{
+        HarnessInvocationId, HarnessInvocationState, HarnessProfileId, HarnessTransport,
     };
+    use kiteframe::store::{HarnessPluginRegistration, PrepareHarnessInvocation};
     use kiteframe::{AgentCommandId, CreateSession, PostgresStore, PrincipalId, canonical_sha256};
     use serde_json::json;
     use sqlx::PgPool;
@@ -127,7 +127,7 @@ mod postgres_recovery_boundaries {
             })
         }
 
-        async fn prepare(&mut self, suffix: &str) -> kiteframe::store::HarnessInvocationView {
+        async fn prepare(&mut self, suffix: &str) -> kiteframe::harness::HarnessInvocationView {
             let command_id = AgentCommandId::new(Uuid::now_v7());
             let runtime_key = format!("harness:recovery:{suffix}");
             let payload_digest = format!("sha256:{suffix}");
@@ -762,9 +762,9 @@ mod integrated_postgres_fake_restart {
     use kiteframe::dsl::{Limits, compile};
     use kiteframe::harness::{
         AcpCommand, AcpHarnessPlugin, AcpTestBarrier, AcpTestBarrierPoint, DenyAllHarnessApprovals,
-        HarnessRegistry, HarnessRouteTable,
+        HarnessInvocationState, HarnessRegistry, HarnessRouteTable,
     };
-    use kiteframe::store::{HarnessInvocationState, HarnessPluginRegistration};
+    use kiteframe::store::HarnessPluginRegistration;
     use kiteframe::{
         AgentCommandDispatcher, AgentCommandId, AgentKernel, AgentSelector, CreateSession,
         GoalContract, GoalPhase, HarnessDispatcherError, HarnessDispatcherTestBarrier,
@@ -1125,7 +1125,7 @@ mod integrated_postgres_fake_restart {
             (Arc::new(dispatcher), observation)
         }
 
-        async fn invocation(&self) -> Option<kiteframe::store::HarnessInvocationView> {
+        async fn invocation(&self) -> Option<kiteframe::harness::HarnessInvocationView> {
             let command = self.pending_or_owned_command().await;
             let revision: Option<i64> = sqlx::query_scalar(
                 "SELECT command_revision FROM harness_invocations WHERE command_id = $1",
@@ -1200,8 +1200,8 @@ mod integrated_postgres_fake_restart {
     }
 
     fn assert_same_request_identity(
-        expected: &kiteframe::store::HarnessInvocationView,
-        actual: &kiteframe::store::HarnessInvocationView,
+        expected: &kiteframe::harness::HarnessInvocationView,
+        actual: &kiteframe::harness::HarnessInvocationView,
     ) {
         assert_eq!(actual.invocation_id, expected.invocation_id);
         assert_eq!(actual.command_id, expected.command_id);

@@ -1,8 +1,9 @@
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+use crate::dsl::DefinitionKind;
 use crate::{
-    AcceptedUserTask, GoalBlocker, GoalContract, GoalContractError, GoalPhase, IdempotencyKey,
+    GoalBlocker, GoalContract, GoalContractError, GoalPhase, IdempotencyKey, PrincipalId,
     RuntimeStateSnapshot, SessionId, UserTaskId, canonical_sha256,
 };
 
@@ -70,6 +71,29 @@ pub struct CancelUserTask {
     pub expected_goal_revision: u64,
     pub reason: Option<String>,
     pub idempotency_key: IdempotencyKey,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PublishedDefinition {
+    pub id: uuid::Uuid,
+    pub kind: DefinitionKind,
+    pub name: String,
+    pub version: u32,
+    pub definition_hash: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AcceptedUserTask {
+    pub id: UserTaskId,
+    pub session_id: SessionId,
+    pub principal: PrincipalId,
+    pub definition: PublishedDefinition,
+    pub target: TaskTarget,
+    pub preferences: TaskPreferences,
+    pub goal: GoalContract,
+    pub goal_digest: String,
+    pub revision: u64,
+    pub created_at: time::OffsetDateTime,
 }
 
 #[derive(Clone, Debug, PartialEq)]

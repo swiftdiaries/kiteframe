@@ -3,25 +3,11 @@ use sha2::{Digest, Sha256};
 
 use crate::dsl::ModelRole;
 use crate::{
-    ClosedSchema, CriterionAssertion, EvidenceId, GoalContract, IdempotencyKey, SessionId,
-    UserTaskId,
+    AgentCommandId, ClosedSchema, CriterionAssertion, EvidenceId, GoalContract, IdempotencyKey,
+    SessionId, UserTaskId,
 };
 
 use super::AgentRuntimeError;
-
-#[derive(Clone, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
-#[serde(transparent)]
-pub struct AgentCommandId(uuid::Uuid);
-
-impl AgentCommandId {
-    pub const fn new(value: uuid::Uuid) -> Self {
-        Self(value)
-    }
-
-    pub const fn as_uuid(&self) -> &uuid::Uuid {
-        &self.0
-    }
-}
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]

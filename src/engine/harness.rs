@@ -7,16 +7,14 @@ use std::time::Duration;
 use crate::harness::HarnessEventEnvelope;
 use crate::harness::{
     HarnessApprovalBroker, HarnessEventSink, HarnessFailure, HarnessInvocationId,
-    HarnessInvocationRequest, HarnessRegistry, HarnessRouteTable, HarnessTerminal,
-    HarnessTerminalJournal, HarnessTransport, ManagedInvocationRequest, PostgresHarnessEventSink,
+    HarnessInvocationRequest, HarnessInvocationState, HarnessInvocationView, HarnessRegistry,
+    HarnessRouteTable, HarnessTerminal, HarnessTerminalJournal, HarnessTransport,
+    ManagedInvocationRequest, PostgresHarnessEventSink,
     canonical_builtin_unavailable_terminal_payload, canonical_outcome_unknown_terminal_payload,
     canonical_profile_digest_mismatch_terminal, canonical_profile_unavailable_terminal,
     dispatch_with_terminal_journal, postgres_harness_acceptance_barrier, terminal_idempotency_key,
 };
-use crate::store::{
-    HARNESS_DISPATCHER_CLAIMANT, HarnessInvocationState, HarnessInvocationView,
-    PrepareHarnessInvocation,
-};
+use crate::store::{HARNESS_DISPATCHER_CLAIMANT, PrepareHarnessInvocation};
 use crate::{
     AgentCommandState, AgentKernel, ClaimAgentCommand, CompleteAgentCommand,
     ContextArtifactContentLoader, ContextBundle, ContextBundleRequest, ContextTruncation,
@@ -1104,7 +1102,7 @@ impl AgentCommandDispatcher {
         &self,
         execution: &crate::AgentExecutionView,
         claimed: &crate::AgentCommandView,
-        invocation: &crate::store::HarnessInvocationView,
+        invocation: &HarnessInvocationView,
         terminal: HarnessTerminal,
     ) -> Result<(), StoreError> {
         #[cfg(feature = "test-support")]
@@ -1629,9 +1627,7 @@ fn terminal_payload(terminal: &HarnessTerminal) -> serde_json::Value {
     }
 }
 
-fn terminal_from_record(
-    invocation: &crate::store::HarnessInvocationView,
-) -> Result<HarnessTerminal, StoreError> {
+fn terminal_from_record(invocation: &HarnessInvocationView) -> Result<HarnessTerminal, StoreError> {
     let payload = invocation.terminal_payload.as_ref().ok_or_else(|| {
         StoreError::InvalidData("terminal harness invocation payload is absent".to_owned())
     })?;
@@ -1840,7 +1836,7 @@ mod tests {
     use crate::harness::{
         HarnessFailure, HarnessInvocationId, HarnessProfileId, HarnessTerminal, HarnessTransport,
     };
-    use crate::store::{HarnessInvocationState, HarnessInvocationView};
+    use crate::harness::{HarnessInvocationState, HarnessInvocationView};
     use crate::{
         AgentCommandId, ClosedSchema, KernelCommandPayload, RequestApproval, RequestContext,
         WaitForEvent,

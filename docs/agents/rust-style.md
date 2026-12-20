@@ -38,7 +38,7 @@ Some existing code still breaks these rules; do not copy it.
 - **Persisted strings and lock and statement order are contracts.**
   - A string written to PostgreSQL is a wire format. Map it in one place, as
     `HarnessInvocationState::as_str` and `HarnessInvocationState::parse` do
-    (`src/store/models.rs`). Name a stored constant once, as
+    (`src/harness/types.rs`). Name a stored constant once, as
     `HARNESS_DISPATCHER_CLAIMANT` is (`src/store/agent.rs`); tests pin its
     literal value, so renaming it is a migration.
   - Row-lock order is documented in

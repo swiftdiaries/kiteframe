@@ -14,7 +14,8 @@ use crate::{
 use super::agent::{agent_execution_from_row, append_agent_task_event, valid_reason_code};
 use super::connector::current_context_routes;
 use super::postgres::definition_from_row;
-use super::{AgentTaskEventKind, PostgresStore, StoreError};
+use super::{PostgresStore, StoreError};
+use crate::AgentTaskEventKind;
 
 impl PostgresStore {
     /// Starts an assignment. The session row lock serializes starts in a session, so

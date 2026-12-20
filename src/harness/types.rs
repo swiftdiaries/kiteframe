@@ -176,6 +176,68 @@ pub(crate) fn canonical_profile_digest_mismatch_terminal() -> HarnessTerminal {
     ))
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HarnessInvocationState {
+    Prepared,
+    Started,
+    Accepted,
+    Completed,
+    Cancelled,
+    Failed,
+    OutcomeUnknown,
+}
+
+impl HarnessInvocationState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Prepared => "prepared",
+            Self::Started => "started",
+            Self::Accepted => "accepted",
+            Self::Completed => "completed",
+            Self::Cancelled => "cancelled",
+            Self::Failed => "failed",
+            Self::OutcomeUnknown => "outcome_unknown",
+        }
+    }
+
+    /// Returns `None` for any string `as_str` does not produce.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "prepared" => Some(Self::Prepared),
+            "started" => Some(Self::Started),
+            "accepted" => Some(Self::Accepted),
+            "completed" => Some(Self::Completed),
+            "cancelled" => Some(Self::Cancelled),
+            "failed" => Some(Self::Failed),
+            "outcome_unknown" => Some(Self::OutcomeUnknown),
+            _ => None,
+        }
+    }
+
+    pub const fn is_terminal(self) -> bool {
+        matches!(
+            self,
+            Self::Completed | Self::Cancelled | Self::Failed | Self::OutcomeUnknown
+        )
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HarnessInvocationView {
+    pub invocation_id: HarnessInvocationId,
+    pub command_id: AgentCommandId,
+    pub command_revision: u64,
+    pub profile_id: HarnessProfileId,
+    pub profile_digest: String,
+    pub payload_digest: String,
+    pub state: HarnessInvocationState,
+    pub attempt: u64,
+    pub prompt_accepted: bool,
+    pub terminal: bool,
+    pub terminal_request_digest: Option<String>,
+    pub terminal_payload: Option<serde_json::Value>,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HarnessInvocationRequest {

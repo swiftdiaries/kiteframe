@@ -24,14 +24,16 @@ pub mod task;
 pub mod tools;
 
 pub use agent::{
-    AgentCommandId, AgentKernel, AgentLifecycleAction, AgentLifecycleAuthorizer,
-    AgentPolicyDecision, AgentRuntimeError, BlockGoal, ClaimAgentCommand, CompleteAgentCommand,
-    CompleteGoal, FailAgentCommand, FailTask, GoalCriterionProjection, GoalProjection,
-    HarnessStructuralLimits, HarnessTool, InvokeHarness, KernelCommand, KernelCommandPayload,
-    KiteAgentRuntime, KiteFrameId, KiteFrameSnapshot, KiteFrameState, KiteRuntimeState,
-    RequestApproval, RequestContext, RuntimeCeilings, RuntimeCommandKey, RuntimeDisposition,
-    RuntimeEvent, RuntimeHistoryItem, RuntimeHistoryKind, RuntimeStateSnapshot, RuntimeTransition,
-    TaskOwnerAuthorizer, WaitForEvent, validate_transition,
+    AgentCommandContext, AgentCommandState, AgentCommandView, AgentKernel, AgentLifecycleAction,
+    AgentLifecycleAuthorizer, AgentPolicyDecision, AgentRecoveryReport, AgentRuntimeError,
+    AgentStartCommit, AgentStartSeed, AgentTaskEvent, AgentTaskEventKind, BlockGoal,
+    ClaimAgentCommand, CompleteAgentCommand, CompleteGoal, FailAgentCommand, FailTask,
+    GoalCriterionProjection, GoalProjection, HarnessStructuralLimits, HarnessTool, InvokeHarness,
+    KernelCommand, KernelCommandPayload, KiteAgentRuntime, KiteFrameId, KiteFrameSnapshot,
+    KiteFrameState, KiteRuntimeState, RequestApproval, RequestContext, RuntimeCeilings,
+    RuntimeCommandKey, RuntimeDisposition, RuntimeEvent, RuntimeHistoryItem, RuntimeHistoryKind,
+    RuntimeStateSnapshot, RuntimeTransition, TaskOwnerAuthorizer, WaitForEvent,
+    validate_transition,
 };
 #[cfg(feature = "test-support")]
 #[doc(hidden)]
@@ -51,8 +53,8 @@ pub use controller::{
     AssignmentView, ConditionView, Controller, ObservationView, Phase, StartAssignment, Verdict,
 };
 pub use domain::{
-    Capability, CatalogEpochId, FrameId, IdempotencyKey, PermissionRequestId, PolicyRevision,
-    PrincipalId, RunId, Secret, SessionId, UserTaskId,
+    AgentCommandId, Capability, CatalogEpochId, FrameId, IdempotencyKey, PermissionRequestId,
+    PolicyRevision, PrincipalId, RunId, Secret, SessionId, UserTaskId,
 };
 pub use dsl::ModelRole;
 pub use engine::{
@@ -115,17 +117,15 @@ pub use protocol::{
 };
 pub use schema::{ClosedSchema, PrimitiveValue, SchemaError};
 pub use store::{
-    AcceptedUserTask, AgentCommandContext, AgentCommandState, AgentCommandView,
-    AgentRecoveryReport, AgentStartCommit, AgentStartSeed, AgentTaskEvent, AgentTaskEventKind,
     Bindings, CreateSession, FrameCommand, ModelAttempt, NewChild, NewPermissionRequest,
-    PendingPermission, PolicyUpdate, PostgresStore, PublishedDefinition, Question,
-    RecoverableToolCall, RunEvent, RunState, RunToolBinding, RunView, RunnableFrame, SessionView,
-    StartRun, StoreError, StoreLimits, SuspensionFrame, ToolCallIntent,
+    PendingPermission, PolicyUpdate, PostgresStore, Question, RecoverableToolCall, RunEvent,
+    RunState, RunToolBinding, RunView, RunnableFrame, SessionView, StartRun, StoreError,
+    StoreLimits, SuspensionFrame, ToolCallIntent,
 };
 pub use task::{
-    AgentExecutionView, AgentSelector, CancelUserTask, HarnessRole, OperationalStatus,
-    PauseUserTask, ResumeUserTask, StartAgent, SubmitUserTask, TaskLifecycle, TaskPreferences,
-    TaskTarget, UserTaskError,
+    AcceptedUserTask, AgentExecutionView, AgentSelector, CancelUserTask, HarnessRole,
+    OperationalStatus, PauseUserTask, PublishedDefinition, ResumeUserTask, StartAgent,
+    SubmitUserTask, TaskLifecycle, TaskPreferences, TaskTarget, UserTaskError,
 };
 pub use tools::{
     BoundTool, CatalogTool, EffectKind, InProcessToolRegistry, RecoverySupport, ToolCall,

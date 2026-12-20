@@ -6,12 +6,10 @@ use std::sync::{Arc, Mutex};
 
 use kiteframe::dsl::{Limits, compile};
 use kiteframe::harness::{
-    DenyAllHarnessApprovals, HarnessInvocationId, HarnessProfile, HarnessRegistry,
-    builtin_harness_profile,
+    DenyAllHarnessApprovals, HarnessInvocationId, HarnessInvocationState, HarnessProfile,
+    HarnessRegistry, builtin_harness_profile,
 };
-use kiteframe::store::{
-    HarnessInvocationState, HarnessPluginRegistration, PrepareHarnessInvocation,
-};
+use kiteframe::store::{HarnessPluginRegistration, PrepareHarnessInvocation};
 use kiteframe::{
     AgentCommandDispatcher, AgentCommandId, AgentCommandView, AgentExecutionView, AgentKernel,
     AgentSelector, BuiltinHarnessPlugin, CancelUserTask, CatalogTool, ClaimAgentCommand,

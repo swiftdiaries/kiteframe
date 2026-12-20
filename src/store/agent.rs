@@ -15,10 +15,12 @@ use crate::{
     canonical_sha256, goal_edge_allowed, validate_transition,
 };
 
-use super::{
+use crate::{
     AgentCommandContext, AgentCommandState, AgentCommandView, AgentRecoveryReport, AgentStartSeed,
-    AgentTaskEvent, AgentTaskEventKind, PostgresStore, StoreError, postgres::user_task_from_row,
+    AgentTaskEvent, AgentTaskEventKind,
 };
+
+use super::{PostgresStore, StoreError, postgres::user_task_from_row};
 
 pub(crate) const HARNESS_DISPATCHER_CLAIMANT: &str = "harness-dispatcher-v1";
 
@@ -3873,7 +3875,9 @@ fn runtime_from_row(
 fn agent_task_event_from_row(row: &PgRow) -> Result<AgentTaskEvent, StoreError> {
     Ok(AgentTaskEvent {
         sequence: positive(row.get("sequence"), "agent event sequence is malformed")?,
-        kind: AgentTaskEventKind::parse(&row.get::<String, _>("kind"))?,
+        kind: AgentTaskEventKind::parse(&row.get::<String, _>("kind")).ok_or_else(|| {
+            StoreError::InvalidData("agent task event kind is malformed".to_owned())
+        })?,
         metadata: row.get("metadata"),
         task_revision: nonnegative(row.get("task_revision"), "user task revision is malformed")?,
         goal_revision: nonnegative(row.get("goal_revision"), "goal revision is malformed")?,

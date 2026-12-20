@@ -695,11 +695,11 @@ async fn accepted_recovery_cancels_and_counts_a_stale_preaccept_sibling() {
         .unwrap();
     assert_eq!(
         accepted.state,
-        kiteframe::store::HarnessInvocationState::OutcomeUnknown
+        kiteframe::harness::HarnessInvocationState::OutcomeUnknown
     );
     assert_eq!(
         sibling.state,
-        kiteframe::store::HarnessInvocationState::Cancelled
+        kiteframe::harness::HarnessInvocationState::Cancelled
     );
     let sibling_context = reopened
         .load_agent_command_context(session_id, task_id.clone(), claimed[1].id.clone())
