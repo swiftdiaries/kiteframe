@@ -12,8 +12,7 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 
 use crate::{
-    ApiKey, ModelClient, ModelError, ModelRequest, ModelResponse,
-    connection::{Connection, send_json},
+    ApiKey, ModelClient, ModelError, ModelRequest, ModelResponse, connection::Connection,
     tool_names::ToolNames,
 };
 
@@ -83,8 +82,27 @@ impl ResponsesClient {
         response: Value,
         names: &ToolNames,
     ) -> Result<ModelResponse, ModelError> {
-        if response.get("status").and_then(Value::as_str) == Some("incomplete") {
-            return Err(ModelError::Protocol("response is incomplete".to_owned()));
+        // Only a finished success may be acted on. `failed`, `cancelled`,
+        // `queued`, and `in_progress` replies can still carry output items,
+        // including a completion call, so any status but `completed` fails.
+        if response.get("error").is_some_and(|error| !error.is_null()) {
+            return Err(ModelError::Protocol(
+                "provider reported an error".to_owned(),
+            ));
+        }
+        match response.get("status").and_then(Value::as_str) {
+            Some("completed") => {}
+            Some("incomplete") => {
+                return Err(ModelError::Protocol("response is incomplete".to_owned()));
+            }
+            Some(other) => {
+                return Err(ModelError::Protocol(format!(
+                    "response status {other} is not completed"
+                )));
+            }
+            None => {
+                return Err(ModelError::Protocol("missing string status".to_owned()));
+            }
         }
         let output = response
             .get("output")
@@ -115,13 +133,15 @@ impl ResponsesClient {
 impl ModelClient for ResponsesClient {
     async fn respond(&self, request: ModelRequest) -> Result<ModelResponse, ModelError> {
         let (body, names) = self.request_body(request)?;
-        let response = send_json(
-            self.client
-                .post(self.connection.endpoint("responses")?)
-                .bearer_auth(self.connection.api_key.expose())
-                .json(&body),
-        )
-        .await?;
+        let response = self
+            .connection
+            .send_json(
+                self.client
+                    .post(self.connection.endpoint("responses")?)
+                    .bearer_auth(self.connection.api_key.expose())
+                    .json(&body),
+            )
+            .await?;
         self.parse_response(response, &names)
     }
 }
@@ -153,11 +173,24 @@ fn validate_known_item(item: &Value, call_ids: &mut BTreeSet<String>) -> Result<
     if kind != "function_call" {
         return Ok(());
     }
+    if item
+        .get("status")
+        .is_some_and(|status| status.as_str() != Some("completed"))
+    {
+        return Err(ModelError::Protocol(
+            "function_call status is not completed".to_owned(),
+        ));
+    }
     let call_id = required_string(item, "call_id")?;
     required_string(item, "name")?;
     let arguments = required_string(item, "arguments")?;
-    serde_json::from_str::<Value>(arguments)
-        .map_err(|_| ModelError::Protocol("function_call arguments must be JSON".to_owned()))?;
+    // Anthropic Messages accepts only object tool input, so other arguments
+    // would leave a transcript that cannot be replayed after a provider switch.
+    if !serde_json::from_str::<Value>(arguments).is_ok_and(|arguments| arguments.is_object()) {
+        return Err(ModelError::Protocol(
+            "function_call arguments must be a JSON object".to_owned(),
+        ));
+    }
     if !call_ids.insert(call_id.to_owned()) {
         return Err(ModelError::Protocol(format!(
             "duplicate function call id: {call_id}"

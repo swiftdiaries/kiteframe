@@ -11,6 +11,9 @@
 //! | `function_call_output`           | user `tool_result`                  |
 //! | item without `type`              | user `text` holding the item's JSON |
 //!
+//! Messages rejects empty text blocks, so empty text is dropped in both
+//! directions; a message left without text still keeps its own turn.
+//!
 //! Anything else, such as a `reasoning` item from another provider, is
 //! rejected rather than dropped, so the model never sees a silently shortened
 //! transcript.
@@ -29,8 +32,7 @@ use async_trait::async_trait;
 use serde_json::{Map, Value, json};
 
 use crate::{
-    ApiKey, ModelClient, ModelError, ModelRequest, ModelResponse,
-    connection::{Connection, send_json},
+    ApiKey, ModelClient, ModelError, ModelRequest, ModelResponse, connection::Connection,
     tool_names::ToolNames,
 };
 
@@ -146,14 +148,15 @@ impl AnthropicMessagesClient {
         let mut call_ids = BTreeSet::new();
         let items = content
             .iter()
-            // A model can think even when the request does not enable it.
-            // Messages needs thinking blocks replayed only when thinking is
-            // enabled, which this client never does, so they are dropped.
-            .filter(|block| {
-                !matches!(
-                    block.get("type").and_then(Value::as_str),
-                    Some("thinking" | "redacted_thinking")
-                )
+            .filter(|block| match block.get("type").and_then(Value::as_str) {
+                // A model can think even when the request does not enable it.
+                // Messages needs thinking blocks replayed only when thinking
+                // is enabled, which this client never does, so they are dropped.
+                Some("thinking" | "redacted_thinking") => false,
+                // Messages rejects an empty text block in a request, so
+                // keeping one would make the transcript unreplayable.
+                Some("text") => block.get("text").and_then(Value::as_str) != Some(""),
+                _ => true,
             })
             .map(|block| {
                 let item = response_item(block, &mut call_ids, names)?;
@@ -174,14 +177,16 @@ impl AnthropicMessagesClient {
 impl ModelClient for AnthropicMessagesClient {
     async fn respond(&self, request: ModelRequest) -> Result<ModelResponse, ModelError> {
         let (body, names) = self.request_body(&request)?;
-        let response = send_json(
-            self.client
-                .post(self.connection.endpoint("messages")?)
-                .header("x-api-key", self.connection.api_key.expose())
-                .header("anthropic-version", ANTHROPIC_VERSION)
-                .json(&body),
-        )
-        .await?;
+        let response = self
+            .connection
+            .send_json(
+                self.client
+                    .post(self.connection.endpoint("messages")?)
+                    .header("x-api-key", self.connection.api_key.expose())
+                    .header("anthropic-version", ANTHROPIC_VERSION)
+                    .json(&body),
+            )
+            .await?;
         self.parse_response(&response, &names)
     }
 }
@@ -209,6 +214,16 @@ impl Role {
 struct Turns(Vec<(Role, Vec<Value>)>);
 
 impl Turns {
+    /// Starts a turn of `role` unless the last turn has that role, so a
+    /// message without text still separates the turns around it instead of
+    /// merging them. Messages accepts an empty assistant turn and rejects an
+    /// empty user turn, which leaves the request to fail at the provider.
+    fn open(&mut self, role: Role) {
+        if self.0.last().map(|(last, _)| *last) != Some(role) {
+            self.0.push((role, Vec::new()));
+        }
+    }
+
     fn push(&mut self, role: Role, block: Value) {
         match self.0.last_mut() {
             Some((last, blocks)) if *last == role => blocks.push(block),
@@ -260,6 +275,7 @@ fn messages(input: &[Value], names: &mut ToolNames) -> Result<Vec<Value>, ModelE
             Some("message") => {
                 place_tool_results(&mut turns, &mut pending, &mut outputs);
                 let (role, blocks) = message(item)?;
+                turns.open(role);
                 for block in blocks {
                     turns.push(role, block);
                 }
@@ -333,7 +349,7 @@ fn message(item: &Value) -> Result<(Role, Vec<Value>), ModelError> {
             ));
         }
     };
-    let blocks = match item.get("content") {
+    let mut blocks: Vec<Value> = match item.get("content") {
         Some(Value::String(text)) => vec![text_block(text.clone())],
         Some(Value::Array(parts)) => parts
             .iter()
@@ -357,6 +373,8 @@ fn message(item: &Value) -> Result<(Role, Vec<Value>), ModelError> {
             ));
         }
     };
+    // Messages rejects empty text blocks; they carry nothing for the model.
+    blocks.retain(|block| block["text"] != "");
     Ok((role, blocks))
 }
 

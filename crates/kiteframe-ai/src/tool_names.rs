@@ -57,7 +57,9 @@ impl ToolNames {
     }
 
     /// The Kiteframe name for a name in the reply. A name the request never
-    /// sent is returned as is, so the caller rejects it as an unknown tool.
+    /// sent is returned unchanged, so a reply that calls a tool by its
+    /// Kiteframe name, such as `docs/search`, still resolves to that tool;
+    /// any other unsent name is left for the caller to reject.
     pub(crate) fn kiteframe<'a>(&'a self, provider: &'a str) -> &'a str {
         self.to_kiteframe
             .get(provider)

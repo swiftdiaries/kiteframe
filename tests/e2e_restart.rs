@@ -378,6 +378,36 @@ async fn stdio_harness_child_restarts_and_reloads_an_authenticated_session() {
     database.drop().await;
 }
 
+#[test]
+fn harness_refuses_a_configuration_variable_that_is_not_utf8() {
+    use std::os::unix::ffi::OsStringExt;
+
+    // Unset would let the Responses variables configure the model instead.
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_kiteframe-harness"))
+        .env_clear()
+        .env(
+            "KITEFRAME_DATABASE_URL",
+            "postgres://127.0.0.1:9/unreachable",
+        )
+        .env("KITEFRAME_PRINCIPAL", "local-user")
+        .env("KITEFRAME_RESPONSES_BASE_URL", "http://127.0.0.1:9/v1")
+        .env("KITEFRAME_RESPONSES_API_KEY", "not-unicode-test")
+        .env("KITEFRAME_RESPONSES_MODEL", "test-model")
+        .env(
+            "KITEFRAME_MODEL_CONFIG",
+            std::ffi::OsString::from_vec(b"config/\xffmodel.json".to_vec()),
+        )
+        .stdin(Stdio::null())
+        .output()
+        .expect("run harness");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(
+        stderr.contains("NotUnicode") && stderr.contains("KITEFRAME_MODEL_CONFIG"),
+        "unexpected stderr: {stderr}"
+    );
+}
+
 #[tokio::test]
 async fn stdio_harness_child_completes_a_real_model_workflow_and_replays_events() {
     let Ok(database_url) = std::env::var("DATABASE_URL") else {
@@ -385,6 +415,7 @@ async fn stdio_harness_child_completes_a_real_model_workflow_and_replays_events(
     };
     let database = IsolatedDatabase::create(&database_url).await;
     let responses = ModelServer::start(json!({
+        "status": "completed",
         "output": [{
             "type":"function_call",
             "call_id":"complete-1",
@@ -484,8 +515,8 @@ async fn stdio_harness_child_discovers_and_invokes_a_real_mcp_tool() {
     };
     let database = IsolatedDatabase::create(&database_url).await;
     let responses = ModelServer::start_sequence(vec![
-        json!({"output":[{"type":"function_call","call_id":"tool-1","name":"docs/search","arguments":"{}"}]}),
-        json!({"output":[{"type":"function_call","call_id":"complete-1","name":"complete_task","arguments":"{\"outcome\":\"ok\",\"fields\":{}}"}]}),
+        json!({"status":"completed","output":[{"type":"function_call","call_id":"tool-1","name":"docs/search","arguments":"{}"}]}),
+        json!({"status":"completed","output":[{"type":"function_call","call_id":"complete-1","name":"complete_task","arguments":"{\"outcome\":\"ok\",\"fields\":{}}"}]}),
     ])
     .await;
     let log_path = std::env::temp_dir().join(format!("kiteframe-e2e-mcp-{}.log", Uuid::now_v7()));
