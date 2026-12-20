@@ -347,7 +347,7 @@ fn completion_contract(
     Ok((outcome_schema, outcome_fields))
 }
 
-fn completion_tool_from_schema(result_schema: &ClosedSchema) -> Value {
+pub(crate) fn completion_tool_from_schema(result_schema: &ClosedSchema) -> Value {
     let (outcome, fields) = match completion_contract(result_schema) {
         Ok((outcome, outcomes)) => {
             let field_properties = outcomes
@@ -461,10 +461,6 @@ fn harness_tool_json(tool: &HarnessTool) -> Value {
         "description": tool.descriptor.get("description").and_then(Value::as_str).unwrap_or(""),
         "parameters": tool.descriptor.get("input").cloned().unwrap_or_else(|| json!({"type":"object", "properties":{}, "additionalProperties":false})),
     })
-}
-
-pub(crate) fn completion_tool(task: &CompiledTask) -> Value {
-    json!({"type":"function", "name":"complete_task", "description":"Complete the current task with one declared outcome.", "parameters":{"type":"object", "additionalProperties":false, "properties":{"outcome":{"type":"string"}, "fields":{"type":"object"}}, "required":["outcome", "fields"]}, "outcomes": task.completion.outcomes})
 }
 
 pub(crate) fn parse_completion_item_legacy(item: &Value) -> Option<(String, Value)> {

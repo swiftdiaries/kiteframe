@@ -10,8 +10,8 @@ pub use builtin::{
     BuiltinHarnessPlugin, HarnessExecutionError, HarnessExecutionResult, builtin_harness_profile,
 };
 pub(crate) use builtin::{
-    completion_tool, matches_type, parse_completion_item_legacy as parse_completion_item,
-    validate_completion,
+    completion_tool_from_schema, matches_type,
+    parse_completion_item_legacy as parse_completion_item, validate_completion,
 };
 pub(crate) use plugin::postgres_harness_acceptance_barrier;
 pub use plugin::*;

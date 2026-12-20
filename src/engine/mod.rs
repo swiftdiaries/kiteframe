@@ -26,7 +26,8 @@ use crate::{
 };
 use kiteframe_ai::{ModelClient, ModelRequest};
 
-use crate::harness::{completion_tool, parse_completion_item, validate_completion};
+use crate::agent::completion_result_schema;
+use crate::harness::{completion_tool_from_schema, parse_completion_item, validate_completion};
 use tool_call::{Approval, Metered, OpenCall, active_execution_limit_millis, metered};
 
 pub struct Engine {
@@ -462,8 +463,7 @@ impl Engine {
                 json!({"bindings": frame.bindings}),
             )
             .await?;
-        let mut input = self.store.frame_history(frame.id.clone()).await?;
-        input.insert(0, json!({"bindings": frame.bindings}));
+        let history = self.store.frame_history(frame.id.clone()).await?;
         let run_tools = match self.store.run_tool_bindings(frame.run_id.clone()).await {
             Ok(bindings) => bindings,
             Err(StoreError::InvalidData(message)) if message == "run tool descriptor is absent" => {
@@ -474,13 +474,7 @@ impl Engine {
             }
             Err(error) => return Err(error.into()),
         };
-        let request = ModelRequest {
-            instructions: task.prompt.clone(),
-            input,
-            tools: std::iter::once(completion_tool(task))
-                .chain(run_tools.into_iter().map(model_tool))
-                .collect(),
-        };
+        let request = model_request(&frame.workflow, task, &frame.bindings, history, run_tools)?;
         let metered = metered(
             &self.store,
             &frame.run_id,
@@ -644,6 +638,35 @@ fn permission_resolution_key(
     Ok(format!("{}:{choice}", base.as_str()))
 }
 
+/// Builds one model turn for a task frame. A Responses provider rejects an
+/// input item without a `type` and `role`, and drops tool fields outside
+/// `parameters`, so the bindings travel as JSON text in a user message and
+/// `complete_task` lists the declared outcomes in its schema.
+fn model_request(
+    workflow: &crate::dsl::CompiledDefinition,
+    task: &crate::dsl::CompiledTask,
+    bindings: &Value,
+    history: Vec<Value>,
+    run_tools: Vec<crate::RunToolBinding>,
+) -> Result<ModelRequest, StoreError> {
+    let completion = completion_result_schema(&task.completion, workflow)
+        .map_err(|error| StoreError::InvalidData(error.to_string()))?;
+    let bindings = json!({"bindings": bindings}).to_string();
+    Ok(ModelRequest {
+        instructions: task.prompt.clone(),
+        input: std::iter::once(json!({
+            "type": "message",
+            "role": "user",
+            "content": [{"type": "input_text", "text": bindings}],
+        }))
+        .chain(history)
+        .collect(),
+        tools: std::iter::once(completion_tool_from_schema(&completion))
+            .chain(run_tools.into_iter().map(model_tool))
+            .collect(),
+    })
+}
+
 fn model_tool(binding: crate::RunToolBinding) -> Value {
     json!({"type":"function", "name": binding.qualified_name, "description": binding.descriptor.get("description").and_then(Value::as_str).unwrap_or(""), "parameters": binding.descriptor.get("input").cloned().unwrap_or_else(|| json!({"type":"object","properties":{},"additionalProperties":false}))})
 }
@@ -706,6 +729,53 @@ mod tests {
         assert!(validate_completion(&task, "unknown", &json!({"answer":"x"})).is_err());
         assert!(validate_completion(&task, "ok", &json!({"answer":1})).is_err());
         assert!(validate_completion(&task, "ok", &json!({"answer":"x", "extra":true})).is_err());
+    }
+
+    #[test]
+    fn model_request_sends_valid_responses_items_and_declared_outcomes() {
+        let catalog = ToolCatalogSnapshot::new(SessionId::new(Uuid::nil()), Uuid::from_u128(4), [])
+            .expect("catalog");
+        let workflow = compile(
+            r#"workflow w(question: string) -> string { start t(question: question) }
+task t(question: string) -> string {
+  prompt """x"""
+  tools []
+  on answered(answer: string) { done answer }
+  on refused(reason: string, retryable: boolean) { fail "refused" reason }
+}"#,
+            &catalog,
+            &Limits::default(),
+        )
+        .expect("compile");
+        let earlier =
+            json!({"type":"function_call","call_id":"c1","name":"docs/search","arguments":"{}"});
+
+        let request = super::model_request(
+            &workflow,
+            &workflow.tasks["t"],
+            &json!({"question":"q?"}),
+            vec![earlier.clone()],
+            Vec::new(),
+        )
+        .expect("request");
+
+        assert_eq!(
+            request.input,
+            vec![
+                json!({"type":"message","role":"user","content":[{"type":"input_text","text":"{\"bindings\":{\"question\":\"q?\"}}"}]}),
+                earlier,
+            ]
+        );
+        let complete_task = &request.tools[0]["parameters"]["properties"];
+        assert_eq!(
+            complete_task["outcome"],
+            json!({"type":"string","enum":["answered","refused"]})
+        );
+        assert_eq!(
+            complete_task["fields"]["properties"],
+            json!({"answer":{"type":"string"},"reason":{"type":"string"},"retryable":{"type":"boolean"}})
+        );
+        assert!(request.tools[0].get("outcomes").is_none());
     }
 
     #[test]
