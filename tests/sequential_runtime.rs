@@ -5,11 +5,11 @@ use async_trait::async_trait;
 use kiteframe::dsl::{Limits, compile};
 use kiteframe::{
     AnswerQuestion, CatalogTool, ClosedSchema, CreateSession, EffectKind, Engine, EngineConfig,
-    IdempotencyKey, InProcessToolRegistry, ModelClient, ModelError, ModelRequest, ModelResponse,
-    PermissionChoice, PolicyDecision, PolicyRequest, PostgresStore, PrincipalId, RecoverySupport,
-    ResolvePermission, SessionAuthorizer, StartRun, ToolCall, ToolCatalogSnapshot, ToolError,
-    ToolResolver, ToolStatus, TrustedTool, bind_tool,
+    IdempotencyKey, InProcessToolRegistry, PermissionChoice, PolicyDecision, PolicyRequest,
+    PostgresStore, PrincipalId, RecoverySupport, ResolvePermission, SessionAuthorizer, StartRun,
+    ToolCall, ToolCatalogSnapshot, ToolError, ToolResolver, ToolStatus, TrustedTool, bind_tool,
 };
+use kiteframe_ai::{ModelClient, ModelError, ModelRequest, ModelResponse};
 use serde_json::{Value, json};
 use sqlx::Row;
 use time::{Duration, OffsetDateTime};

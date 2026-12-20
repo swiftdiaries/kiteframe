@@ -15,7 +15,6 @@ pub mod harness;
 pub mod hash;
 pub mod ingress;
 pub mod mcp;
-pub mod model;
 pub mod policy;
 pub mod protocol;
 pub mod schema;
@@ -96,10 +95,6 @@ pub use ingress::{
 pub use mcp::{
     AuthenticatedMcpPeer, CatalogRefresh, McpError, McpLimits, McpManager, McpServerConfig,
     RemoteTool, RmcpPeer, closed_schema,
-};
-pub use model::{
-    ModelClient, ModelError, ModelErrorKind, ModelRequest, ModelResponse, ModelResponseItemKind,
-    ResponsesClient, ResponsesConfig,
 };
 #[cfg(feature = "test-support")]
 pub use policy::TypedAuthorizer;

@@ -19,9 +19,9 @@ use kiteframe::store::HarnessPluginRegistration;
 use kiteframe::{
     AgentCommandDispatcher, Application, AuthenticatedConnection, BuiltinHarnessPlugin,
     ContextResultDispatcher, Engine, EngineConfig, EventWaitDispatcher, HarnessConfig, HarnessMode,
-    McpLimits, McpManager, ModelClient, ModelRequest, PersistedAuthorizer, PostgresStore,
-    ResponsesClient, TransportKind,
+    McpLimits, McpManager, PersistedAuthorizer, PostgresStore, TransportKind,
 };
+use kiteframe_ai::{ModelClient, ModelRequest, ResponsesClient};
 use tokio::sync::watch;
 
 const PROCESS_LOCK_KEY: i64 = 0x4b_49_54_45_46_52_41_4d;
@@ -400,7 +400,7 @@ async fn update_model_health(model: &dyn ModelClient, ready: &AtomicBool) {
     );
     ready.store(healthy, Ordering::Release);
     if !healthy {
-        tracing::warn!("Responses provider readiness probe failed");
+        tracing::warn!("model provider readiness probe failed");
     }
 }
 
@@ -719,13 +719,14 @@ mod tests {
         ContextArtifactSubmission, ContextDefinition, ContextResultDispatcherTestFault,
         ContextResultDispatcherTestFaultPoint, ContextRole, CreateSession, EventDefinition,
         GoalContract, IdempotencyKey, KernelCommand, KernelCommandPayload, KiteFrameId,
-        KiteFrameSnapshot, KiteFrameState, KiteRuntimeState, ModelError, ModelResponse,
-        PrincipalId, RegisterConnectorConfiguration, RequestApproval, RequestContext,
-        ResolveContext, RuntimeCeilings, RuntimeCommandKey, RuntimeDisposition, RuntimeEvent,
-        RuntimeHandle, RuntimeStart, RuntimeStateSnapshot, RuntimeTransition, SessionId,
-        StartAgent, SubmitUserTask, SuccessCriterion, TaskOwnerAuthorizer, TaskPreferences,
-        TaskStart, TaskTarget, ToolCatalogSnapshot, UserTaskId, WaitForEvent,
+        KiteFrameSnapshot, KiteFrameState, KiteRuntimeState, PrincipalId,
+        RegisterConnectorConfiguration, RequestApproval, RequestContext, ResolveContext,
+        RuntimeCeilings, RuntimeCommandKey, RuntimeDisposition, RuntimeEvent, RuntimeHandle,
+        RuntimeStart, RuntimeStateSnapshot, RuntimeTransition, SessionId, StartAgent,
+        SubmitUserTask, SuccessCriterion, TaskOwnerAuthorizer, TaskPreferences, TaskStart,
+        TaskTarget, ToolCatalogSnapshot, UserTaskId, WaitForEvent,
     };
+    use kiteframe_ai::{ModelError, ModelResponse};
     use sqlx::postgres::PgPoolOptions;
     use time::{Duration as TimeDuration, OffsetDateTime};
     use tokio::sync::oneshot;

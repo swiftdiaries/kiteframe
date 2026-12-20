@@ -1140,9 +1140,10 @@ async fn dispatcher_owns_durable_session_lifecycle_and_principal_binding() {
     use async_trait::async_trait;
     use kiteframe::{
         Application, ApplicationContext, ApplicationResult, CloseSession, Engine, EngineConfig,
-        InProcessToolRegistry, ModelClient, ModelError, ModelRequest, ModelResponse, NewSession,
-        PersistedAuthorizer, PostgresStore, PrincipalId, PublishDefinition, ResumeSession,
+        InProcessToolRegistry, NewSession, PersistedAuthorizer, PostgresStore, PrincipalId,
+        PublishDefinition, ResumeSession,
     };
+    use kiteframe_ai::{ModelClient, ModelError, ModelRequest, ModelResponse};
 
     struct UnusedModel;
 

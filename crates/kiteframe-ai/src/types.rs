@@ -2,7 +2,12 @@ use async_trait::async_trait;
 use serde_json::Value;
 use thiserror::Error;
 
-/// One stateless turn sent to the configured Responses-compatible provider.
+/// One stateless turn sent to the configured provider.
+///
+/// `input` and `tools` use the OpenAI Responses item and function-tool shapes,
+/// which are Kiteframe's persisted transcript format. An input item without a
+/// `type` is Kiteframe structured context, such as frame bindings; each API
+/// sends it to the model as user text.
 #[derive(Clone, Debug)]
 pub struct ModelRequest {
     pub instructions: String,
@@ -10,7 +15,8 @@ pub struct ModelRequest {
     pub tools: Vec<Value>,
 }
 
-/// The provider's ordered output. Items remain raw so future requests can replay them exactly.
+/// The provider's ordered output as Responses items. Items stay raw so later
+/// requests can replay them exactly.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ModelResponse {
     pub items: Vec<Value>,
@@ -56,15 +62,15 @@ pub enum ModelErrorKind {
 
 #[derive(Debug, Error)]
 pub enum ModelError {
-    #[error("invalid Responses configuration: {0}")]
+    #[error("invalid model provider configuration: {0}")]
     Configuration(String),
-    #[error("Responses provider rate limited the request")]
+    #[error("model provider rate limited the request")]
     RateLimited,
-    #[error("Responses provider is unavailable: {0}")]
+    #[error("model provider is unavailable: {0}")]
     Unavailable(String),
-    #[error("Responses request timed out")]
+    #[error("model provider request timed out")]
     Timeout,
-    #[error("invalid Responses response: {0}")]
+    #[error("invalid model provider exchange: {0}")]
     Protocol(String),
 }
 

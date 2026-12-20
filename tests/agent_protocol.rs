@@ -5,12 +5,13 @@ use kiteframe::dsl::{DefinitionKind, Limits, compile};
 use kiteframe::{
     AcceptedUserTask, AgentExecutionView, AgentSelector, Application, ApplicationCommand,
     ApplicationContext, ApplicationResult, CreateSession, Engine, EngineConfig, GoalBlocker,
-    GoalContract, GoalPhase, HarnessRole, IdempotencyKey, InProcessToolRegistry, ModelClient,
-    ModelError, ModelRequest, ModelResponse, OperationalStatus, PauseUserTask, PersistedAuthorizer,
-    PostgresStore, ProtocolAdapter, PublishedDefinition, ResumeUserTask, RuntimeCeilings,
-    RuntimeDisposition, RuntimeStateSnapshot, SessionId, StartAgent, StoreError, SubmitUserTask,
-    SuccessCriterion, TaskLifecycle, TaskPreferences, TaskTarget, UserTaskId, V1Adapter,
+    GoalContract, GoalPhase, HarnessRole, IdempotencyKey, InProcessToolRegistry, OperationalStatus,
+    PauseUserTask, PersistedAuthorizer, PostgresStore, ProtocolAdapter, PublishedDefinition,
+    ResumeUserTask, RuntimeCeilings, RuntimeDisposition, RuntimeStateSnapshot, SessionId,
+    StartAgent, StoreError, SubmitUserTask, SuccessCriterion, TaskLifecycle, TaskPreferences,
+    TaskTarget, UserTaskId, V1Adapter,
 };
+use kiteframe_ai::{ModelClient, ModelError, ModelRequest, ModelResponse};
 use serde_json::json;
 use std::sync::Arc;
 use time::Duration;

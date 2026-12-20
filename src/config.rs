@@ -6,10 +6,11 @@ use std::{
     time::Duration,
 };
 
+use kiteframe_ai::{ApiKey, ResponsesConfig};
 use serde::de::{Error as _, MapAccess, Visitor};
 
 use crate::{
-    PrincipalId, ResponsesConfig, RuntimeCeilings, Secret, StoreLimits,
+    PrincipalId, RuntimeCeilings, Secret, StoreLimits,
     harness::{AcpCommand, HarnessProfileId, HarnessRouteTable},
 };
 
@@ -257,7 +258,7 @@ impl HarnessConfig {
             value("KITEFRAME_RESPONSES_MODEL").ok_or(ConfigError::MissingModelConfiguration)?;
         let model = ResponsesConfig::new(
             base_url,
-            Secret::new(api_key),
+            ApiKey::new(api_key),
             model_name,
             Duration::from_secs(60),
             1024 * 1024,

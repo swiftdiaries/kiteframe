@@ -4,7 +4,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::Mutex;
 
-pub struct ResponsesServer {
+pub struct ModelServer {
     base_url: String,
     requests: Arc<Mutex<Vec<CapturedRequest>>>,
 }
@@ -15,12 +15,12 @@ pub struct CapturedRequest {
     pub body: serde_json::Value,
 }
 
-impl ResponsesServer {
+impl ModelServer {
     pub async fn start(response: serde_json::Value) -> Self {
         Self::start_sequence(vec![response]).await
     }
 
-    #[allow(dead_code)] // Used by the separate responses-conformance test binary.
+    #[allow(dead_code)] // Used by the separate model provider conformance test binaries.
     pub async fn start_with_status(status: u16, response: serde_json::Value) -> Self {
         Self::start_sequence_with_status(status, vec![response]).await
     }

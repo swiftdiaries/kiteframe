@@ -21,9 +21,10 @@ use serde_json::{Value, json};
 use thiserror::Error;
 
 use crate::{
-    ModelClient, ModelRequest, PolicyDecision, PolicyRequest, PolicyRevision, PostgresStore,
-    RecoverySupport, SessionAuthorizer, StoreError, ToolResolver, ToolStatus,
+    PolicyDecision, PolicyRequest, PolicyRevision, PostgresStore, RecoverySupport,
+    SessionAuthorizer, StoreError, ToolResolver, ToolStatus,
 };
+use kiteframe_ai::{ModelClient, ModelRequest};
 
 use crate::harness::{completion_tool, parse_completion_item, validate_completion};
 use tool_call::{Approval, Metered, OpenCall, active_execution_limit_millis, metered};

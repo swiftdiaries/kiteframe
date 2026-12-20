@@ -5,11 +5,11 @@ use kiteframe::{
     AcceptedUserTask, AgentLifecycleAction, AgentLifecycleAuthorizer, AgentPolicyDecision,
     AgentSelector, Application, ApplicationCommand, ApplicationContext, ApplicationResult,
     AssignmentView, Controller, CreateSession, Engine, EngineConfig, IdempotencyKey,
-    InProcessToolRegistry, ModelClient, ModelError, ModelRequest, ModelResponse, OperationalStatus,
-    PersistedAuthorizer, Phase, PostgresStore, PrincipalId, ProtocolAdapter, ProtocolError,
-    PublishDefinition, SessionId, StartAssignment, StoreError, TaskLifecycle, TaskOwnerAuthorizer,
-    TaskTarget, UserTaskId, V1Adapter, Verdict,
+    InProcessToolRegistry, OperationalStatus, PersistedAuthorizer, Phase, PostgresStore,
+    PrincipalId, ProtocolAdapter, ProtocolError, PublishDefinition, SessionId, StartAssignment,
+    StoreError, TaskLifecycle, TaskOwnerAuthorizer, TaskTarget, UserTaskId, V1Adapter, Verdict,
 };
+use kiteframe_ai::{ModelClient, ModelError, ModelRequest, ModelResponse};
 use serde_json::{Value, json};
 use sqlx::{PgPool, Row};
 use time::{Duration, OffsetDateTime};
