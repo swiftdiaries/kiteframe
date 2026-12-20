@@ -29,8 +29,14 @@ ALTER SYSTEM SET synchronous_commit = off;
 ALTER SYSTEM SET full_page_writes = off;
 ALTER SYSTEM SET max_connections = 500;
 SQL
-sudo pg_ctlcluster 16 main restart
-if ! sudo -u postgres psql -tAc "SELECT 1 FROM pg_database WHERE datname = 'kiteframe'" | grep -q 1; then
+# Only max_connections needs a restart; a restart on a warm orb would drop
+# a deployed harness's connections.
+if [ "$(sudo -u postgres psql -tAc 'SHOW max_connections')" != 500 ]; then
+  sudo pg_ctlcluster 16 main restart
+else
+  sudo pg_ctlcluster 16 main reload
+fi
+if [ "$(sudo -u postgres psql -tAc "SELECT 1 FROM pg_database WHERE datname = 'kiteframe'")" != 1 ]; then
   sudo -u postgres createdb kiteframe
 fi
 
@@ -55,7 +61,8 @@ cargo fetch --locked
 uv python install 3.11
 
 step "Pre-building the workspace and the Python client's wheel"
-export KITEFRAME_SOURCE_REVISION="$(git rev-parse HEAD)"
+KITEFRAME_SOURCE_REVISION="$(git rev-parse HEAD)"
+export KITEFRAME_SOURCE_REVISION
 cargo build --all-targets --all-features
 cargo build --bin kiteframe-harness
 uv sync --project clients/python

@@ -34,14 +34,14 @@ Gate: no reproduced finding is left unfixed. Findings you judge out of scope go 
 
 ## 3. Verify and deploy on the orb
 
-Both scripts need a clean worktree, because the harness embeds `KITEFRAME_SOURCE_REVISION` and rejects a tree that does not match it. They print their progress; run them with shell_command and follow with shell_command_status.
+Both scripts need a clean worktree, because the harness embeds `KITEFRAME_SOURCE_REVISION` as its provenance, and that commit must name exactly the tree that was built. They print their progress; run them with shell_command and follow with shell_command_status.
 
-1. Run `.agents/skills/shipping-kiteframe/scripts/verify.sh`. It runs CI's Rust job here: fmt, clippy, the full test suite, the Slice 4 release gate, and the Python and TypeScript clients against the compiled harness, each database step on its own isolated PostgreSQL 16 database.
-2. Run `.agents/skills/shipping-kiteframe/scripts/deploy.sh`. It builds the release harness, runs it as the supervised orb service `kiteframe-harness` in remote ACP mode behind a portal, and smoke-tests the live server: health, readiness, an unauthenticated request that must be refused, and the TypeScript remote integration suite. It prints the portal URL.
+1. Run `.agents/skills/shipping-kiteframe/scripts/verify.sh`. It runs CI's Rust job here: fmt, clippy, the full test suite, the Slice 4 release gate, and the Python and TypeScript clients against the compiled harness, each database step on its own isolated PostgreSQL 16 database. It also fails when a live client test was skipped or never defined.
+2. Run `.agents/skills/shipping-kiteframe/scripts/deploy.sh`. It builds the release harness with `--locked`, as `.amp/box.yaml` does, runs it as the supervised orb service `kiteframe-harness` in remote ACP mode behind a portal, and smoke-tests the live server: health, readiness, an unauthenticated request that must be refused, and the TypeScript remote integration suite. It checks that the process serving the port is the binary it just built, and prints the portal URL. It deploys only to the orb; Ship never runs `amp boxes deploy`.
 
 When the change adds behavior a client or operator can reach, also exercise that behavior against the deployed harness, not only through the suites.
 
-When a step fails, read the failure and decide whether the change caused it: run the same test on `origin/main` in a scratch worktree. A failure the change caused gets a fix, a new commit, and a rerun of both scripts. A failure that also happens on `origin/main` stops the ship: report it and ask how to proceed. A skipped database test is not evidence; the scripts must run against PostgreSQL.
+When a step fails, read the failure and decide whether the change caused it: run `verify.sh` on `origin/main` in a scratch worktree, so the comparison also gets fresh isolated databases. A failure the change caused gets a fix, a new commit, and a rerun of both scripts. A failure that also happens on `origin/main` stops the ship: report it and ask how to proceed. A skipped database test is not evidence; the scripts must run against PostgreSQL.
 
 If `cargo` or `psql` is missing, the orb was not prepared: run `.agents/setup`, then continue.
 
@@ -51,21 +51,22 @@ Gate: both scripts end with `PASS` and the commit they name is the branch head.
 
 - Push the branch and open a pull request with `gh pr create --base main`. Write the body like the repository's recent pull requests: one paragraph on what changes and why, a "What changes" table, "Behaviour change" when users see one, "Verification" naming the orb gates, the deploy, and each reproduced review finding with its test, and "Known gaps".
 - Subscribe this thread to CI for the pushed head commit and to the pull request's comments, as the GitHub follow-up instructions describe, then end the turn with a status naming the commit you are waiting on. Resume when the CI event arrives.
-- Every job must pass, including the wheel and platform-package matrices that do not run on the orb. A failure the change caused gets a fix, a push, and a new subscription for the new head. Answer review comments the same way before merging.
+- Every job must pass, including the wheel and platform-package matrices that do not run on the orb. A failure the change caused, or a review comment that needs a change, gets a fix, a new commit, a rerun of stage 3, then a push and a new subscription for the new head.
 
-Gate: all checks green on the current head, with no unanswered review comment.
+Gate: all checks green on the current head, with no unanswered review comment, and that head is the verified SHA: the commit both scripts last printed `PASS` for, equal to `gh pr view <number> --json headRefOid`.
 
 ## 5. Merge
 
 - Fetch. If `origin/main` moved since the last verification, merge it into the branch, rerun stage 3, push, and wait for CI again.
-- Merge with `gh pr merge <number> --merge --match-head-commit <verified-sha>`. The repository lands work as merge commits, and `--match-head-commit` refuses the merge if the head changed after you verified it.
+- Merge with `gh pr merge <number> --merge --match-head-commit <verified-sha>`. The repository lands work as merge commits, and `--match-head-commit` refuses the merge if the head changed after you verified it. If the command queues the merge or enables auto-merge instead of merging, wait until `gh pr view <number> --json state,mergeCommit` shows `MERGED`.
 
 ## 6. Verify after the merge
 
 - Read the merge commit with `gh pr view <number> --json mergeCommit`, fetch, and check it out detached.
 - Run `verify.sh` and `deploy.sh` again on the merge commit. The deployment on the orb now runs `main`.
 - Subscribe to CI for the merge commit on `main` and wait for it to finish green.
-- Then return to `main` and fast-forward it to `origin/main`.
+- Return to `main` and fast-forward it to `origin/main`, whether or not these checks passed.
+- If the work implements a `.scratch/` ticket, append its verification evidence, set it to `resolved`, and validate the board as `docs/agents/issue-tracker.md` describes.
 
 If anything fails after the merge, `main` is broken: say so first in your report. Diagnose it, then fix forward with a new pull request through this same skill, or offer a revert pull request. Do not push to `main` or revert without the user's approval.
 

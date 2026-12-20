@@ -14,7 +14,8 @@ if [ -n "$(git status --porcelain --untracked-files=normal)" ]; then
   exit 1
 fi
 
-export KITEFRAME_SOURCE_REVISION="$(git rev-parse HEAD)"
+KITEFRAME_SOURCE_REVISION="$(git rev-parse HEAD)"
+export KITEFRAME_SOURCE_REVISION
 export DATABASE_URL="${DATABASE_URL:-postgres://postgres:postgres@127.0.0.1:5432/kiteframe}"
 run_id="$(date +%s)_$$"
 created=()
@@ -48,7 +49,13 @@ step "cargo clippy"
 cargo clippy --all-targets --all-features -- -D warnings
 
 step "cargo test (all targets, serial like CI)"
-cargo test --all-targets --all-features -- --test-threads=1
+# CI gives the suite a brand-new database; a persistent one keeps applied
+# migrations across runs and fails strict migration checks.
+isolated_db rust
+DATABASE_URL="$ISOLATED_URL" cargo test --locked --all-targets --all-features -- --test-threads=1
+
+step "cargo check without default features (testing guide)"
+cargo check --locked --no-default-features --lib --bin kiteframe-harness
 
 step "isolated database helper"
 python3 tests/ci/test_isolated_database.py
@@ -59,20 +66,30 @@ DATABASE_URL="$ISOLATED_URL" KITEFRAME_ISOLATED_DATABASE_TOKEN="$ISOLATED_TOKEN"
   cargo test --all-features --test slice4_release_gate slice4_cumulative_release_gate -- --ignored --exact --test-threads=1
 
 step "Python client against the compiled harness"
-cargo build --bin kiteframe-harness
+cargo build --locked --bin kiteframe-harness
 export KITEFRAME_HARNESS_PATH="$PWD/target/debug/kiteframe-harness"
 isolated_db python
-KITEFRAME_INTEGRATION_DATABASE_URL="$ISOLATED_URL" uv run --project clients/python pytest -q clients/python/tests
+py_log="$(mktemp)"
+KITEFRAME_INTEGRATION_DATABASE_URL="$ISOLATED_URL" uv run --project clients/python pytest -q -rs clients/python/tests | tee "$py_log"
+# A skipped live test is not evidence.
+! grep -qi 'skipped' "$py_log" || { echo "verify: a Python test was skipped" >&2; exit 1; }
+rm -f "$py_log"
 (cd clients/python && uv run ruff check src tests scripts && uv run pyright)
 
 step "TypeScript client against the compiled harness"
 isolated_db typescript
+ts_log="$(mktemp)"
 (cd clients/typescript && bun install --frozen-lockfile &&
-  KITEFRAME_INTEGRATION_DATABASE_URL="$ISOLATED_URL" bun test &&
-  bun run typecheck && bun run build)
+  KITEFRAME_INTEGRATION_DATABASE_URL="$ISOLATED_URL" bun test 2>&1) | tee "$ts_log"
+# The live test is only defined when its variables are set; prove it ran.
+grep -q '(pass) local client initializes the real compiled harness' "$ts_log" ||
+  { echo "verify: the TypeScript local integration test did not run and pass" >&2; exit 1; }
+rm -f "$ts_log"
+(cd clients/typescript && bun run typecheck && bun run build)
 
 step "whitespace"
-git diff --check "$(git merge-base HEAD origin/main)" HEAD
+base="$(git merge-base HEAD origin/main)" || { echo "verify: no merge base with origin/main; fetch it (unshallow if needed)" >&2; exit 1; }
+git diff --check "$base" HEAD
 
 echo
 echo "verify: PASS $KITEFRAME_SOURCE_REVISION"
