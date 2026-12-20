@@ -10,6 +10,7 @@ mod api_key;
 mod connection;
 mod types;
 
+pub use api::anthropic_messages::{AnthropicMessagesClient, AnthropicMessagesConfig};
 pub use api::openai_responses::{ResponsesClient, ResponsesConfig};
 pub use api_key::ApiKey;
 pub use types::{

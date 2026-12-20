@@ -12,7 +12,20 @@ pub struct ModelServer {
 pub struct CapturedRequest {
     pub method: String,
     pub path: String,
+    /// Header names are lowercase.
+    #[allow(dead_code)] // Read only by some test binaries.
+    pub headers: Vec<(String, String)>,
     pub body: serde_json::Value,
+}
+
+impl CapturedRequest {
+    #[allow(dead_code)] // Read only by some test binaries.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
 }
 
 impl ModelServer {
@@ -85,14 +98,24 @@ impl ModelServer {
                     })
                     .and_then(|value| value.parse::<usize>().ok())
                     .expect("content length");
+                let headers = headers
+                    .lines()
+                    .skip(1)
+                    .filter_map(|line| line.split_once(':'))
+                    .map(|(name, value)| {
+                        (name.trim().to_ascii_lowercase(), value.trim().to_owned())
+                    })
+                    .collect();
                 let body = serde_json::from_slice(
                     &request[header_end + 4..header_end + 4 + content_length],
                 )
                 .expect("JSON request body");
-                captured
-                    .lock()
-                    .await
-                    .push(CapturedRequest { method, path, body });
+                captured.lock().await.push(CapturedRequest {
+                    method,
+                    path,
+                    headers,
+                    body,
+                });
 
                 let body = response.to_string();
                 let reply = format!(

@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.97.1"
 license = "Apache-2.0"
-description = "Stateless model provider clients for Kiteframe."
+description = "Stateless model provider clients for Kiteframe: OpenAI Responses and Anthropic Messages."
 
 [dependencies]
 async-trait = "0.1"
