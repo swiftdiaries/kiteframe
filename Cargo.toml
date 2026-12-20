@@ -21,7 +21,7 @@ required-features = ["test-support"]
 [features]
 default = []
 acp-v2 = ["agent-client-protocol/unstable_protocol_v2"]
-test-support = []
+test-support = ["kiteframe-acp/test-support"]
 
 [dependencies]
 agent-client-protocol = "=2.0.0"
@@ -32,6 +32,7 @@ base64 = "0.22"
 cedar-policy = "=4.11.0"
 cedar-policy-mcp-schema-generator = { version = "=0.6.0", features = ["serde", "serde_json"] }
 futures = "0.3"
+kiteframe-acp = { path = "crates/kiteframe-acp" }
 kiteframe-ai = { path = "crates/kiteframe-ai" }
 http = "1"
 mcp-tools-sdk = "=0.4.0"
@@ -61,5 +62,5 @@ yaml_serde = "0.10.7"
 unsafe_code = "forbid"
 
 [workspace]
-members = ["crates/kiteframe-ai"]
-default-members = [".", "crates/kiteframe-ai"]
+members = ["crates/kiteframe-acp", "crates/kiteframe-ai"]
+default-members = [".", "crates/kiteframe-acp", "crates/kiteframe-ai"]

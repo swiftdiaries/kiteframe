@@ -14,15 +14,16 @@ use harness_conformance::{
     RecordingTerminalJournal, assert_normative_harness,
 };
 use kiteframe::harness::{
-    AcpCommand, AcpHarnessPlugin, AcpLimits, HarnessAcceptanceBarrier, HarnessApprovalBroker,
-    HarnessApprovalDecision, HarnessApprovalRequest, HarnessEventEnvelope, HarnessEventSink,
-    HarnessFailure, HarnessInvocationId, HarnessInvocationRequest, HarnessProfile, HarnessRegistry,
+    AcpHarnessPlugin, HarnessAcceptanceBarrier, HarnessApprovalBroker, HarnessApprovalDecision,
+    HarnessApprovalRequest, HarnessEventEnvelope, HarnessEventSink, HarnessFailure,
+    HarnessInvocationId, HarnessInvocationRequest, HarnessProfile, HarnessRegistry,
     HarnessTerminal, dispatch_with_terminal_journal,
 };
 use kiteframe::{
     AgentCommandId, ClosedSchema, GoalPhase, GoalProjection, HarnessConfig,
     HarnessStructuralLimits, InvokeHarness, ModelRole, PrimitiveValue,
 };
+use kiteframe_acp::{AcpCommand, AcpLimits};
 use serde_json::json;
 use uuid::Uuid;
 

@@ -9,18 +9,19 @@ use serde_json::{Value, json};
 
 use super::super::builtin::{DURABLE_GOAL_DIRECTIVE, validate_schema_completion};
 use super::super::{
-    AcpCommand, AcpLimits, HARNESS_PROTOCOL_VERSION, HarnessApprovalBroker,
-    HarnessApprovalDecision, HarnessApprovalRequest, HarnessCancellation, HarnessCapabilities,
-    HarnessCapability, HarnessEventSender, HarnessFailure, HarnessInvocationEvent,
-    HarnessInvocationOutput, HarnessPlugin, HarnessProfile, HarnessRequestEnvelope,
-    HarnessTerminal, HarnessTerminalReporter, HarnessTransport, PermissionOption, emit_and_wait,
-};
-use super::client::{
-    AcpError, AcpInbound, AcpStdioClient, ContentBlock, RequestPermission, SessionNotification,
-    SessionUpdate, StopReason, canonical_request_id,
+    HARNESS_PROTOCOL_VERSION, HarnessApprovalBroker, HarnessApprovalDecision,
+    HarnessApprovalRequest, HarnessCancellation, HarnessCapabilities, HarnessCapability,
+    HarnessEventSender, HarnessFailure, HarnessInvocationEvent, HarnessInvocationOutput,
+    HarnessPlugin, HarnessProfile, HarnessRequestEnvelope, HarnessTerminal,
+    HarnessTerminalReporter, HarnessTransport, PermissionOption, emit_and_wait,
 };
 use super::permissions::select_permission_once;
 use crate::{RuntimeHistoryItem, RuntimeHistoryKind, canonical_json};
+use kiteframe_acp::{
+    AcpCommand, AcpError, AcpInbound, AcpLimits, AcpStdioClient, ContentBlock, InitializeResponse,
+    PromptResponse, RequestPermission, SessionNotification, SessionUpdate, StopReason,
+    canonical_request_id,
+};
 
 const PORTABLE_CORE: [HarnessCapability; 5] = [
     HarnessCapability::FreshSession,
@@ -111,7 +112,7 @@ pub struct AcpHarnessPlugin {
     limits: AcpLimits,
     environment: BTreeMap<OsString, OsString>,
     #[cfg(feature = "test-support")]
-    test_barrier: Option<Arc<super::client::AcpTestBarrier>>,
+    test_barrier: Option<Arc<kiteframe_acp::AcpTestBarrier>>,
 }
 
 impl AcpHarnessPlugin {
@@ -150,7 +151,7 @@ impl AcpHarnessPlugin {
 
     #[cfg(feature = "test-support")]
     #[must_use]
-    pub fn with_test_barrier(mut self, barrier: Arc<super::client::AcpTestBarrier>) -> Self {
+    pub fn with_test_barrier(mut self, barrier: Arc<kiteframe_acp::AcpTestBarrier>) -> Self {
         self.test_barrier = Some(barrier);
         self
     }
@@ -363,7 +364,7 @@ impl AcpHarnessPlugin {
             return post_accept_error(error);
         }
         prompt_state = PromptState::InFlight;
-        let prompt_request = prompt_request.response::<super::client::PromptResponse>();
+        let prompt_request = prompt_request.response::<PromptResponse>();
         tokio::pin!(prompt_request);
         let mut assistant_output =
             AssistantOutput::new(request.invocation.payload.limits.response_item_bytes);
@@ -990,7 +991,7 @@ fn describe_error(error: AcpError) -> HarnessFailure {
 }
 
 fn observed_capabilities(
-    initialize: &super::client::InitializeResponse,
+    initialize: &InitializeResponse,
 ) -> Result<HarnessCapabilities, HarnessFailure> {
     if initialize.protocol_version != HARNESS_PROTOCOL_VERSION {
         return Err(HarnessFailure::new(
@@ -1011,8 +1012,20 @@ fn observed_capabilities(
             "ACP agent identity fields must be non-empty when advertised",
         ));
     }
+    let advertised = &initialize.agent_capabilities;
     let mut supported = BTreeSet::from(PORTABLE_CORE);
-    for (capability, present) in initialize.agent_capabilities.optional_capabilities() {
+    for (capability, present) in [
+        (HarnessCapability::SessionLoad, advertised.load_session),
+        (
+            HarnessCapability::EmbeddedContext,
+            advertised.prompt_capabilities.embedded_context,
+        ),
+        (
+            HarnessCapability::ImagePrompt,
+            advertised.prompt_capabilities.image,
+        ),
+        (HarnessCapability::McpHttp, advertised.mcp_capabilities.http),
+    ] {
         if present {
             supported.insert(capability);
         }

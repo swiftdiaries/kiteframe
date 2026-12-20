@@ -114,7 +114,7 @@ proves which behaviour, read
   (`src/protocol/transport.rs`) hashes the candidate, compares it with
   `ct_eq` against every binding, and does not exit early.
 - **Child processes get an explicit environment.** `AcpStdioClient::spawn_inner`
-  (`src/harness/acp/client.rs`) calls `env_clear()` before it sets the
+  (`crates/kiteframe-acp/src/client.rs`) calls `env_clear()` before it sets the
   configured variables.
 
 `Secret` holds a plain `String`; it is not zeroed on drop. No code yet keeps
