@@ -142,18 +142,29 @@ impl AnthropicMessagesClient {
             .get("content")
             .and_then(Value::as_array)
             .ok_or_else(|| ModelError::Protocol("missing array content".to_owned()))?;
-        if content.is_empty() {
-            return Err(ModelError::Protocol("content must not be empty".to_owned()));
-        }
         let mut call_ids = BTreeSet::new();
         let items = content
             .iter()
+            // A model can think even when the request does not enable it.
+            // Messages needs thinking blocks replayed only when thinking is
+            // enabled, which this client never does, so they are dropped.
+            .filter(|block| {
+                !matches!(
+                    block.get("type").and_then(Value::as_str),
+                    Some("thinking" | "redacted_thinking")
+                )
+            })
             .map(|block| {
                 let item = response_item(block, &mut call_ids, names)?;
                 self.connection.check_item_size(&item)?;
                 Ok(item)
             })
             .collect::<Result<Vec<_>, ModelError>>()?;
+        if items.is_empty() {
+            return Err(ModelError::Protocol(
+                "content must contain text or a tool call".to_owned(),
+            ));
+        }
         Ok(ModelResponse { items })
     }
 }

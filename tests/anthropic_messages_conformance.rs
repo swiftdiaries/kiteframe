@@ -14,6 +14,7 @@ async fn client_translates_the_stored_transcript_and_returns_replayable_items() 
         "type": "message",
         "role": "assistant",
         "content": [
+            {"type": "thinking", "thinking": "the user wants tokio", "signature": "sig"},
             {"type": "text", "text": "searching again"},
             {"type": "tool_use", "id": "toolu_3", "name": "docs_search", "input": {"query": "tokio"}}
         ],
@@ -164,6 +165,7 @@ async fn client_rejects_incomplete_refused_and_malformed_output() {
         json!({"content": [{"type": "text", "text": "x"}]}),
         json!({"content": [], "stop_reason": "end_turn"}),
         json!({"content": [{"type": "thinking", "thinking": "x", "signature": "s"}], "stop_reason": "end_turn"}),
+        json!({"content": [{"type": "image", "source": {}}], "stop_reason": "end_turn"}),
         json!({"content": [{"type": "tool_use", "id": "t", "name": "tool", "input": "x"}], "stop_reason": "tool_use"}),
         json!({"content": [
             {"type": "tool_use", "id": "t", "name": "tool", "input": {}},
