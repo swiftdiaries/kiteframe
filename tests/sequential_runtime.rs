@@ -1862,3 +1862,66 @@ async fn approved_call_on_a_cancelled_run_never_runs(limits: &str) {
     assert_eq!(state, "cancelled");
     assert_eq!(active_executions, 0);
 }
+
+#[tokio::test]
+async fn goto_gives_the_next_task_its_full_model_turn_budget() {
+    let Ok(database_url) = std::env::var("DATABASE_URL") else {
+        return;
+    };
+    let search = |id: &str| {
+        vec![json!({"type":"function_call","call_id":id,"name":"docs/search","arguments":{}})]
+    };
+    let complete = |id: &str, outcome: &str, fields: Value| {
+        vec![
+            json!({"type":"function_call","call_id":id,"name":"complete_task","arguments":{"outcome":outcome,"fields":fields}}),
+        ]
+    };
+    // `classify` spends two of its three turns, then hands off. `summarize`
+    // still has three turns of its own, and a fourth exceeds them.
+    for (summarize_searches, expected_state, expected_code) in [
+        (2, "completed", None),
+        (3, "failed", Some("model_turn_limit_exceeded")),
+    ] {
+        let fixture = PolicyFixture::with_workflow(&database_url, false, |name| {
+            format!(
+                "workflow {name}() -> string {{ limits {{ model_turns_per_task: 3 }} start classify() }} \
+                 task classify() -> string {{ prompt \"\"\"c\"\"\" tools [search] \
+                 on classified(topic: string) {{ goto summarize(topic: topic) }} }} \
+                 task summarize(topic: string) -> string {{ prompt \"\"\"s\"\"\" tools [search] \
+                 on summarized(summary: string) {{ done summary }} }}"
+            )
+        })
+        .await;
+        let mut responses = vec![
+            search("classify-search"),
+            complete("classify-done", "classified", json!({"topic":"rust"})),
+        ];
+        responses
+            .extend((0..summarize_searches).map(|index| search(&format!("summarize-{index}"))));
+        responses.push(complete(
+            "summarize-done",
+            "summarized",
+            json!({"summary":"short"}),
+        ));
+        let engine = Engine {
+            store: fixture.store.clone(),
+            model: Arc::new(ScriptedModel(Mutex::new(VecDeque::from(responses)))),
+            tools: fixture.registry.clone(),
+            authorizer: Arc::new(AllowAll),
+            config: EngineConfig::default(),
+        };
+
+        for _ in 0..16 {
+            if engine.tick_run(fixture.run.id.clone()).await.unwrap() == 0 {
+                break;
+            }
+        }
+
+        let (state, failure, _) = fixture.run_outcome().await;
+        assert_eq!(state, expected_state, "{failure:?}");
+        assert_eq!(
+            failure.map(|failure| failure["code"].clone()),
+            expected_code.map(|code| json!(code))
+        );
+    }
+}

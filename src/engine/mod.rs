@@ -451,7 +451,12 @@ impl Engine {
             .get("model_turns_per_task")
             .copied()
             .unwrap_or(u64::MAX);
-        if self.store.model_attempt_count(frame.id.clone()).await? >= limit {
+        if self
+            .store
+            .task_model_attempt_count(frame.id.clone())
+            .await?
+            >= limit
+        {
             self.store
                 .fail_frame_with_code(frame.id, frame.revision, "model_turn_limit_exceeded")
                 .await?;

@@ -814,9 +814,17 @@ impl PostgresStore {
         Ok(items)
     }
 
-    pub async fn model_attempt_count(&self, frame_id: crate::FrameId) -> Result<u64, StoreError> {
+    /// Counts the model attempts the frame made in its current task, including
+    /// one whose output never arrived. A `goto` keeps the frame, so the task
+    /// starts after the latest attempt that called `complete_task`, the call
+    /// that ends a task; without that boundary, turns spent in one task would
+    /// count against the next.
+    pub async fn task_model_attempt_count(
+        &self,
+        frame_id: crate::FrameId,
+    ) -> Result<u64, StoreError> {
         let row = sqlx::query(
-            "SELECT COUNT(DISTINCT attempt) AS count FROM model_items WHERE frame_id = $1",
+            "SELECT COUNT(DISTINCT attempt) AS count FROM model_items WHERE frame_id = $1 AND attempt > COALESCE((SELECT MAX(c.attempt) FROM model_items c WHERE c.frame_id = $1 AND c.direction = 'output' AND c.item->>'type' = 'function_call' AND c.item->>'name' = 'complete_task'), 0)",
         )
         .bind(*frame_id.as_uuid())
         .fetch_one(&self.pool)
