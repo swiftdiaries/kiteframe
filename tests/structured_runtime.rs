@@ -504,17 +504,21 @@ async fn goto_another_task_runs_that_task_from_a_fresh_model_turn() {
          on answered(answer: string) {{ done answer }} }}"
     );
     let run = start_workflow(&store, "goto", &name, &source).await;
-    let engine = scripted_engine(
-        &store,
-        vec![
+    let model = Arc::new(RecordingModel {
+        responses: Mutex::new(VecDeque::from([
             vec![
                 json!({"type":"function_call","call_id":"c1","name":"complete_task","arguments":{"outcome":"hand_off","fields":{"topic":"rust"}}}),
             ],
             vec![
                 json!({"type":"function_call","call_id":"c2","name":"complete_task","arguments":{"outcome":"answered","fields":{"answer":"second answered"}}}),
             ],
-        ],
-    );
+        ])),
+        requests: Mutex::new(Vec::new()),
+    });
+    let engine = Engine {
+        model: model.clone(),
+        ..scripted_engine(&store, Vec::new())
+    };
 
     for _ in 0..6 {
         engine.tick_run(run.clone()).await.unwrap();
@@ -529,6 +533,17 @@ async fn goto_another_task_runs_that_task_from_a_fresh_model_turn() {
     assert_eq!(
         row.get::<Option<Value>, _>("output"),
         Some(json!("second answered"))
+    );
+    // The second task starts a new conversation with its own bindings; the
+    // first task's complete_task call has no output a provider would accept.
+    let requests = model.requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].instructions, "y");
+    assert_eq!(
+        requests[1].input,
+        vec![
+            json!({"type":"message","role":"user","content":[{"type":"input_text","text":"{\"bindings\":{\"topic\":\"rust\"}}"}]})
+        ]
     );
 }
 

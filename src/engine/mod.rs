@@ -686,12 +686,38 @@ fn model_request(
             "role": "user",
             "content": [{"type": "input_text", "text": bindings}],
         }))
-        .chain(history)
+        .chain(current_task_history(history))
         .collect(),
         tools: std::iter::once(completion_tool_from_schema(completion))
             .chain(run_tools.into_iter().map(model_tool))
             .collect(),
     }
+}
+
+/// A frame keeps one history across `goto`, but a `complete_task` call ends a
+/// task's conversation: the next task gets what it needs through its `goto`
+/// arguments, and a provider rejects the old call because it has no output.
+/// This keeps the items after the last `complete_task` call and puts each tool
+/// output right after its call, since the store lists all outputs after all
+/// model items.
+fn current_task_history(history: Vec<Value>) -> Vec<Value> {
+    let is_output = |item: &Value| item["type"] == "function_call_output";
+    let (outputs, items): (Vec<Value>, Vec<Value>) = history.into_iter().partition(is_output);
+    let mut outputs = outputs
+        .into_iter()
+        .filter_map(|output| Some((output["call_id"].as_str()?.to_owned(), output)))
+        .collect::<std::collections::HashMap<_, _>>();
+    let start = items
+        .iter()
+        .rposition(|item| item["type"] == "function_call" && item["name"] == "complete_task")
+        .map_or(0, |index| index + 1);
+    let mut current = Vec::new();
+    for item in items.into_iter().skip(start) {
+        let output = tool_call_from_item(&item).and_then(|(id, _, _)| outputs.remove(&id));
+        current.push(item);
+        current.extend(output);
+    }
+    current
 }
 
 /// `complete_task` offers every outcome's fields in one object, so a model
@@ -849,6 +875,37 @@ task t(question: string) -> string {
                 .as_str()
                 .expect("description")
                 .contains("answered(answer, note, place), refused(reason)")
+        );
+    }
+
+    #[test]
+    fn history_starts_after_the_last_completion_and_pairs_tool_outputs() {
+        let call = |id: &str, name: &str| json!({"type":"function_call","call_id":id,"name":name,"arguments":"{}"});
+        let output = |id: &str| json!({"type":"function_call_output","call_id":id,"output":id});
+        let thought = json!({"type":"reasoning","summary":[]});
+        // As the store returns it: every model item by attempt, then every
+        // tool output. The first task searched once, then completed and went
+        // to the next task, which has made two searches.
+        let history = vec![
+            call("old", "docs/search"),
+            call("done-1", "complete_task"),
+            thought.clone(),
+            call("new-1", "docs/search"),
+            call("new-2", "docs/search"),
+            output("old"),
+            output("new-1"),
+            output("new-2"),
+        ];
+
+        assert_eq!(
+            super::current_task_history(history),
+            vec![
+                thought,
+                call("new-1", "docs/search"),
+                output("new-1"),
+                call("new-2", "docs/search"),
+                output("new-2"),
+            ]
         );
     }
 
