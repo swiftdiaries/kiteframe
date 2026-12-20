@@ -822,13 +822,17 @@ const DEFAULT_MODEL_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_MAX_RESPONSE_ITEM_BYTES: usize = 1024 * 1024;
 const DEFAULT_ANTHROPIC_MAX_TOKENS: u32 = 8192;
 
-/// Variables that hold Kiteframe's own secrets. `apiKeyEnv` must not name
-/// one, or Kiteframe would send that secret to the provider as its key.
-const KITEFRAME_SECRET_VARIABLES: [&str; 4] = [
+/// Variables that hold Kiteframe's own secrets, including the ACP child
+/// environments, which carry other providers' credentials. `apiKeyEnv` must
+/// not name one, or Kiteframe would send that secret to the provider as its
+/// key. The `*_REQUIRED_ENV_JSON` variables hold only key names.
+const KITEFRAME_SECRET_VARIABLES: [&str; 6] = [
     "DATABASE_URL",
     "KITEFRAME_DATABASE_URL",
     "KITEFRAME_BEARER_TOKEN",
     "KITEFRAME_BEARER_BINDINGS",
+    CODEX_ACP_ENV,
+    DEEPSEEK_ACP_ENV,
 ];
 
 /// The `api` field of the model provider file named by
@@ -1181,6 +1185,8 @@ mod tests {
             "KITEFRAME_DATABASE_URL",
             "KITEFRAME_BEARER_TOKEN",
             "KITEFRAME_BEARER_BINDINGS",
+            "KITEFRAME_CODEX_ACP_ENV_JSON",
+            "KITEFRAME_DSH_ACP_ENV_JSON",
         ] {
             let file = responses.replace("PROVIDER_KEY", variable);
             assert!(
