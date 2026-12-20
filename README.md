@@ -28,7 +28,7 @@ For feature work, use the [testing guide](docs/guides/testing-kiteframe.md).
 ## Local stdio
 
 The local harness requires PostgreSQL, an authenticated local principal, and a
-Responses-compatible model configuration. Builds must also receive
+model provider configuration. Builds must also receive
 `KITEFRAME_SOURCE_REVISION` as the exact full 40-hex commit represented by a
 clean source tree; startup rejects missing, malformed, or placeholder
 provenance, including the former all-zero development revision:
@@ -46,6 +46,32 @@ cargo run --bin kiteframe-harness
 It accepts one ACP message per line over NDJSON. The authenticated connection
 owns the principal, and the session binding cannot be replaced by a command
 payload.
+
+To choose the model API in a file instead, set `KITEFRAME_MODEL_CONFIG` to a
+JSON file such as
+[`config/model-provider.example.json`](config/model-provider.example.json),
+and leave the `KITEFRAME_RESPONSES_` variables unset. Setting both is a startup
+error.
+
+```json
+{
+  "api": "anthropic-messages",
+  "baseUrl": "https://api.anthropic.com/v1",
+  "model": "claude-sonnet-5-5",
+  "apiKeyEnv": "KITEFRAME_ANTHROPIC_API_KEY",
+  "maxTokens": 8192,
+  "timeoutSeconds": 60,
+  "maxResponseItemBytes": 1048576
+}
+```
+
+`api` is `openai-responses` or `anthropic-messages`. The file holds no secret:
+`apiKeyEnv` names the environment variable that holds the key. `maxTokens`
+applies only to `anthropic-messages`; it and the last two fields are optional
+and default to the values shown. Unknown fields are rejected.
+
+Both clients live in the `kiteframe-ai` crate (`crates/kiteframe-ai`), one
+module per wire API.
 
 ## Remote ACP
 

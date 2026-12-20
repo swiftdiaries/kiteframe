@@ -21,7 +21,7 @@ use kiteframe::{
     ContextResultDispatcher, Engine, EngineConfig, EventWaitDispatcher, HarnessConfig, HarnessMode,
     McpLimits, McpManager, PersistedAuthorizer, PostgresStore, TransportKind,
 };
-use kiteframe_ai::{ModelClient, ModelRequest, ResponsesClient};
+use kiteframe_ai::{ModelClient, ModelRequest};
 use tokio::sync::watch;
 
 const PROCESS_LOCK_KEY: i64 = 0x4b_49_54_45_46_52_41_4d;
@@ -219,7 +219,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     let mut process_lock = ProcessLock::acquire(store.pool()).await?;
     let running = async move {
-        let model = Arc::new(ResponsesClient::new(config.model.clone())?);
+        let model = config.model.clone().connect()?;
         let mcp = Arc::new(McpManager::with_store(McpLimits::default(), store.clone()));
         let engine = Arc::new(Engine {
             store: store.clone(),

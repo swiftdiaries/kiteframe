@@ -258,6 +258,7 @@ impl HarnessChild {
             .env("KITEFRAME_RESPONSES_BASE_URL", responses_base_url)
             .env("KITEFRAME_RESPONSES_API_KEY", "process-restart-test")
             .env("KITEFRAME_RESPONSES_MODEL", "test-model")
+            .env_remove("KITEFRAME_MODEL_CONFIG")
             .env("RUST_LOG", "warn")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

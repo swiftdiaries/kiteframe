@@ -1728,6 +1728,7 @@ async fn server_starts_on_a_database_with_a_receipt_stuck_behind_a_closed_sessio
         .env("KITEFRAME_RESPONSES_BASE_URL", "http://127.0.0.1:9/v1")
         .env("KITEFRAME_RESPONSES_API_KEY", "startup-recovery-test")
         .env("KITEFRAME_RESPONSES_MODEL", "test-model")
+        .env_remove("KITEFRAME_MODEL_CONFIG")
         .env("RUST_LOG", "warn")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
