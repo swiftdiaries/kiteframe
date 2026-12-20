@@ -65,6 +65,8 @@ pub enum PolicyError {
     UnsupportedNumber(String),
     #[error("generated Cedar policy is invalid: {0}")]
     Cedar(String),
+    #[error("could not read the session policy from the store: {0}")]
+    Store(#[from] crate::StoreError),
 }
 impl SessionPolicy {
     pub fn validate(&self, catalog: &ToolCatalogSnapshot) -> Result<(), PolicyError> {

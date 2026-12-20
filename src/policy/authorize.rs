@@ -10,7 +10,9 @@ use super::compile::{
 };
 use super::input::{Argument, argument_at};
 use super::{PolicyError, SessionPolicy};
-use crate::{Capability, CatalogEpochId, PolicyRevision, SessionId, ToolCatalogSnapshot};
+use crate::{
+    Capability, CatalogEpochId, PolicyRevision, SessionId, StoreError, ToolCatalogSnapshot,
+};
 
 #[derive(Clone, Debug)]
 pub struct PolicyRequest {
@@ -59,6 +61,45 @@ struct CompiledGeneration {
     authorizer: CedarAuthorizer,
 }
 
+/// The store reads `PersistedAuthorizer` makes. Each read returns a
+/// session's policy, its revision, and its catalog from one snapshot, so the
+/// three always belong to one generation.
+#[async_trait]
+pub trait PolicyStore: Send + Sync {
+    async fn current_policy_and_catalog(
+        &self,
+        session: SessionId,
+    ) -> Result<(SessionPolicy, PolicyRevision, ToolCatalogSnapshot), StoreError>;
+
+    /// `current_policy_and_catalog`, or `None` when the session is still at
+    /// the `known` generation.
+    async fn policy_and_catalog_unless_current(
+        &self,
+        session: SessionId,
+        known: &PolicyGeneration,
+    ) -> Result<Option<(SessionPolicy, PolicyRevision, ToolCatalogSnapshot)>, StoreError>;
+}
+
+/// `Self::` names the inherent store methods, which take precedence over
+/// this impl's, so these calls do not recurse.
+#[async_trait]
+impl PolicyStore for crate::PostgresStore {
+    async fn current_policy_and_catalog(
+        &self,
+        session: SessionId,
+    ) -> Result<(SessionPolicy, PolicyRevision, ToolCatalogSnapshot), StoreError> {
+        Self::current_policy_and_catalog(self, session).await
+    }
+
+    async fn policy_and_catalog_unless_current(
+        &self,
+        session: SessionId,
+        known: &PolicyGeneration,
+    ) -> Result<Option<(SessionPolicy, PolicyRevision, ToolCatalogSnapshot)>, StoreError> {
+        Self::policy_and_catalog_unless_current(self, session, known).await
+    }
+}
+
 /// Sessions whose compiled policy is kept. Past this the cache is emptied
 /// and refills on demand; an entry is only ever a saved recompile.
 const MAX_COMPILED_SESSIONS: usize = 1024;
@@ -70,13 +111,13 @@ const MAX_COMPILED_SESSIONS: usize = 1024;
 /// compiled policy of a session is reused until that session's policy
 /// revision or catalog epoch moves.
 pub struct PersistedAuthorizer {
-    store: Arc<crate::PostgresStore>,
+    store: Arc<dyn PolicyStore>,
     compiled: Mutex<HashMap<SessionId, Arc<CompiledGeneration>>>,
 }
 
 impl PersistedAuthorizer {
     #[must_use]
-    pub fn new(store: Arc<crate::PostgresStore>) -> Self {
+    pub fn new(store: Arc<dyn PolicyStore>) -> Self {
         Self {
             store,
             compiled: Mutex::new(HashMap::new()),
@@ -84,25 +125,23 @@ impl PersistedAuthorizer {
     }
 
     async fn pinned(&self, session: &SessionId) -> Result<Arc<CompiledGeneration>, PolicyError> {
-        let store_error = |error: crate::StoreError| PolicyError::Cedar(error.to_string());
         let cached = self.compiled().get(session).cloned();
         let (policy, revision, catalog) = match cached {
             Some(cached) => {
                 match self
                     .store
                     .policy_and_catalog_unless_current(session.clone(), &cached.generation)
-                    .await
-                    .map_err(store_error)?
+                    .await?
                 {
                     None => return Ok(cached),
                     Some(loaded) => loaded,
                 }
             }
-            None => self
-                .store
-                .current_policy_and_catalog(session.clone())
-                .await
-                .map_err(store_error)?,
+            None => {
+                self.store
+                    .current_policy_and_catalog(session.clone())
+                    .await?
+            }
         };
         let compiled = Arc::new(CompiledGeneration {
             generation: PolicyGeneration {
@@ -265,5 +304,154 @@ mod tests {
     fn no_matching_policy_needs_permission() {
         let decision = hand_written("").decide(&request()).expect("evaluate");
         assert_eq!(decision, PolicyDecision::NeedsPermission);
+    }
+
+    /// Serves one session's current generation, or `SessionNotFound` when
+    /// it holds none.
+    struct FakePolicyStore(Mutex<Option<(SessionPolicy, PolicyRevision, ToolCatalogSnapshot)>>);
+
+    impl FakePolicyStore {
+        fn set(&self, policy: SessionPolicy, revision: u64, catalog: &ToolCatalogSnapshot) {
+            *self.0.lock().unwrap() =
+                Some((policy, PolicyRevision::new(revision), catalog.clone()));
+        }
+    }
+
+    #[async_trait]
+    impl PolicyStore for FakePolicyStore {
+        async fn current_policy_and_catalog(
+            &self,
+            _session: SessionId,
+        ) -> Result<(SessionPolicy, PolicyRevision, ToolCatalogSnapshot), StoreError> {
+            self.0
+                .lock()
+                .unwrap()
+                .clone()
+                .ok_or(StoreError::SessionNotFound)
+        }
+
+        async fn policy_and_catalog_unless_current(
+            &self,
+            session: SessionId,
+            known: &PolicyGeneration,
+        ) -> Result<Option<(SessionPolicy, PolicyRevision, ToolCatalogSnapshot)>, StoreError>
+        {
+            let current = self.current_policy_and_catalog(session).await?;
+            Ok(
+                (current.1 != known.revision || current.2.epoch_id() != &known.catalog_epoch)
+                    .then_some(current),
+            )
+        }
+    }
+
+    fn catalog(session: &SessionId, description: &str) -> ToolCatalogSnapshot {
+        let tool = crate::CatalogTool::new(
+            "docs/search",
+            "docs",
+            description,
+            crate::ClosedSchema::object("input", Default::default()),
+            crate::ClosedSchema::object("output", Default::default()),
+            BTreeSet::new(),
+            crate::EffectKind::ReadOnly,
+            crate::RecoverySupport::NotRequired,
+        )
+        .unwrap();
+        ToolCatalogSnapshot::new(session.clone(), uuid::Uuid::now_v7(), [tool]).unwrap()
+    }
+
+    fn search_policy(effect: crate::PolicyEffect) -> SessionPolicy {
+        SessionPolicy {
+            version: 1,
+            rules: vec![crate::PolicyRule {
+                rule_id: "search".to_owned(),
+                effect,
+                target: crate::PolicyTarget::Tool {
+                    names: BTreeSet::from(["docs/search".to_owned()]),
+                },
+                input: std::collections::BTreeMap::new(),
+            }],
+        }
+    }
+
+    fn search(catalog: &ToolCatalogSnapshot) -> PolicyRequest {
+        PolicyRequest {
+            session: catalog.session_id().clone(),
+            qualified_name: "docs/search".to_owned(),
+            descriptor_digest: catalog.tools()["docs/search"]
+                .descriptor_digest()
+                .to_owned(),
+            capabilities: vec![],
+            arguments: serde_json::json!({}),
+        }
+    }
+
+    async fn evaluate(
+        authorizer: &PersistedAuthorizer,
+        request: &PolicyRequest,
+    ) -> (PolicyDecision, u64) {
+        let evaluation = authorizer.authorize(request).await.unwrap();
+        (evaluation.decision, evaluation.policy_revision.get())
+    }
+
+    #[tokio::test]
+    async fn persisted_authorizer_recompiles_when_the_revision_or_catalog_moves() {
+        use crate::PolicyEffect::{Forbid, Permit};
+        let session = SessionId::new(uuid::Uuid::now_v7());
+        let first = catalog(&session, "first");
+        let store = Arc::new(FakePolicyStore(Mutex::new(None)));
+        store.set(search_policy(Permit), 1, &first);
+        let authorizer = PersistedAuthorizer::new(store.clone());
+
+        assert_eq!(
+            evaluate(&authorizer, &search(&first)).await,
+            (PolicyDecision::Allow, 1)
+        );
+        assert_eq!(
+            evaluate(&authorizer, &search(&first)).await,
+            (PolicyDecision::Allow, 1)
+        );
+
+        store.set(search_policy(Forbid), 2, &first);
+        assert_eq!(
+            evaluate(&authorizer, &search(&first)).await,
+            (
+                PolicyDecision::Forbid {
+                    rule_ids: vec!["search".to_owned()]
+                },
+                2
+            ),
+            "a cached policy outlived its revision"
+        );
+
+        // A permit binds the descriptor digest it was compiled against, so
+        // only a recompile against the new catalog allows the new digest.
+        store.set(search_policy(Permit), 3, &first);
+        assert_eq!(
+            evaluate(&authorizer, &search(&first)).await,
+            (PolicyDecision::Allow, 3)
+        );
+        let second = catalog(&session, "second");
+        store.set(search_policy(Permit), 3, &second);
+        assert_eq!(
+            evaluate(&authorizer, &search(&second)).await,
+            (PolicyDecision::Allow, 3),
+            "a cached policy outlived its catalog epoch"
+        );
+    }
+
+    #[tokio::test]
+    async fn persisted_authorizer_reports_a_store_failure_as_a_store_error() {
+        let session = SessionId::new(uuid::Uuid::now_v7());
+        let authorizer = PersistedAuthorizer::new(Arc::new(FakePolicyStore(Mutex::new(None))));
+
+        let error = authorizer
+            .authorize(&search(&catalog(&session, "search")))
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(error, PolicyError::Store(StoreError::SessionNotFound)),
+            "{error:?}"
+        );
     }
 }

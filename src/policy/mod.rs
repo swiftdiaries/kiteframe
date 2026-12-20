@@ -7,7 +7,7 @@ mod types;
 
 pub use authorize::{
     CedarAuthorizer, PersistedAuthorizer, PolicyDecision, PolicyEvaluation, PolicyGeneration,
-    PolicyRequest, SessionAuthorizer,
+    PolicyRequest, PolicyStore, SessionAuthorizer,
 };
 pub use compile::{CompiledPolicy, compile};
 #[cfg(feature = "test-support")]
