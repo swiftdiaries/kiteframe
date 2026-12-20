@@ -33,7 +33,7 @@ use serde_json::{Map, Value, json};
 
 use crate::{
     ApiKey, ModelClient, ModelError, ModelRequest, ModelResponse, connection::Connection,
-    tool_names::ToolNames,
+    tool_names::ToolNames, tool_output::tool_output_text,
 };
 
 /// The Messages API version this module speaks.
@@ -307,13 +307,9 @@ fn place_tool_results<'a>(
 ) {
     for call_id in pending.drain(..) {
         if let Some(output) = outputs.remove(call_id) {
-            let content = match output {
-                Value::String(text) => text.clone(),
-                other => other.to_string(),
-            };
             turns.push(
                 Role::User,
-                json!({"type": "tool_result", "tool_use_id": call_id, "content": content}),
+                json!({"type": "tool_result", "tool_use_id": call_id, "content": tool_output_text(output)}),
             );
         }
     }
