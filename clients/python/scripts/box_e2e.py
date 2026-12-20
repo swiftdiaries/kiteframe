@@ -32,6 +32,8 @@ print = functools.partial(print, flush=True)  # keep output if the script is kil
 
 URL = sys.argv[1] if len(sys.argv) > 1 else "https://kiteframe--swiftdiaries.onamp.dev"
 TERMINAL = {"completed", "failed", "cancelled", "outcome_unknown"}
+DEADLINE_SECONDS = 120
+CANCEL_TIMEOUT_SECONDS = 10
 
 SCENARIOS = [
     (
@@ -77,6 +79,36 @@ task summarize(text: string, label: string) -> string {
 ]
 
 
+async def cancel(client: Kiteframe, run_id: uuid.UUID) -> None:
+    """Cancel a run so it stops using the server's model and execution capacity.
+
+    The client has no cancel method yet, so this sends the RPC directly.
+    """
+    try:
+        async with asyncio.timeout(CANCEL_TIMEOUT_SECONDS):
+            await client._transport.request(
+                "_kiteframe/run/cancel",
+                {
+                    "sessionId": str(client.session_id),
+                    "runId": str(run_id),
+                    "reason": "box_e2e deadline exceeded",
+                    "idempotencyKey": f"box-e2e-cancel-{run_id}",
+                },
+            )
+        print(f"  cancelled run {run_id}")
+    except Exception as error:  # noqa: BLE001 - the check already failed; report and move on
+        # The run may have finished after the deadline; the server refuses to cancel it then.
+        try:
+            async with asyncio.timeout(CANCEL_TIMEOUT_SECONDS):
+                state = (await client.get(run_id)).state
+        except Exception:  # noqa: BLE001 - fall through to the manual-cancel message
+            state = None
+        if state in TERMINAL:
+            print(f"  run {run_id} ended as {state} before it could be cancelled")
+        else:
+            print(f"  could not cancel run {run_id}: {error!r}; cancel it by hand")
+
+
 async def run_scenario(
     client: Kiteframe, name: str, inputs: dict, source: str, expected: list[str]
 ) -> bool:
@@ -87,21 +119,27 @@ async def run_scenario(
     print(f"[{name}] run {run.id}")
     kinds: list[str] = []
     cursor = 0
-    while True:
-        page = await client.events(run.id, after=cursor)
-        for event in page.events:
-            kinds.append(event.kind)
-            print(f"  #{event.sequence} {event.kind} {json.dumps(dict(event.metadata))[:200]}")
-        cursor = page.cursor
-        if run.state in TERMINAL and not page.events:
-            break
-        run = await client.get(run.id)
-        if time.monotonic() - started > 120:
-            print(
-                f"[{name}] FAIL: still {run.state} after 120s; cancel it so it cannot hold up the Box"
-            )
-            return False
-        await asyncio.sleep(1)
+    try:
+        # Bound every request too: a server can keep the socket open and stop replying.
+        async with asyncio.timeout(DEADLINE_SECONDS):
+            while True:
+                page = await client.events(run.id, after=cursor)
+                for event in page.events:
+                    kinds.append(event.kind)
+                    metadata = json.dumps(dict(event.metadata))[:200]
+                    print(f"  #{event.sequence} {event.kind} {metadata}")
+                cursor = page.cursor
+                if run.state in TERMINAL and not page.events:
+                    break
+                run = await client.get(run.id)
+                await asyncio.sleep(1)
+    except TimeoutError:
+        print(
+            f"[{name}] FAIL: no result within {DEADLINE_SECONDS}s "
+            f"(last seen state: {run.state}); cancelling the run"
+        )
+        await cancel(client, run.id)
+        return False
     missing = [
         kind for kind in expected if kind not in kinds or kinds.count(kind) < expected.count(kind)
     ]
