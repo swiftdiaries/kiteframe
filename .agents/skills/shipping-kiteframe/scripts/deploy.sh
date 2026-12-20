@@ -46,16 +46,15 @@ rm -f "$out"
 
 token="$(openssl rand -hex 24)"
 umask 077
-# The service sources this file with bash, so every value is single-quoted.
-cat >"$release/env" <<EOF
-KITEFRAME_DATABASE_URL='$db_url'
-KITEFRAME_BIND='127.0.0.1:$harness_port'
-KITEFRAME_TLS_TERMINATED='true'
-KITEFRAME_BEARER_BINDINGS='[{"secret":"$token","principal":"ship-smoke"}]'
-KITEFRAME_RESPONSES_BASE_URL='http://127.0.0.1:$responses_port/v1'
-KITEFRAME_RESPONSES_API_KEY='fake-responses-key'
-KITEFRAME_RESPONSES_MODEL='test-model'
-EOF
+# The service sources this file with bash, so %q escapes every value.
+printf '%s=%q\n' \
+  KITEFRAME_DATABASE_URL "$db_url" \
+  KITEFRAME_BIND "127.0.0.1:$harness_port" \
+  KITEFRAME_TLS_TERMINATED true \
+  KITEFRAME_BEARER_BINDINGS "[{\"secret\":\"$token\",\"principal\":\"ship-smoke\"}]" \
+  KITEFRAME_RESPONSES_BASE_URL "http://127.0.0.1:$responses_port/v1" \
+  KITEFRAME_RESPONSES_API_KEY fake-responses-key \
+  KITEFRAME_RESPONSES_MODEL test-model >"$release/env"
 umask 022
 
 step "Starting services"
