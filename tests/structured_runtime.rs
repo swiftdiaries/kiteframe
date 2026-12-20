@@ -35,6 +35,15 @@ struct RecordingModel {
     requests: Mutex<Vec<ModelRequest>>,
 }
 
+struct FailingModel(Mutex<Option<ModelError>>);
+
+#[async_trait]
+impl ModelClient for FailingModel {
+    async fn respond(&self, _request: ModelRequest) -> Result<ModelResponse, ModelError> {
+        Err(self.0.lock().unwrap().take().expect("one model call"))
+    }
+}
+
 struct SlowModel;
 
 #[async_trait]
@@ -591,4 +600,144 @@ async fn unusable_model_output_fails_the_run_instead_of_stalling_it() {
         assert_eq!(row.get::<String, _>("state"), "failed", "{code}");
         assert_eq!(row.get::<Value, _>("failure")["code"], code);
     }
+}
+
+#[tokio::test]
+async fn failed_model_call_fails_the_run_with_its_kind_code_instead_of_stranding_it() {
+    let Ok(database_url) = std::env::var("DATABASE_URL") else {
+        return;
+    };
+    let store = Arc::new(PostgresStore::connect(&database_url).await.unwrap());
+    let cases = [
+        (ModelError::RateLimited, "model_rate_limited"),
+        (
+            ModelError::Unavailable("offline".to_owned()),
+            "model_unavailable",
+        ),
+        (ModelError::Timeout, "model_timeout"),
+        (
+            ModelError::Protocol("bad body".to_owned()),
+            "model_protocol_error",
+        ),
+        (
+            ModelError::Configuration("no key".to_owned()),
+            "model_configuration_error",
+        ),
+    ];
+    for (error, code) in cases {
+        let name = format!("modelerror{}", Uuid::now_v7().simple());
+        let source = format!(
+            "workflow {name}() -> string {{ start t() }} \
+             task t() -> string {{ prompt \"\"\"x\"\"\" tools [] \
+             on answered(answer: string) {{ done answer }} }}"
+        );
+        let run = start_workflow(&store, "modelerror", &name, &source).await;
+        let engine = Engine {
+            model: Arc::new(FailingModel(Mutex::new(Some(error)))),
+            ..scripted_engine(&store, Vec::new())
+        };
+
+        assert_eq!(engine.tick_run(run.clone()).await.unwrap(), 1, "{code}");
+
+        let row = sqlx::query(
+            "SELECT r.state, r.failure, f.state AS frame_state FROM runs r \
+             JOIN frames f ON f.run_id = r.id WHERE r.id = $1",
+        )
+        .bind(*run.as_uuid())
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(row.get::<String, _>("state"), "failed", "{code}");
+        assert_eq!(row.get::<String, _>("frame_state"), "failed", "{code}");
+        assert_eq!(row.get::<Value, _>("failure"), json!({"code": code}));
+        let failed_events: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM events WHERE run_id = $1 AND kind = 'run.failed' \
+             AND metadata->>'code' = $2",
+        )
+        .bind(*run.as_uuid())
+        .bind(code)
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(failed_events, 1, "{code}");
+    }
+}
+
+#[tokio::test]
+async fn recovery_requeues_a_model_call_interrupted_after_a_goto() {
+    let Ok(database_url) = std::env::var("DATABASE_URL") else {
+        return;
+    };
+    let store = Arc::new(PostgresStore::connect(&database_url).await.unwrap());
+    let name = format!("recovergoto{}", Uuid::now_v7().simple());
+    let source = format!(
+        "workflow {name}() -> string {{ start first() }} \
+         task first() -> string {{ prompt \"\"\"x\"\"\" tools [] \
+         on hand_off(topic: string) {{ goto second(topic: topic) }} }} \
+         task second(topic: string) -> string {{ prompt \"\"\"y\"\"\" tools [] \
+         on answered(answer: string) {{ done answer }} }}"
+    );
+    let run = start_workflow(&store, "recovergoto", &name, &source).await;
+    let engine = scripted_engine(
+        &store,
+        vec![
+            vec![
+                json!({"type":"function_call","call_id":"c1","name":"complete_task","arguments":{"outcome":"hand_off","fields":{"topic":"rust"}}}),
+            ],
+            vec![
+                json!({"type":"function_call","call_id":"c2","name":"complete_task","arguments":{"outcome":"answered","fields":{"answer":"recovered"}}}),
+            ],
+        ],
+    );
+    // The first model turn completes `first`, and the next tick applies its
+    // goto, leaving the same frame runnable in `second`.
+    assert_eq!(engine.tick_run(run.clone()).await.unwrap(), 1);
+    assert_eq!(engine.tick_run(run.clone()).await.unwrap(), 1);
+    let frame = store
+        .runnable_frames_for_run(run.clone(), 8)
+        .await
+        .unwrap()
+        .pop()
+        .expect("frame runnable after goto");
+    assert_eq!(frame.task_name, "second");
+    assert_eq!(frame.outcome_name, None);
+    // The process dies during the second task's model call: the attempt's
+    // input is durable and its output never arrives.
+    let attempt = store
+        .begin_model_attempt(frame.id.clone(), frame.revision, json!({}))
+        .await
+        .unwrap();
+    assert_eq!(attempt.attempt, 2);
+    assert!(
+        store
+            .runnable_frames_for_run(run.clone(), 8)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Each page requeues what it finds, so paging ends once one comes back
+    // short; other tests' interrupted frames may share the page.
+    while store.requeue_uncommitted_model_attempts(256).await.unwrap() == 256 {}
+
+    let requeued = store
+        .runnable_frames_for_run(run.clone(), 8)
+        .await
+        .unwrap()
+        .pop()
+        .expect("interrupted frame requeued");
+    assert_eq!(requeued.id, frame.id);
+    assert_eq!(requeued.task_name, "second");
+    assert_eq!(engine.tick_run(run.clone()).await.unwrap(), 1);
+    assert_eq!(engine.tick_run(run.clone()).await.unwrap(), 1);
+    let row = sqlx::query("SELECT state, output FROM runs WHERE id = $1")
+        .bind(*run.as_uuid())
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(row.get::<String, _>("state"), "completed");
+    assert_eq!(
+        row.get::<Option<Value>, _>("output"),
+        Some(json!("recovered"))
+    );
 }

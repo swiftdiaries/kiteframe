@@ -910,14 +910,20 @@ impl PostgresStore {
             .collect())
     }
 
+    /// Makes runnable again each running frame whose latest model attempt has
+    /// its input but no output and that waits on no tool call: the process
+    /// died during that model call. Only the latest attempt counts, because a
+    /// frame keeps its earlier attempts' output across tool rounds and `goto`;
+    /// judging all attempts would strand a frame that crashed on any attempt
+    /// after its first.
     pub async fn requeue_uncommitted_model_attempts(&self, limit: i64) -> Result<u64, StoreError> {
         let mut tx = self.pool.begin().await?;
         let limit = limit.clamp(1, 256);
-        let run_ids = sqlx::query_scalar::<_, uuid::Uuid>("SELECT r.id FROM runs r WHERE EXISTS (SELECT 1 FROM frames f WHERE f.run_id = r.id AND f.state = 'running' AND EXISTS (SELECT 1 FROM model_items m WHERE m.frame_id = f.id AND m.direction = 'input') AND NOT EXISTS (SELECT 1 FROM tool_calls t WHERE t.frame_id = f.id AND t.state IN ('intent', 'running', 'waiting_for_permission')) AND NOT EXISTS (SELECT 1 FROM model_items m WHERE m.frame_id = f.id AND m.direction = 'output')) ORDER BY r.id LIMIT $1 FOR UPDATE OF r SKIP LOCKED")
+        let run_ids = sqlx::query_scalar::<_, uuid::Uuid>("SELECT r.id FROM runs r WHERE EXISTS (SELECT 1 FROM frames f WHERE f.run_id = r.id AND f.state = 'running' AND EXISTS (SELECT 1 FROM model_items m WHERE m.frame_id = f.id AND m.direction = 'input' AND m.attempt = (SELECT MAX(l.attempt) FROM model_items l WHERE l.frame_id = f.id) AND NOT EXISTS (SELECT 1 FROM model_items o WHERE o.frame_id = f.id AND o.attempt = m.attempt AND o.direction = 'output')) AND NOT EXISTS (SELECT 1 FROM tool_calls t WHERE t.frame_id = f.id AND t.state IN ('intent', 'running', 'waiting_for_permission'))) ORDER BY r.id LIMIT $1 FOR UPDATE OF r SKIP LOCKED")
             .bind(limit)
             .fetch_all(&mut *tx)
             .await?;
-        let frames = sqlx::query("SELECT f.id, f.run_id FROM frames f WHERE f.run_id = ANY($1) AND f.state = 'running' AND EXISTS (SELECT 1 FROM model_items m WHERE m.frame_id = f.id AND m.direction = 'input') AND NOT EXISTS (SELECT 1 FROM tool_calls t WHERE t.frame_id = f.id AND t.state IN ('intent', 'running', 'waiting_for_permission')) AND NOT EXISTS (SELECT 1 FROM model_items m WHERE m.frame_id = f.id AND m.direction = 'output') ORDER BY f.id LIMIT $2 FOR UPDATE OF f SKIP LOCKED")
+        let frames = sqlx::query("SELECT f.id, f.run_id FROM frames f WHERE f.run_id = ANY($1) AND f.state = 'running' AND EXISTS (SELECT 1 FROM model_items m WHERE m.frame_id = f.id AND m.direction = 'input' AND m.attempt = (SELECT MAX(l.attempt) FROM model_items l WHERE l.frame_id = f.id) AND NOT EXISTS (SELECT 1 FROM model_items o WHERE o.frame_id = f.id AND o.attempt = m.attempt AND o.direction = 'output')) AND NOT EXISTS (SELECT 1 FROM tool_calls t WHERE t.frame_id = f.id AND t.state IN ('intent', 'running', 'waiting_for_permission')) ORDER BY f.id LIMIT $2 FOR UPDATE OF f SKIP LOCKED")
             .bind(&run_ids)
             .bind(limit)
             .fetch_all(&mut *tx)

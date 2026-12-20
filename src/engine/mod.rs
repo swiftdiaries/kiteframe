@@ -24,7 +24,7 @@ use crate::{
     PolicyDecision, PolicyRequest, PolicyRevision, PostgresStore, RecoverySupport,
     SessionAuthorizer, StoreError, ToolResolver, ToolStatus,
 };
-use kiteframe_ai::{ModelClient, ModelRequest};
+use kiteframe_ai::{ModelClient, ModelErrorKind, ModelRequest};
 
 use crate::agent::completion_result_schema;
 use crate::harness::{
@@ -488,10 +488,26 @@ impl Engine {
         .await?;
         let response = match metered {
             Metered::RunEnded => return Ok(()),
+            // The attempt's input is already durable, so returning the provider
+            // error would leave the frame running with no output for good:
+            // the scheduler never picks it up again. The frame fails instead.
             Metered::Done {
-                value,
+                value: Err(error),
                 exhausted: false,
-            } => value.map_err(|error| StoreError::InvalidData(error.to_string()))?,
+            } => {
+                self.store
+                    .fail_frame_with_code(
+                        frame.id,
+                        attempt.revision,
+                        model_error_code(error.kind()),
+                    )
+                    .await?;
+                return Ok(());
+            }
+            Metered::Done {
+                value: Ok(response),
+                exhausted: false,
+            } => response,
             Metered::Exhausted
             | Metered::TimedOut
             | Metered::Done {
@@ -651,6 +667,18 @@ impl Engine {
             Approval::Ask { provider_call_id },
         )
         .await
+    }
+}
+
+/// The failure code a frame and its run record when the model call fails.
+/// These strings are persisted in `failure`, so renaming one is a migration.
+fn model_error_code(kind: ModelErrorKind) -> &'static str {
+    match kind {
+        ModelErrorKind::Configuration => "model_configuration_error",
+        ModelErrorKind::RateLimited => "model_rate_limited",
+        ModelErrorKind::Unavailable => "model_unavailable",
+        ModelErrorKind::Timeout => "model_timeout",
+        ModelErrorKind::Protocol => "model_protocol_error",
     }
 }
 
