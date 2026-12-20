@@ -1,0 +1,70 @@
+#!/usr/bin/env bash
+# Prepares an Amp orb to build, test, and run kiteframe: the pinned Rust
+# toolchain, PostgreSQL 16 (CI pins 16 and tests/ci/isolated_database.py
+# rejects any other major version), and the client dependencies.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+step() { echo "==> $1 ($(date +%T))"; }
+
+if ! dpkg -s postgresql-16 build-essential pkg-config >/dev/null 2>&1; then
+  step "Installing PostgreSQL 16 and build tools"
+  codename="$(. /etc/os-release && echo "$VERSION_CODENAME")"
+  sudo install -d /usr/share/postgresql-common/pgdg
+  sudo curl --compressed -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
+    https://www.postgresql.org/media/keys/ACCC4CF8.asc
+  echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt ${codename}-pgdg main" |
+    sudo tee /etc/apt/sources.list.d/pgdg.list >/dev/null
+  sudo apt-get update -qq
+  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq postgresql-16 build-essential pkg-config
+fi
+
+step "Configuring PostgreSQL 16 for disposable test data"
+sudo systemctl enable --now postgresql >/dev/null
+sudo pg_ctlcluster 16 main start 2>/dev/null || true
+sudo -u postgres psql -q -v ON_ERROR_STOP=1 <<'SQL'
+ALTER USER postgres PASSWORD 'postgres';
+ALTER SYSTEM SET fsync = off;
+ALTER SYSTEM SET synchronous_commit = off;
+ALTER SYSTEM SET full_page_writes = off;
+ALTER SYSTEM SET max_connections = 500;
+SQL
+# Only max_connections needs a restart; a restart on a warm orb would drop
+# a deployed harness's connections.
+if [ "$(sudo -u postgres psql -tAc 'SHOW max_connections')" != 500 ]; then
+  sudo pg_ctlcluster 16 main restart
+else
+  sudo pg_ctlcluster 16 main reload
+fi
+if [ "$(sudo -u postgres psql -tAc "SELECT 1 FROM pg_database WHERE datname = 'kiteframe'")" != 1 ]; then
+  sudo -u postgres createdb kiteframe
+fi
+
+if ! command -v rustup >/dev/null 2>&1 && [ ! -x "$HOME/.cargo/bin/rustup" ]; then
+  step "Installing rustup"
+  curl --compressed --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs |
+    sh -s -- -y --profile minimal --default-toolchain none --no-modify-path
+fi
+export PATH="$HOME/.cargo/bin:$PATH"
+for profile in "$HOME/.bash_profile" "$HOME/.profile"; do
+  if ! grep -Fq '.cargo/bin' "$profile" 2>/dev/null; then
+    echo 'export PATH="$HOME/.cargo/bin:$PATH"' >>"$profile"
+  fi
+done
+
+step "Installing the pinned Rust toolchain"
+rustup toolchain install # reads rust-toolchain.toml
+
+step "Fetching Rust and client dependencies"
+cargo fetch --locked
+(cd clients/typescript && bun install --frozen-lockfile)
+uv python install 3.11
+
+step "Pre-building the workspace and the Python client's wheel"
+KITEFRAME_SOURCE_REVISION="$(git rev-parse HEAD)"
+export KITEFRAME_SOURCE_REVISION
+cargo build --all-targets --all-features
+cargo build --bin kiteframe-harness
+uv sync --project clients/python
+
+step "Done"
