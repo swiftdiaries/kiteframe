@@ -59,7 +59,7 @@ proves which behaviour, read
   `Capability::from_deployment_tag` (`src/domain.rs`) and
   `HarnessInvocationState::parse` reject any string they do not name.
 - **The default implementation denies.** `AgentKernel::with_harness_registry_routes`
-  (`src/engine/harness.rs`) installs `DenyContextArtifactContentLoader`
+  (`src/agent/kernel.rs`) installs `DenyContextArtifactContentLoader`
   (`src/context_bundle.rs`); content loading has to be turned on, not off.
 - **An unknown outcome is not a success.** When the harness lifecycle closes
   without a terminal, `invoke_registered_managed_from_sequence_with_acceptance_barrier`

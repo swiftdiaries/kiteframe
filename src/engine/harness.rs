@@ -4,7 +4,15 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[cfg(feature = "test-support")]
-use crate::harness::HarnessEventEnvelope;
+mod test_support;
+
+#[cfg(feature = "test-support")]
+use self::test_support::FaultInjectingHarnessEventSink;
+#[cfg(feature = "test-support")]
+pub use self::test_support::{
+    HarnessDispatcherTestBarrier, HarnessDispatcherTestBarrierPoint, HarnessDispatcherTestFault,
+    HarnessDispatcherTestFaultPoint,
+};
 use crate::harness::{
     HarnessApprovalBroker, HarnessEventSink, HarnessFailure, HarnessInvocationId,
     HarnessInvocationRequest, HarnessRegistry, HarnessRouteTable, HarnessTerminal,
@@ -20,9 +28,9 @@ use crate::store::{
 use crate::{
     AgentCommandState, AgentKernel, ClaimAgentCommand, CompleteAgentCommand,
     ContextArtifactContentLoader, ContextBundle, ContextBundleRequest, ContextTruncation,
-    DenyContextArtifactContentLoader, EvidenceId, FailAgentCommand, GoalPhase, IdempotencyKey,
-    KernelCommandPayload, MAX_CONTEXT_BUNDLE_INPUT_BYTES, OperationalStatus, PrincipalId,
-    RuntimeEvent, StoreError, TaskLifecycle,
+    EvidenceId, FailAgentCommand, GoalPhase, IdempotencyKey, KernelCommandPayload,
+    MAX_CONTEXT_BUNDLE_INPUT_BYTES, OperationalStatus, PrincipalId, RuntimeEvent, StoreError,
+    TaskLifecycle,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -58,141 +66,6 @@ pub struct HarnessRecoveryReport {
     pub terminal: u64,
 }
 
-#[cfg(feature = "test-support")]
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum HarnessDispatcherTestBarrierPoint {
-    BeforeJournalInsert,
-    AfterPrepare,
-    AfterContextBundleFence,
-    AfterAttemptReservation,
-    BeforeOwnedReconciliation,
-    AfterRetryCommit,
-    BeforeCommandTerminal,
-    AfterCommandTerminal,
-}
-
-#[cfg(feature = "test-support")]
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-pub enum HarnessDispatcherTestFaultPoint {
-    WorkspaceLoad,
-    EventLoad,
-    EventPersistence,
-    RegistryBoundary,
-    CancellationPoll,
-    TerminalSettlement,
-    LifecycleAudit,
-    Reconciliation,
-}
-
-#[cfg(feature = "test-support")]
-pub struct HarnessDispatcherTestFault {
-    armed: std::sync::atomic::AtomicBool,
-    pending: Mutex<BTreeSet<HarnessDispatcherTestFaultPoint>>,
-    fired: Mutex<BTreeSet<HarnessDispatcherTestFaultPoint>>,
-}
-
-#[cfg(feature = "test-support")]
-impl HarnessDispatcherTestFault {
-    #[must_use]
-    pub fn new(points: impl IntoIterator<Item = HarnessDispatcherTestFaultPoint>) -> Self {
-        Self::with_armed(points, true)
-    }
-
-    #[must_use]
-    pub fn new_disarmed(points: impl IntoIterator<Item = HarnessDispatcherTestFaultPoint>) -> Self {
-        Self::with_armed(points, false)
-    }
-
-    fn with_armed(
-        points: impl IntoIterator<Item = HarnessDispatcherTestFaultPoint>,
-        armed: bool,
-    ) -> Self {
-        Self {
-            armed: std::sync::atomic::AtomicBool::new(armed),
-            pending: Mutex::new(points.into_iter().collect()),
-            fired: Mutex::new(BTreeSet::new()),
-        }
-    }
-
-    pub fn arm(&self) {
-        self.armed.store(true, std::sync::atomic::Ordering::Release);
-    }
-
-    #[must_use]
-    pub fn fired(&self, point: HarnessDispatcherTestFaultPoint) -> bool {
-        self.fired
-            .lock()
-            .expect("dispatcher test fault lock is not poisoned")
-            .contains(&point)
-    }
-
-    fn fail(&self, point: HarnessDispatcherTestFaultPoint) -> Result<(), StoreError> {
-        if !self.armed.load(std::sync::atomic::Ordering::Acquire)
-            || !self
-                .pending
-                .lock()
-                .expect("dispatcher test fault lock is not poisoned")
-                .remove(&point)
-        {
-            return Ok(());
-        }
-        self.fired
-            .lock()
-            .expect("dispatcher test fault lock is not poisoned")
-            .insert(point);
-        Err(StoreError::InvalidData(format!(
-            "injected owned harness dispatcher fault at {point:?}"
-        )))
-    }
-}
-
-#[cfg(feature = "test-support")]
-pub struct HarnessDispatcherTestBarrier {
-    point: HarnessDispatcherTestBarrierPoint,
-    entered: std::sync::atomic::AtomicBool,
-    released: std::sync::atomic::AtomicBool,
-    entered_notify: tokio::sync::Notify,
-    release_notify: tokio::sync::Notify,
-}
-
-#[cfg(feature = "test-support")]
-impl HarnessDispatcherTestBarrier {
-    #[must_use]
-    pub fn new(point: HarnessDispatcherTestBarrierPoint) -> Self {
-        Self {
-            point,
-            entered: std::sync::atomic::AtomicBool::new(false),
-            released: std::sync::atomic::AtomicBool::new(false),
-            entered_notify: tokio::sync::Notify::new(),
-            release_notify: tokio::sync::Notify::new(),
-        }
-    }
-
-    pub async fn wait_until_entered(&self) {
-        while !self.entered.load(std::sync::atomic::Ordering::Acquire) {
-            self.entered_notify.notified().await;
-        }
-    }
-
-    pub fn release(&self) {
-        self.released
-            .store(true, std::sync::atomic::Ordering::Release);
-        self.release_notify.notify_waiters();
-    }
-
-    async fn pause(&self, point: HarnessDispatcherTestBarrierPoint) {
-        if self.point != point {
-            return;
-        }
-        self.entered
-            .store(true, std::sync::atomic::Ordering::Release);
-        self.entered_notify.notify_waiters();
-        while !self.released.load(std::sync::atomic::Ordering::Acquire) {
-            self.release_notify.notified().await;
-        }
-    }
-}
-
 pub struct AgentCommandDispatcher {
     kernel: Arc<AgentKernel>,
     registry: Arc<HarnessRegistry>,
@@ -208,48 +81,30 @@ pub struct AgentCommandDispatcher {
     test_fault: Mutex<Option<Arc<HarnessDispatcherTestFault>>>,
 }
 
-impl AgentKernel {
-    #[must_use]
-    pub fn with_harness_registry(
-        self: Arc<Self>,
-        registry: Arc<HarnessRegistry>,
-        approvals: Arc<dyn HarnessApprovalBroker>,
-    ) -> AgentCommandDispatcher {
-        let builtin = registry
-            .sole_profile_id_for_transport(HarnessTransport::Builtin)
-            .expect("one built-in harness profile must be registered");
-        self.with_harness_registry_routes(
-            registry,
-            approvals,
-            HarnessRouteTable::new(builtin.clone(), builtin),
-        )
-    }
-
-    #[must_use]
-    pub fn with_harness_registry_routes(
-        self: Arc<Self>,
+impl AgentCommandDispatcher {
+    pub(crate) fn new(
+        kernel: Arc<AgentKernel>,
         registry: Arc<HarnessRegistry>,
         approvals: Arc<dyn HarnessApprovalBroker>,
         routes: HarnessRouteTable,
-    ) -> AgentCommandDispatcher {
-        AgentCommandDispatcher {
-            kernel: self,
+        context_loader: Arc<dyn ContextArtifactContentLoader>,
+    ) -> Self {
+        Self {
+            kernel,
             registry,
             approvals,
             routes,
             active: Arc::new(Mutex::new(BTreeSet::new())),
             recovery_seen: Arc::new(Mutex::new(BTreeSet::new())),
             recovery_lock: tokio::sync::Mutex::new(()),
-            context_loader: Arc::new(DenyContextArtifactContentLoader),
+            context_loader,
             #[cfg(feature = "test-support")]
             test_barrier: None,
             #[cfg(feature = "test-support")]
             test_fault: Mutex::new(None),
         }
     }
-}
 
-impl AgentCommandDispatcher {
     #[must_use]
     pub fn with_context_loader(mut self, loader: Arc<dyn ContextArtifactContentLoader>) -> Self {
         self.context_loader = loader;
@@ -1582,23 +1437,6 @@ impl Drop for ActiveDispatchGuard {
             .lock()
             .expect("dispatcher active lock is not poisoned")
             .remove(&self.invocation_id);
-    }
-}
-
-#[cfg(feature = "test-support")]
-struct FaultInjectingHarnessEventSink {
-    inner: Arc<dyn HarnessEventSink>,
-    fault: Arc<HarnessDispatcherTestFault>,
-}
-
-#[cfg(feature = "test-support")]
-#[async_trait::async_trait]
-impl HarnessEventSink for FaultInjectingHarnessEventSink {
-    async fn append(&self, event: HarnessEventEnvelope) -> Result<(), HarnessFailure> {
-        self.fault
-            .fail(HarnessDispatcherTestFaultPoint::EventPersistence)
-            .map_err(|error| HarnessFailure::new("harness_outcome_unknown", error.to_string()))?;
-        self.inner.append(event).await
     }
 }
 
