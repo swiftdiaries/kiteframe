@@ -1,0 +1,15 @@
+# Production build for an Amp Box. The binary embeds the exact commit it was
+# built from, and kiteframe runs its own database migrations at startup.
+build: >-
+  . "$HOME/.cargo/env" &&
+  KITEFRAME_SOURCE_REVISION="$(git rev-parse HEAD)"
+  cargo build --release --locked --bin kiteframe-harness &&
+  mkdir -p dist && cp "${CARGO_TARGET_DIR:-target}/release/kiteframe-harness" dist/
+source: false
+artifacts: [dist]
+services:
+  harness:
+    cwd: dist
+    command: sh -c 'KITEFRAME_BIND="0.0.0.0:$PORT" exec ./kiteframe-harness'
+    env:
+      KITEFRAME_TLS_TERMINATED: "true"
