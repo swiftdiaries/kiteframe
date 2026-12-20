@@ -2,6 +2,11 @@
 //!
 //! Requests and responses already use Kiteframe's transcript format, so this
 //! module forwards items unchanged and only checks the ones Kiteframe acts on.
+//! One exception is an input item without `type`, such as frame bindings,
+//! which goes out as a user message holding the item's JSON. The other is
+//! tool names: OpenAI accepts only names matching
+//! `^[a-zA-Z0-9_-]{1,64}$`, so function tools and calls go out under provider
+//! names and calls in the reply come back under the Kiteframe name.
 
 use std::{collections::BTreeSet, time::Duration};
 
@@ -9,9 +14,12 @@ use async_trait::async_trait;
 use serde_json::{Value, json};
 
 use crate::{
-    ApiKey, ModelClient, ModelError, ModelRequest, ModelResponse,
-    connection::{Connection, send_json},
+    ApiKey, ModelClient, ModelError, ModelRequest, ModelResponse, connection::Connection,
+    tool_names::ToolNames,
 };
+
+/// The longest function name OpenAI accepts.
+const MAX_TOOL_NAME_CHARS: usize = 64;
 
 /// Deployment-owned connection settings for a Responses-compatible provider.
 #[derive(Clone, Debug)]
@@ -52,20 +60,65 @@ impl ResponsesClient {
         <Self as ModelClient>::respond(self, request).await
     }
 
-    fn request_body(&self, request: ModelRequest) -> Value {
-        json!({
+    fn request_body(&self, mut request: ModelRequest) -> Result<(Value, ToolNames), ModelError> {
+        let mut names = ToolNames::new("OpenAI Responses", MAX_TOOL_NAME_CHARS);
+        for tool in &mut request.tools {
+            rename(tool, "function", &mut names)?;
+        }
+        for item in &mut request.input {
+            // An item without `type` is Kiteframe structured context, such as
+            // frame bindings. Responses rejects it as an invalid item, so it
+            // goes out as user text holding its JSON, as Anthropic Messages
+            // sends it.
+            if item
+                .as_object()
+                .is_some_and(|object| !object.contains_key("type"))
+            {
+                *item = json!({
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": item.to_string()}],
+                });
+            }
+            rename(item, "function_call", &mut names)?;
+        }
+        let body = json!({
             "model": self.connection.model,
             "instructions": request.instructions,
             "input": request.input,
             "tools": request.tools,
             "tool_choice": "auto",
             "store": false,
-        })
+        });
+        Ok((body, names))
     }
 
-    fn parse_response(&self, response: Value) -> Result<ModelResponse, ModelError> {
-        if response.get("status").and_then(Value::as_str) == Some("incomplete") {
-            return Err(ModelError::Protocol("response is incomplete".to_owned()));
+    fn parse_response(
+        &self,
+        response: Value,
+        names: &ToolNames,
+    ) -> Result<ModelResponse, ModelError> {
+        // Only a finished success may be acted on. `failed`, `cancelled`,
+        // `queued`, and `in_progress` replies can still carry output items,
+        // including a completion call, so any status but `completed` fails.
+        if response.get("error").is_some_and(|error| !error.is_null()) {
+            return Err(ModelError::Protocol(
+                "provider reported an error".to_owned(),
+            ));
+        }
+        match response.get("status").and_then(Value::as_str) {
+            Some("completed") => {}
+            Some("incomplete") => {
+                return Err(ModelError::Protocol("response is incomplete".to_owned()));
+            }
+            Some(other) => {
+                return Err(ModelError::Protocol(format!(
+                    "response status {other} is not completed"
+                )));
+            }
+            None => {
+                return Err(ModelError::Protocol("missing string status".to_owned()));
+            }
         }
         let output = response
             .get("output")
@@ -76,28 +129,50 @@ impl ResponsesClient {
         }
 
         let mut call_ids = BTreeSet::new();
+        let mut items = Vec::with_capacity(output.len());
         for item in output {
-            self.connection.check_item_size(item)?;
             validate_known_item(item, &mut call_ids)?;
+            let mut item = item.clone();
+            if item.get("type").and_then(Value::as_str) == Some("function_call")
+                && let Some(Value::String(name)) = item.get_mut("name")
+            {
+                *name = names.kiteframe(name).to_owned();
+            }
+            self.connection.check_item_size(&item)?;
+            items.push(item);
         }
-        Ok(ModelResponse {
-            items: output.clone(),
-        })
+        Ok(ModelResponse { items })
     }
 }
 
 #[async_trait]
 impl ModelClient for ResponsesClient {
     async fn respond(&self, request: ModelRequest) -> Result<ModelResponse, ModelError> {
-        let body = send_json(
-            self.client
-                .post(self.connection.endpoint("responses")?)
-                .bearer_auth(self.connection.api_key.expose())
-                .json(&self.request_body(request)),
-        )
-        .await?;
-        self.parse_response(body)
+        let (body, names) = self.request_body(request)?;
+        let response = self
+            .connection
+            .send_json(
+                self.client
+                    .post(self.connection.endpoint("responses")?)
+                    .bearer_auth(self.connection.api_key.expose())
+                    .json(&body),
+            )
+            .await?;
+        self.parse_response(response, &names)
     }
+}
+
+/// Replaces the name of `value` with its provider name when `value` is an
+/// object of type `kind`. Other items, and items without a string name, are
+/// forwarded unchanged.
+fn rename(value: &mut Value, kind: &str, names: &mut ToolNames) -> Result<(), ModelError> {
+    if value.get("type").and_then(Value::as_str) != Some(kind) {
+        return Ok(());
+    }
+    if let Some(Value::String(name)) = value.get_mut("name") {
+        *name = names.provider(name)?;
+    }
+    Ok(())
 }
 
 fn validate_known_item(item: &Value, call_ids: &mut BTreeSet<String>) -> Result<(), ModelError> {
@@ -114,11 +189,24 @@ fn validate_known_item(item: &Value, call_ids: &mut BTreeSet<String>) -> Result<
     if kind != "function_call" {
         return Ok(());
     }
+    if item
+        .get("status")
+        .is_some_and(|status| status.as_str() != Some("completed"))
+    {
+        return Err(ModelError::Protocol(
+            "function_call status is not completed".to_owned(),
+        ));
+    }
     let call_id = required_string(item, "call_id")?;
     required_string(item, "name")?;
     let arguments = required_string(item, "arguments")?;
-    serde_json::from_str::<Value>(arguments)
-        .map_err(|_| ModelError::Protocol("function_call arguments must be JSON".to_owned()))?;
+    // Anthropic Messages accepts only object tool input, so other arguments
+    // would leave a transcript that cannot be replayed after a provider switch.
+    if !serde_json::from_str::<Value>(arguments).is_ok_and(|arguments| arguments.is_object()) {
+        return Err(ModelError::Protocol(
+            "function_call arguments must be a JSON object".to_owned(),
+        ));
+    }
     if !call_ids.insert(call_id.to_owned()) {
         return Err(ModelError::Protocol(format!(
             "duplicate function call id: {call_id}"
