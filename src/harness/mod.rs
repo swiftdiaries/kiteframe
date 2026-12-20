@@ -11,7 +11,7 @@ pub use builtin::{
 };
 pub(crate) use builtin::{
     completion_tool_from_schema, matches_type,
-    parse_completion_item_legacy as parse_completion_item, validate_completion,
+    parse_completion_item_legacy as parse_completion_item, validate_schema_completion,
 };
 pub(crate) use plugin::postgres_harness_acceptance_barrier;
 pub use plugin::*;

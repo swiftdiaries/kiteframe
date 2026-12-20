@@ -531,3 +531,49 @@ async fn goto_another_task_runs_that_task_from_a_fresh_model_turn() {
         Some(json!("second answered"))
     );
 }
+
+#[tokio::test]
+async fn unusable_model_output_fails_the_run_instead_of_stalling_it() {
+    let Ok(database_url) = std::env::var("DATABASE_URL") else {
+        return;
+    };
+    let store = Arc::new(PostgresStore::connect(&database_url).await.unwrap());
+    let cases = [
+        (
+            vec![
+                json!({"type":"function_call","call_id":"c1","name":"complete_task","arguments":{"outcome":"answered","fields":{"answer":7}}}),
+            ],
+            "invalid_model_completion",
+        ),
+        (
+            vec![json!({"type":"message","role":"assistant","content":[]})],
+            "invalid_model_response",
+        ),
+        (
+            vec![
+                json!({"type":"function_call","call_id":"c1","name":"docs/search","arguments":"{}"}),
+            ],
+            "invalid_model_response",
+        ),
+    ];
+    for (response, code) in cases {
+        let name = format!("unusable{}", Uuid::now_v7().simple());
+        let source = format!(
+            "workflow {name}() -> string {{ start t() }} \
+             task t() -> string {{ prompt \"\"\"x\"\"\" tools [] \
+             on answered(answer: string) {{ done answer }} }}"
+        );
+        let run = start_workflow(&store, "unusable", &name, &source).await;
+        let engine = scripted_engine(&store, vec![response]);
+
+        engine.tick_run(run.clone()).await.unwrap();
+
+        let row = sqlx::query("SELECT state, failure FROM runs WHERE id = $1")
+            .bind(*run.as_uuid())
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(row.get::<String, _>("state"), "failed", "{code}");
+        assert_eq!(row.get::<Value, _>("failure")["code"], code);
+    }
+}

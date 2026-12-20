@@ -27,7 +27,9 @@ use crate::{
 use kiteframe_ai::{ModelClient, ModelRequest};
 
 use crate::agent::completion_result_schema;
-use crate::harness::{completion_tool_from_schema, parse_completion_item, validate_completion};
+use crate::harness::{
+    completion_tool_from_schema, parse_completion_item, validate_schema_completion,
+};
 use tool_call::{Approval, Metered, OpenCall, active_execution_limit_millis, metered};
 
 pub struct Engine {
@@ -455,6 +457,8 @@ impl Engine {
                 .await?;
             return Ok(());
         }
+        let completion = completion_result_schema(&task.completion, &frame.workflow)
+            .map_err(|error| StoreError::InvalidData(error.to_string()))?;
         let attempt = self
             .store
             .begin_model_attempt(
@@ -474,7 +478,7 @@ impl Engine {
             }
             Err(error) => return Err(error.into()),
         };
-        let request = model_request(&frame.workflow, task, &frame.bindings, history, run_tools)?;
+        let request = model_request(&completion, task, &frame.bindings, history, run_tools);
         let metered = metered(
             &self.store,
             &frame.run_id,
@@ -546,22 +550,31 @@ impl Engine {
             .iter()
             .filter_map(action_from_item)
             .collect::<Vec<_>>();
+        // The attempt is committed, so returning an error here would leave the
+        // frame running with an output, which the scheduler never picks up
+        // and startup recovery skips: the run would hang for good. Output the
+        // engine cannot act on fails the frame instead.
         let [call] = calls.as_slice() else {
-            return Err(StoreError::InvalidData(
-                "model response must contain exactly one completion or tool call".to_owned(),
-            )
-            .into());
+            self.store
+                .fail_frame_with_code(frame.id, attempt.revision + 1, "invalid_model_response")
+                .await?;
+            return Ok(());
         };
         match call {
             ModelAction::Completion(outcome, fields) => {
-                validate_completion(task, outcome, fields)?;
+                let fields = chosen_outcome_fields(task, outcome, fields);
+                if validate_schema_completion(&completion, outcome, &fields).is_err() {
+                    self.store
+                        .fail_frame_with_code(
+                            frame.id,
+                            attempt.revision + 1,
+                            "invalid_model_completion",
+                        )
+                        .await?;
+                    return Ok(());
+                }
                 self.store
-                    .record_completion(
-                        frame.id,
-                        attempt.revision + 1,
-                        outcome.clone(),
-                        fields.clone(),
-                    )
+                    .record_completion(frame.id, attempt.revision + 1, outcome.clone(), fields)
                     .await?;
             }
             ModelAction::ToolCall(provider_call_id, qualified_name, arguments) => {
@@ -588,10 +601,26 @@ impl Engine {
         qualified_name: String,
         arguments: Value,
     ) -> Result<(), EngineError> {
-        let binding = self
+        let binding = match self
             .store
             .run_tool_binding(frame.run_id.clone(), &qualified_name)
-            .await?;
+            .await
+        {
+            Ok(binding) => binding,
+            // The model named a tool this run does not bind, and its attempt
+            // is already committed, so the frame fails instead of hanging.
+            Err(StoreError::CatalogScopeViolation) => {
+                self.store
+                    .fail_frame_with_code(
+                        frame.id.clone(),
+                        expected_revision,
+                        "invalid_model_response",
+                    )
+                    .await?;
+                return Ok(());
+            }
+            Err(error) => return Err(error.into()),
+        };
         let idempotency_key = format!("{}:{}", frame.id.as_uuid(), provider_call_id);
         let intent = self
             .store
@@ -643,16 +672,14 @@ fn permission_resolution_key(
 /// `parameters`, so the bindings travel as JSON text in a user message and
 /// `complete_task` lists the declared outcomes in its schema.
 fn model_request(
-    workflow: &crate::dsl::CompiledDefinition,
+    completion: &crate::ClosedSchema,
     task: &crate::dsl::CompiledTask,
     bindings: &Value,
     history: Vec<Value>,
     run_tools: Vec<crate::RunToolBinding>,
-) -> Result<ModelRequest, StoreError> {
-    let completion = completion_result_schema(&task.completion, workflow)
-        .map_err(|error| StoreError::InvalidData(error.to_string()))?;
+) -> ModelRequest {
     let bindings = json!({"bindings": bindings}).to_string();
-    Ok(ModelRequest {
+    ModelRequest {
         instructions: task.prompt.clone(),
         input: std::iter::once(json!({
             "type": "message",
@@ -661,10 +688,43 @@ fn model_request(
         }))
         .chain(history)
         .collect(),
-        tools: std::iter::once(completion_tool_from_schema(&completion))
+        tools: std::iter::once(completion_tool_from_schema(completion))
             .chain(run_tools.into_iter().map(model_tool))
             .collect(),
-    })
+    }
+}
+
+/// `complete_task` offers every outcome's fields in one object, so a model
+/// may send another outcome's field as null or leave out an optional field of
+/// the outcome it chose. This keeps the chosen outcome's fields, with absent
+/// optional fields as null, so the schema check judges only what that outcome
+/// declares. A non-null field from another outcome, and any field no outcome
+/// declares, is kept, and the check rejects it.
+fn chosen_outcome_fields(task: &crate::dsl::CompiledTask, outcome: &str, fields: &Value) -> Value {
+    let (Some(declared), Some(sent)) = (task.completion.outcomes.get(outcome), fields.as_object())
+    else {
+        return fields.clone();
+    };
+    let other_outcomes_null = |name: &String, value: &Value| {
+        value.is_null()
+            && !declared.contains_key(name)
+            && task
+                .completion
+                .outcomes
+                .values()
+                .any(|fields| fields.contains_key(name))
+    };
+    let mut chosen = sent
+        .iter()
+        .filter(|(name, value)| !other_outcomes_null(name, value))
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect::<serde_json::Map<_, _>>();
+    for (name, ty) in declared {
+        if matches!(ty, crate::dsl::CompiledType::Optional(_)) && !chosen.contains_key(name) {
+            chosen.insert(name.clone(), Value::Null);
+        }
+    }
+    Value::Object(chosen)
 }
 
 fn model_tool(binding: crate::RunToolBinding) -> Value {
@@ -708,56 +768,61 @@ fn action_from_item(item: &Value) -> Option<ModelAction> {
 
 #[cfg(test)]
 mod tests {
+    use crate::agent::completion_result_schema;
     use crate::dsl::{Limits, compile};
+    use crate::harness::validate_schema_completion;
     use crate::{SessionId, ToolCatalogSnapshot};
-    use serde_json::json;
+    use kiteframe_ai::ModelRequest;
+    use serde_json::{Value, json};
     use uuid::Uuid;
 
-    use super::validate_completion;
-
-    fn task() -> crate::dsl::CompiledTask {
+    fn workflow() -> crate::dsl::CompiledDefinition {
         let catalog = ToolCatalogSnapshot::new(SessionId::new(Uuid::nil()), Uuid::from_u128(4), [])
             .expect("catalog");
-        compile("workflow w() -> string { start t() } task t() -> string { prompt \"\"\"x\"\"\" tools [] on ok(answer: string) { done answer } }", &catalog, &Limits::default())
-            .expect("compile").tasks.remove("t").expect("task")
-    }
-
-    #[test]
-    fn completion_validation_requires_exact_declared_fields() {
-        let task = task();
-        assert!(validate_completion(&task, "ok", &json!({"answer":"x"})).is_ok());
-        assert!(validate_completion(&task, "unknown", &json!({"answer":"x"})).is_err());
-        assert!(validate_completion(&task, "ok", &json!({"answer":1})).is_err());
-        assert!(validate_completion(&task, "ok", &json!({"answer":"x", "extra":true})).is_err());
-    }
-
-    #[test]
-    fn model_request_sends_valid_responses_items_and_declared_outcomes() {
-        let catalog = ToolCatalogSnapshot::new(SessionId::new(Uuid::nil()), Uuid::from_u128(4), [])
-            .expect("catalog");
-        let workflow = compile(
-            r#"workflow w(question: string) -> string { start t(question: question) }
+        compile(
+            r#"type Place { city: string country: string }
+workflow w(question: string) -> string { start t(question: question) }
 task t(question: string) -> string {
   prompt """x"""
   tools []
-  on answered(answer: string) { done answer }
-  on refused(reason: string, retryable: boolean) { fail "refused" reason }
+  on answered(answer: string, place: Place, note: string?) { done answer }
+  on refused(reason: string) { fail "refused" reason }
 }"#,
             &catalog,
             &Limits::default(),
         )
-        .expect("compile");
+        .expect("compile")
+    }
+
+    fn request(workflow: &crate::dsl::CompiledDefinition, history: Vec<Value>) -> ModelRequest {
+        let task = &workflow.tasks["t"];
+        let completion =
+            completion_result_schema(&task.completion, workflow).expect("completion schema");
+        super::model_request(
+            &completion,
+            task,
+            &json!({"question":"q?"}),
+            history,
+            Vec::new(),
+        )
+    }
+
+    /// Runs a completion through the same steps `run_model_turn` takes.
+    fn accepts(workflow: &crate::dsl::CompiledDefinition, outcome: &str, fields: Value) -> bool {
+        let task = &workflow.tasks["t"];
+        let completion =
+            completion_result_schema(&task.completion, workflow).expect("completion schema");
+        let fields = super::chosen_outcome_fields(task, outcome, &fields);
+        validate_schema_completion(&completion, outcome, &fields).is_ok()
+    }
+
+    #[test]
+    fn model_request_sends_valid_responses_items_and_declared_outcomes() {
+        let workflow = workflow();
         let earlier =
             json!({"type":"function_call","call_id":"c1","name":"docs/search","arguments":"{}"});
 
-        let request = super::model_request(
-            &workflow,
-            &workflow.tasks["t"],
-            &json!({"question":"q?"}),
-            vec![earlier.clone()],
-            Vec::new(),
-        )
-        .expect("request");
+        let request = request(&workflow, vec![earlier.clone()]);
 
         assert_eq!(
             request.input,
@@ -766,16 +831,74 @@ task t(question: string) -> string {
                 earlier,
             ]
         );
-        let complete_task = &request.tools[0]["parameters"]["properties"];
+        let complete_task = &request.tools[0];
+        assert_eq!(complete_task["name"], "complete_task");
+        assert!(complete_task.get("outcomes").is_none());
+        let parameters = &complete_task["parameters"]["properties"];
         assert_eq!(
-            complete_task["outcome"],
+            parameters["outcome"],
             json!({"type":"string","enum":["answered","refused"]})
         );
+        assert_eq!(parameters["fields"]["required"], json!([]));
         assert_eq!(
-            complete_task["fields"]["properties"],
-            json!({"answer":{"type":"string"},"reason":{"type":"string"},"retryable":{"type":"boolean"}})
+            parameters["fields"]["properties"]["place"]["required"],
+            json!(["city", "country"])
         );
-        assert!(request.tools[0].get("outcomes").is_none());
+        assert!(
+            complete_task["description"]
+                .as_str()
+                .expect("description")
+                .contains("answered(answer, note, place), refused(reason)")
+        );
+    }
+
+    #[test]
+    fn completions_the_advertised_schema_allows_are_checked_per_outcome() {
+        let workflow = workflow();
+        let place = json!({"city":"Paris","country":"France"});
+
+        // The merged schema lets a model omit an optional field or send another
+        // outcome's field as null; neither is the model's mistake.
+        assert!(accepts(
+            &workflow,
+            "answered",
+            json!({"answer":"x","place":place})
+        ));
+        assert!(accepts(
+            &workflow,
+            "answered",
+            json!({"answer":"x","place":place,"note":null,"reason":null})
+        ));
+        assert!(accepts(
+            &workflow,
+            "refused",
+            json!({"reason":"no","note":null})
+        ));
+
+        assert!(!accepts(
+            &workflow,
+            "answered",
+            json!({"answer":"x","place":place,"reason":"no"})
+        ));
+        assert!(!accepts(
+            &workflow,
+            "answered",
+            json!({"answer":"x","place":{"city":"Paris"}})
+        ));
+        assert!(!accepts(&workflow, "answered", json!({"place":place})));
+        assert!(!accepts(
+            &workflow,
+            "answered",
+            json!({"answer":1,"place":place})
+        ));
+        assert!(!accepts(&workflow, "undeclared", json!({})));
+        // A null field no outcome declares is unknown input, not another
+        // outcome's field, so it still fails the closed schema.
+        assert!(!accepts(
+            &workflow,
+            "answered",
+            json!({"answer":"x","place":place,"typo":null})
+        ));
     }
 
     #[test]
