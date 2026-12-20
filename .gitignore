@@ -11,3 +11,5 @@ target/
 
 .ruff_cache
 .pytest_cache
+
+.amp/portals/*
