@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 
-const packages = ["darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64", "win32-x64"];
+const packages = ["linux-arm64", "linux-x64"];
 
 test("every supported platform package contains exactly one harness declaration", async () => {
   for (const platform of packages) {

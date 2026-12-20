@@ -18,10 +18,7 @@
     "typescript": "^5.9.3"
   },
   "optionalDependencies": {
-    "@kiteframe/darwin-arm64": "0.1.0",
-    "@kiteframe/darwin-x64": "0.1.0",
     "@kiteframe/linux-arm64": "0.1.0",
-    "@kiteframe/linux-x64": "0.1.0",
-    "@kiteframe/win32-x64": "0.1.0"
+    "@kiteframe/linux-x64": "0.1.0"
   }
 }
