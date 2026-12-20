@@ -7,7 +7,9 @@ class ReadyResponsesHandler(BaseHTTPRequestHandler):
         self.end_headers()
 
     def do_POST(self) -> None:
-        content = b'{"output":[{"type":"message"}]}'
+        # The Responses client accepts only a finished reply, as a real
+        # provider sends it.
+        content = b'{"status":"completed","output":[{"type":"message"}]}'
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(content)))

@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use reqwest::{RequestBuilder, StatusCode, Url};
+use reqwest::{RequestBuilder, StatusCode, Url, header::HeaderValue};
 use serde_json::Value;
 
 use crate::{ApiKey, ModelError};
@@ -67,6 +67,18 @@ impl Connection {
                 "base URL must end at an API prefix".to_owned(),
             ));
         }
+        // An empty key would go out as a bare `Bearer`, and a key that is not
+        // a header value would fail every request as a transient error.
+        if self.api_key.expose().trim().is_empty() {
+            return Err(ModelError::Configuration(
+                "API key must not be empty".to_owned(),
+            ));
+        }
+        if HeaderValue::from_str(self.api_key.expose()).is_err() {
+            return Err(ModelError::Configuration(
+                "API key must be visible ASCII without line breaks".to_owned(),
+            ));
+        }
         if self.model.trim().is_empty() {
             return Err(ModelError::Configuration(
                 "model must not be empty".to_owned(),
@@ -111,35 +123,66 @@ impl Connection {
         }
         Ok(())
     }
+
+    /// Sends a request and returns the JSON body of a successful reply.
+    ///
+    /// 429 is a rate limit, 408 a timeout, and 5xx unavailability, all
+    /// transient. Any other non-success status is a protocol failure, so a
+    /// rejected request is not retried as if the provider were down.
+    ///
+    /// The body is read up to [`RESPONSE_BODY_ITEMS`] times the item limit,
+    /// so a provider cannot make Kiteframe buffer an unbounded reply. A body
+    /// that stalls or ends early is a transport failure, not a protocol one;
+    /// only a complete body that is not JSON is `Protocol`.
+    pub(crate) async fn send_json(&self, request: RequestBuilder) -> Result<Value, ModelError> {
+        let mut response = request.send().await.map_err(transport_error)?;
+        let status = response.status();
+        if status == StatusCode::TOO_MANY_REQUESTS {
+            return Err(ModelError::RateLimited);
+        }
+        if status == StatusCode::REQUEST_TIMEOUT {
+            return Err(ModelError::Timeout);
+        }
+        if status.is_server_error() {
+            return Err(ModelError::Unavailable(format!(
+                "provider returned {status}"
+            )));
+        }
+        if !status.is_success() {
+            return Err(ModelError::Protocol(format!("provider returned {status}")));
+        }
+        let limit = self
+            .max_response_item_bytes
+            .saturating_mul(RESPONSE_BODY_ITEMS);
+        let too_large =
+            || ModelError::Protocol("response body exceeds configured byte limit".to_owned());
+        if response
+            .content_length()
+            .is_some_and(|length| length > limit as u64)
+        {
+            return Err(too_large());
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(transport_error)? {
+            if body.len() + chunk.len() > limit {
+                return Err(too_large());
+            }
+            body.extend_from_slice(&chunk);
+        }
+        serde_json::from_slice(&body)
+            .map_err(|error| ModelError::Protocol(format!("response is not JSON: {error}")))
+    }
 }
 
-/// Sends a request and returns the JSON body of a successful reply.
-///
-/// 429 is a rate limit and 5xx is unavailability, both transient. Any other
-/// non-success status is a protocol failure, so a rejected request is not
-/// retried as if the provider were down.
-pub(crate) async fn send_json(request: RequestBuilder) -> Result<Value, ModelError> {
-    let response = request.send().await.map_err(|error| {
-        if error.is_timeout() {
-            ModelError::Timeout
-        } else {
-            ModelError::Unavailable(error.to_string())
-        }
-    })?;
-    let status = response.status();
-    if status == StatusCode::TOO_MANY_REQUESTS {
-        return Err(ModelError::RateLimited);
+/// The response body limit, in multiples of the output item limit. A reply
+/// holds a few items plus metadata such as usage; a body larger than 16 items
+/// at the limit is refused even when each item fits.
+const RESPONSE_BODY_ITEMS: usize = 16;
+
+fn transport_error(error: reqwest::Error) -> ModelError {
+    if error.is_timeout() {
+        ModelError::Timeout
+    } else {
+        ModelError::Unavailable(error.to_string())
     }
-    if status.is_server_error() {
-        return Err(ModelError::Unavailable(format!(
-            "provider returned {status}"
-        )));
-    }
-    if !status.is_success() {
-        return Err(ModelError::Protocol(format!("provider returned {status}")));
-    }
-    response
-        .json::<Value>()
-        .await
-        .map_err(|error| ModelError::Protocol(format!("response is not JSON: {error}")))
 }

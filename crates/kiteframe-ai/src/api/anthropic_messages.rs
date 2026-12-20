@@ -11,6 +11,9 @@
 //! | `function_call_output`           | user `tool_result`                  |
 //! | item without `type`              | user `text` holding the item's JSON |
 //!
+//! Messages rejects empty text blocks, so empty text is dropped in both
+//! directions; a message left without text still keeps its own turn.
+//!
 //! Anything else, such as a `reasoning` item from another provider, is
 //! rejected rather than dropped, so the model never sees a silently shortened
 //! transcript.
@@ -18,7 +21,7 @@
 //! Messages accepts only tool names matching `^[a-zA-Z0-9_-]{1,128}$`, while
 //! Kiteframe qualifies MCP tools as `{alias}/{tool}`. Each request therefore
 //! sends a provider name for every tool and call, and translates tool calls in
-//! the reply back to the Kiteframe name; see `ToolNames`.
+//! the reply back to the Kiteframe name.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -29,8 +32,8 @@ use async_trait::async_trait;
 use serde_json::{Map, Value, json};
 
 use crate::{
-    ApiKey, ModelClient, ModelError, ModelRequest, ModelResponse,
-    connection::{Connection, send_json},
+    ApiKey, ModelClient, ModelError, ModelRequest, ModelResponse, connection::Connection,
+    tool_names::ToolNames,
 };
 
 /// The Messages API version this module speaks.
@@ -87,7 +90,7 @@ impl AnthropicMessagesClient {
     }
 
     fn request_body(&self, request: &ModelRequest) -> Result<(Value, ToolNames), ModelError> {
-        let mut names = ToolNames::default();
+        let mut names = ToolNames::new("Anthropic Messages", MAX_TOOL_NAME_CHARS);
         let mut body = Map::new();
         body.insert("model".to_owned(), json!(self.connection.model));
         body.insert("max_tokens".to_owned(), json!(self.max_tokens));
@@ -145,14 +148,15 @@ impl AnthropicMessagesClient {
         let mut call_ids = BTreeSet::new();
         let items = content
             .iter()
-            // A model can think even when the request does not enable it.
-            // Messages needs thinking blocks replayed only when thinking is
-            // enabled, which this client never does, so they are dropped.
-            .filter(|block| {
-                !matches!(
-                    block.get("type").and_then(Value::as_str),
-                    Some("thinking" | "redacted_thinking")
-                )
+            .filter(|block| match block.get("type").and_then(Value::as_str) {
+                // A model can think even when the request does not enable it.
+                // Messages needs thinking blocks replayed only when thinking
+                // is enabled, which this client never does, so they are dropped.
+                Some("thinking" | "redacted_thinking") => false,
+                // Messages rejects an empty text block in a request, so
+                // keeping one would make the transcript unreplayable.
+                Some("text") => block.get("text").and_then(Value::as_str) != Some(""),
+                _ => true,
             })
             .map(|block| {
                 let item = response_item(block, &mut call_ids, names)?;
@@ -173,69 +177,22 @@ impl AnthropicMessagesClient {
 impl ModelClient for AnthropicMessagesClient {
     async fn respond(&self, request: ModelRequest) -> Result<ModelResponse, ModelError> {
         let (body, names) = self.request_body(&request)?;
-        let response = send_json(
-            self.client
-                .post(self.connection.endpoint("messages")?)
-                .header("x-api-key", self.connection.api_key.expose())
-                .header("anthropic-version", ANTHROPIC_VERSION)
-                .json(&body),
-        )
-        .await?;
+        let response = self
+            .connection
+            .send_json(
+                self.client
+                    .post(self.connection.endpoint("messages")?)
+                    .header("x-api-key", self.connection.api_key.expose())
+                    .header("anthropic-version", ANTHROPIC_VERSION)
+                    .json(&body),
+            )
+            .await?;
         self.parse_response(&response, &names)
     }
 }
 
 /// The longest tool name Messages accepts.
 const MAX_TOOL_NAME_CHARS: usize = 128;
-
-/// Provider names for the Kiteframe tool names of one request.
-///
-/// A provider name replaces every character outside `[a-zA-Z0-9_-]` with `_`
-/// and keeps the first 128 characters, so `docs/search` becomes `docs_search`.
-/// Two Kiteframe names that map to one provider name fail the request instead
-/// of letting the reply call the wrong tool.
-#[derive(Default)]
-struct ToolNames {
-    to_provider: BTreeMap<String, String>,
-    to_kiteframe: BTreeMap<String, String>,
-}
-
-impl ToolNames {
-    fn provider(&mut self, kiteframe: &str) -> Result<String, ModelError> {
-        if let Some(provider) = self.to_provider.get(kiteframe) {
-            return Ok(provider.clone());
-        }
-        let provider = kiteframe
-            .chars()
-            .map(|character| {
-                if character.is_ascii_alphanumeric() || matches!(character, '_' | '-') {
-                    character
-                } else {
-                    '_'
-                }
-            })
-            .take(MAX_TOOL_NAME_CHARS)
-            .collect::<String>();
-        if let Some(other) = self.to_kiteframe.get(&provider) {
-            return Err(ModelError::Protocol(format!(
-                "tools {other} and {kiteframe} both map to the Anthropic Messages tool name {provider}"
-            )));
-        }
-        self.to_kiteframe
-            .insert(provider.clone(), kiteframe.to_owned());
-        self.to_provider
-            .insert(kiteframe.to_owned(), provider.clone());
-        Ok(provider)
-    }
-
-    /// The Kiteframe name for a name in the reply. A name the request never
-    /// sent is returned as is, so the caller rejects it as an unknown tool.
-    fn kiteframe<'a>(&'a self, provider: &'a str) -> &'a str {
-        self.to_kiteframe
-            .get(provider)
-            .map_or(provider, String::as_str)
-    }
-}
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Role {
@@ -257,6 +214,16 @@ impl Role {
 struct Turns(Vec<(Role, Vec<Value>)>);
 
 impl Turns {
+    /// Starts a turn of `role` unless the last turn has that role, so a
+    /// message without text still separates the turns around it instead of
+    /// merging them. Messages accepts an empty assistant turn and rejects an
+    /// empty user turn, which leaves the request to fail at the provider.
+    fn open(&mut self, role: Role) {
+        if self.0.last().map(|(last, _)| *last) != Some(role) {
+            self.0.push((role, Vec::new()));
+        }
+    }
+
     fn push(&mut self, role: Role, block: Value) {
         match self.0.last_mut() {
             Some((last, blocks)) if *last == role => blocks.push(block),
@@ -308,6 +275,7 @@ fn messages(input: &[Value], names: &mut ToolNames) -> Result<Vec<Value>, ModelE
             Some("message") => {
                 place_tool_results(&mut turns, &mut pending, &mut outputs);
                 let (role, blocks) = message(item)?;
+                turns.open(role);
                 for block in blocks {
                     turns.push(role, block);
                 }
@@ -381,7 +349,7 @@ fn message(item: &Value) -> Result<(Role, Vec<Value>), ModelError> {
             ));
         }
     };
-    let blocks = match item.get("content") {
+    let mut blocks: Vec<Value> = match item.get("content") {
         Some(Value::String(text)) => vec![text_block(text.clone())],
         Some(Value::Array(parts)) => parts
             .iter()
@@ -405,6 +373,8 @@ fn message(item: &Value) -> Result<(Role, Vec<Value>), ModelError> {
             ));
         }
     };
+    // Messages rejects empty text blocks; they carry nothing for the model.
+    blocks.retain(|block| block["text"] != "");
     Ok((role, blocks))
 }
 

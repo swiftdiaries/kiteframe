@@ -9,6 +9,7 @@ mod api;
 mod api_key;
 mod connection;
 mod provider;
+mod tool_names;
 mod types;
 
 pub use api::anthropic_messages::{AnthropicMessagesClient, AnthropicMessagesConfig};

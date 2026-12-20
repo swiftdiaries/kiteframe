@@ -118,6 +118,51 @@ async fn client_translates_the_stored_transcript_and_returns_replayable_items() 
 }
 
 #[tokio::test]
+async fn client_keeps_the_turns_of_messages_without_text() {
+    let server = ModelServer::start(json!({
+        "content": [
+            {"type": "text", "text": ""},
+            {"type": "tool_use", "id": "toolu_1", "name": "lookup", "input": {}}
+        ],
+        "stop_reason": "tool_use"
+    }))
+    .await;
+    // A Responses reply can hold a message with no content. Messages rejects
+    // empty text blocks but accepts an empty assistant turn.
+    let response = client(&server)
+        .respond(ModelRequest {
+            instructions: String::new(),
+            input: vec![
+                json!({"type": "message", "role": "user", "content": "a"}),
+                json!({"type": "message", "role": "assistant", "content": []}),
+                json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "b"}, {"type": "input_text", "text": ""}]}),
+                json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": ""}]}),
+                json!({"type": "message", "role": "user", "content": "c"}),
+            ],
+            tools: Vec::new(),
+        })
+        .await
+        .expect("model response");
+    assert_eq!(
+        server.one_request().await.body["messages"],
+        json!([
+            {"role": "user", "content": [{"type": "text", "text": "a"}]},
+            {"role": "assistant", "content": []},
+            {"role": "user", "content": [{"type": "text", "text": "b"}]},
+            {"role": "assistant", "content": []},
+            {"role": "user", "content": [{"type": "text", "text": "c"}]}
+        ])
+    );
+    // The empty text block in the reply is not stored, so it is never replayed.
+    assert_eq!(
+        response.items,
+        vec![
+            json!({"type": "function_call", "call_id": "toolu_1", "name": "lookup", "arguments": "{}"})
+        ]
+    );
+}
+
+#[tokio::test]
 async fn client_rejects_transcripts_it_cannot_translate_faithfully() {
     for input in [
         vec![json!({"type": "function_call_output", "call_id": "missing", "output": "x"})],
@@ -164,6 +209,7 @@ async fn client_rejects_incomplete_refused_and_malformed_output() {
         json!({"content": [], "stop_reason": "refusal"}),
         json!({"content": [{"type": "text", "text": "x"}]}),
         json!({"content": [], "stop_reason": "end_turn"}),
+        json!({"content": [{"type": "text", "text": ""}], "stop_reason": "end_turn"}),
         json!({"content": [{"type": "thinking", "thinking": "x", "signature": "s"}], "stop_reason": "end_turn"}),
         json!({"content": [{"type": "image", "source": {}}], "stop_reason": "end_turn"}),
         json!({"content": [{"type": "tool_use", "id": "t", "name": "tool", "input": "x"}], "stop_reason": "tool_use"}),
@@ -173,12 +219,12 @@ async fn client_rejects_incomplete_refused_and_malformed_output() {
         ], "stop_reason": "tool_use"}),
         json!({"content": [{"type": "text", "text": "x".repeat(4096)}], "stop_reason": "end_turn"}),
     ] {
-        let server = ModelServer::start(response).await;
+        let server = ModelServer::start(response.clone()).await;
         let error = client(&server)
             .respond(user_request())
             .await
-            .expect_err("invalid output");
-        assert_eq!(error.kind(), ModelErrorKind::Protocol);
+            .expect_err(&response.to_string());
+        assert_eq!(error.kind(), ModelErrorKind::Protocol, "{response}");
     }
 }
 

@@ -137,8 +137,23 @@ impl fmt::Debug for HarnessConfig {
 }
 
 impl HarnessConfig {
+    /// Reads the configuration from the process environment. A variable set to
+    /// a value that is not UTF-8 is an error, not unset, so it cannot silently
+    /// select a fallback such as the Responses variables.
     pub fn from_env() -> Result<Self, ConfigError> {
-        Self::from_values(|name| std::env::var(name).ok())
+        let mut not_unicode = None;
+        let config = Self::from_values(|name| match std::env::var(name) {
+            Ok(value) => Some(value),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(std::env::VarError::NotUnicode(_)) => {
+                not_unicode.get_or_insert_with(|| name.to_owned());
+                None
+            }
+        });
+        match not_unicode {
+            Some(variable) => Err(ConfigError::NotUnicode { variable }),
+            None => config,
+        }
     }
 
     /// Builds a complete configuration with deterministic non-secret defaults for integration
@@ -807,29 +822,65 @@ const DEFAULT_MODEL_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_MAX_RESPONSE_ITEM_BYTES: usize = 1024 * 1024;
 const DEFAULT_ANTHROPIC_MAX_TOKENS: u32 = 8192;
 
-/// The model provider file named by `KITEFRAME_MODEL_CONFIG`. `api` selects
-/// the wire protocol, and each protocol accepts only its own fields. The file
-/// holds no secret: `apiKeyEnv` names the variable that holds the key.
+/// Variables that hold Kiteframe's own secrets, including the ACP child
+/// environments, which carry other providers' credentials. `apiKeyEnv` must
+/// not name one, or Kiteframe would send that secret to the provider as its
+/// key. The `*_REQUIRED_ENV_JSON` variables hold only key names.
+const KITEFRAME_SECRET_VARIABLES: [&str; 6] = [
+    "DATABASE_URL",
+    "KITEFRAME_DATABASE_URL",
+    "KITEFRAME_BEARER_TOKEN",
+    "KITEFRAME_BEARER_BINDINGS",
+    CODEX_ACP_ENV,
+    DEEPSEEK_ACP_ENV,
+];
+
+/// The `api` field of the model provider file named by
+/// `KITEFRAME_MODEL_CONFIG`, which selects the wire protocol and so the
+/// fields the rest of the file may hold.
+///
+/// The file is read twice, once for `api` and once as that protocol's file,
+/// rather than as one internally tagged enum: such an enum buffers its input,
+/// so a wrong type or duplicate key reports line 0, column 0.
 #[derive(serde::Deserialize)]
-#[serde(tag = "api", rename_all = "kebab-case", deny_unknown_fields)]
-enum ModelConfigFile {
-    #[serde(rename_all = "camelCase")]
-    OpenaiResponses {
-        base_url: String,
-        model: String,
-        api_key_env: String,
-        timeout_seconds: Option<u64>,
-        max_response_item_bytes: Option<usize>,
-    },
-    #[serde(rename_all = "camelCase")]
-    AnthropicMessages {
-        base_url: String,
-        model: String,
-        api_key_env: String,
-        max_tokens: Option<u32>,
-        timeout_seconds: Option<u64>,
-        max_response_item_bytes: Option<usize>,
-    },
+struct ModelConfigApi {
+    api: ModelApi,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum ModelApi {
+    OpenaiResponses,
+    AnthropicMessages,
+}
+
+/// An `openai-responses` model provider file. It holds no secret:
+/// `apiKeyEnv` names the variable that holds the key.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ResponsesFile {
+    #[serde(rename = "api")]
+    _api: serde::de::IgnoredAny,
+    base_url: String,
+    model: String,
+    api_key_env: String,
+    timeout_seconds: Option<u64>,
+    max_response_item_bytes: Option<usize>,
+}
+
+/// An `anthropic-messages` model provider file. It holds no secret:
+/// `apiKeyEnv` names the variable that holds the key.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct MessagesFile {
+    #[serde(rename = "api")]
+    _api: serde::de::IgnoredAny,
+    base_url: String,
+    model: String,
+    api_key_env: String,
+    max_tokens: Option<u32>,
+    timeout_seconds: Option<u64>,
+    max_response_item_bytes: Option<usize>,
 }
 
 fn parse_model_config(
@@ -837,46 +888,46 @@ fn parse_model_config(
     mut value: impl FnMut(&str) -> Option<String>,
 ) -> Result<ModelProviderConfig, ConfigError> {
     // Report only the position: a serde message can quote the offending value.
-    let file: ModelConfigFile =
-        serde_json::from_str(text).map_err(|error| ConfigError::InvalidModelConfig {
-            line: error.line(),
-            column: error.column(),
-        })?;
+    let position = |error: serde_json::Error| ConfigError::InvalidModelConfig {
+        line: error.line(),
+        column: error.column(),
+    };
     let mut api_key = |variable: String| {
+        if variable.is_empty() || KITEFRAME_SECRET_VARIABLES.contains(&variable.as_str()) {
+            return Err(ConfigError::ForbiddenModelApiKeyEnv { variable });
+        }
         value(&variable)
             .map(ApiKey::new)
             .ok_or(ConfigError::MissingModelApiKey { variable })
     };
     let timeout = |seconds: Option<u64>| seconds.map_or(DEFAULT_MODEL_TIMEOUT, Duration::from_secs);
-    Ok(match file {
-        ModelConfigFile::OpenaiResponses {
-            base_url,
-            model,
-            api_key_env,
-            timeout_seconds,
-            max_response_item_bytes,
-        } => ModelProviderConfig::OpenAiResponses(ResponsesConfig::new(
-            base_url,
-            api_key(api_key_env)?,
-            model,
-            timeout(timeout_seconds),
-            max_response_item_bytes.unwrap_or(DEFAULT_MAX_RESPONSE_ITEM_BYTES),
-        )),
-        ModelConfigFile::AnthropicMessages {
-            base_url,
-            model,
-            api_key_env,
-            max_tokens,
-            timeout_seconds,
-            max_response_item_bytes,
-        } => ModelProviderConfig::AnthropicMessages(AnthropicMessagesConfig::new(
-            base_url,
-            api_key(api_key_env)?,
-            model,
-            max_tokens.unwrap_or(DEFAULT_ANTHROPIC_MAX_TOKENS),
-            timeout(timeout_seconds),
-            max_response_item_bytes.unwrap_or(DEFAULT_MAX_RESPONSE_ITEM_BYTES),
-        )),
+    let api = serde_json::from_str::<ModelConfigApi>(text)
+        .map_err(position)?
+        .api;
+    Ok(match api {
+        ModelApi::OpenaiResponses => {
+            let file: ResponsesFile = serde_json::from_str(text).map_err(position)?;
+            ModelProviderConfig::OpenAiResponses(ResponsesConfig::new(
+                file.base_url,
+                api_key(file.api_key_env)?,
+                file.model,
+                timeout(file.timeout_seconds),
+                file.max_response_item_bytes
+                    .unwrap_or(DEFAULT_MAX_RESPONSE_ITEM_BYTES),
+            ))
+        }
+        ModelApi::AnthropicMessages => {
+            let file: MessagesFile = serde_json::from_str(text).map_err(position)?;
+            ModelProviderConfig::AnthropicMessages(AnthropicMessagesConfig::new(
+                file.base_url,
+                api_key(file.api_key_env)?,
+                file.model,
+                file.max_tokens.unwrap_or(DEFAULT_ANTHROPIC_MAX_TOKENS),
+                timeout(file.timeout_seconds),
+                file.max_response_item_bytes
+                    .unwrap_or(DEFAULT_MAX_RESPONSE_ITEM_BYTES),
+            ))
+        }
     })
 }
 
@@ -929,6 +980,12 @@ pub enum ConfigError {
     InvalidModelConfig { line: usize, column: usize },
     #[error("{variable}, named by apiKeyEnv in the KITEFRAME_MODEL_CONFIG file, must be set")]
     MissingModelApiKey { variable: String },
+    #[error(
+        "apiKeyEnv in the KITEFRAME_MODEL_CONFIG file must name the provider key variable, not {variable:?}"
+    )]
+    ForbiddenModelApiKeyEnv { variable: String },
+    #[error("{variable} must be valid UTF-8")]
+    NotUnicode { variable: String },
     #[error("ACP v2 was requested but the binary was not built with the acp-v2 feature")]
     AcpV2Unavailable,
     #[error("KITEFRAME_MAX_REMOTE_CONNECTIONS must be between 1 and 4096")]
@@ -1115,6 +1172,53 @@ mod tests {
             assert!(
                 matches!(error, ConfigError::InvalidModelConfig { .. }),
                 "{invalid}"
+            );
+            assert!(!error.to_string().contains("sk-inline"));
+        }
+
+        // apiKeyEnv must not send Kiteframe's own secrets to the provider,
+        // even when the named variable is set.
+        let any_key = |_: &str| Some("kiteframe-sentinel-secret".to_owned());
+        for variable in [
+            "",
+            "DATABASE_URL",
+            "KITEFRAME_DATABASE_URL",
+            "KITEFRAME_BEARER_TOKEN",
+            "KITEFRAME_BEARER_BINDINGS",
+            "KITEFRAME_CODEX_ACP_ENV_JSON",
+            "KITEFRAME_DSH_ACP_ENV_JSON",
+        ] {
+            let file = responses.replace("PROVIDER_KEY", variable);
+            assert!(
+                matches!(
+                    super::parse_model_config(&file, any_key),
+                    Err(ConfigError::ForbiddenModelApiKeyEnv { variable: named }) if named == variable
+                ),
+                "{variable}"
+            );
+        }
+    }
+
+    #[test]
+    fn model_provider_file_errors_report_where_without_the_value() {
+        // Each file is wrong on the given line: a wrong type, a duplicate
+        // key, and an unknown api.
+        for (file, line) in [
+            (
+                "{\"api\":\"anthropic-messages\",\n\"baseUrl\":\"https://x/v1\",\"model\":\"m\",\n\"apiKeyEnv\":\"PROVIDER_KEY\",\n\"timeoutSeconds\":\"sk-inline\"}",
+                4,
+            ),
+            (
+                "{\"api\":\"openai-responses\",\n\"baseUrl\":\"https://x/v1\",\n\"model\":\"m\",\"model\":\"sk-inline\",\"apiKeyEnv\":\"PROVIDER_KEY\"}",
+                3,
+            ),
+            ("{\"baseUrl\":\"https://x/v1\",\n\"api\":\"sk-inline\"}", 2),
+        ] {
+            let error =
+                super::parse_model_config(file, |_| Some("key".to_owned())).expect_err(file);
+            assert!(
+                matches!(error, ConfigError::InvalidModelConfig { line: l, column } if l == line && column > 0),
+                "{file}: {error:?}"
             );
             assert!(!error.to_string().contains("sk-inline"));
         }
