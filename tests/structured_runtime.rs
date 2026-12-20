@@ -442,3 +442,92 @@ async fn durable_step_ceiling_fails_a_goto_loop_across_model_turns() {
         .get("failure");
     assert_eq!(failure["code"], "step_limit_exceeded");
 }
+
+/// Publishes `source` (whose workflow is named `name`) and starts one run.
+async fn start_workflow(
+    store: &Arc<PostgresStore>,
+    principal: &str,
+    name: &str,
+    source: &str,
+) -> kiteframe::RunId {
+    let session = store
+        .create_session(CreateSession {
+            principal: PrincipalId::new(format!("{principal}-{}", Uuid::now_v7())).unwrap(),
+            working_directory: "/work".to_owned(),
+            retention_until: OffsetDateTime::now_utc() + Duration::days(1),
+        })
+        .await
+        .unwrap();
+    let catalog = ToolCatalogSnapshot::new(session.id.clone(), Uuid::now_v7(), []).unwrap();
+    store.append_catalog_epoch(&catalog).await.unwrap();
+    let workflow = compile(source, &catalog, &Limits::default()).unwrap();
+    let definition = store
+        .publish(session.id.clone(), &workflow, source)
+        .await
+        .unwrap();
+    assert_eq!(definition.name, name);
+    store
+        .start_run(StartRun {
+            session_id: session.id,
+            workflow_name: definition.name,
+            version: Some(definition.version),
+            input: json!({}),
+            idempotency_key: IdempotencyKey::new(format!("run-{}", Uuid::now_v7())).unwrap(),
+        })
+        .await
+        .unwrap()
+        .id
+}
+
+fn scripted_engine(store: &Arc<PostgresStore>, responses: Vec<Vec<Value>>) -> Engine {
+    Engine {
+        store: store.clone(),
+        model: Arc::new(ScriptedModel(Mutex::new(VecDeque::from(responses)))),
+        tools: Arc::new(InProcessToolRegistry::new()),
+        authorizer: Arc::new(AllowAll),
+        config: EngineConfig::default(),
+    }
+}
+
+#[tokio::test]
+async fn goto_another_task_runs_that_task_from_a_fresh_model_turn() {
+    let Ok(database_url) = std::env::var("DATABASE_URL") else {
+        return;
+    };
+    let store = Arc::new(PostgresStore::connect(&database_url).await.unwrap());
+    let name = format!("handoff{}", Uuid::now_v7().simple());
+    let source = format!(
+        "workflow {name}() -> string {{ start first() }} \
+         task first() -> string {{ prompt \"\"\"x\"\"\" tools [] \
+         on hand_off(topic: string) {{ goto second(topic: topic) }} }} \
+         task second(topic: string) -> string {{ prompt \"\"\"y\"\"\" tools [] \
+         on answered(answer: string) {{ done answer }} }}"
+    );
+    let run = start_workflow(&store, "goto", &name, &source).await;
+    let engine = scripted_engine(
+        &store,
+        vec![
+            vec![
+                json!({"type":"function_call","call_id":"c1","name":"complete_task","arguments":{"outcome":"hand_off","fields":{"topic":"rust"}}}),
+            ],
+            vec![
+                json!({"type":"function_call","call_id":"c2","name":"complete_task","arguments":{"outcome":"answered","fields":{"answer":"second answered"}}}),
+            ],
+        ],
+    );
+
+    for _ in 0..6 {
+        engine.tick_run(run.clone()).await.unwrap();
+    }
+
+    let row = sqlx::query("SELECT state, output FROM runs WHERE id = $1")
+        .bind(*run.as_uuid())
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+    assert_eq!(row.get::<String, _>("state"), "completed");
+    assert_eq!(
+        row.get::<Option<Value>, _>("output"),
+        Some(json!("second answered"))
+    );
+}

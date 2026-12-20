@@ -2062,7 +2062,9 @@ impl PostgresStore {
                 task_name,
                 bindings,
             } => {
-                sqlx::query("UPDATE frames SET task_name = $1, bindings = $2, state = 'runnable', revision = $3, updated_at = CURRENT_TIMESTAMP WHERE id = $4")
+                // A frame with no outcome is waiting for a model turn. Keeping the
+                // old outcome would run its statements against the new task.
+                sqlx::query("UPDATE frames SET task_name = $1, bindings = $2, state = 'runnable', outcome_name = NULL, statement_index = 0, revision = $3, updated_at = CURRENT_TIMESTAMP WHERE id = $4")
                     .bind(task_name).bind(serde_json::to_value(bindings).map_err(|error| StoreError::InvalidData(error.to_string()))?).bind(revision as i64).bind(*frame_id.as_uuid()).execute(&mut *tx).await?;
                 append_event(
                     &mut tx,
