@@ -1,3 +1,3 @@
-mod responses_server;
+mod model_server;
 
-pub use responses_server::ResponsesServer;
+pub use model_server::ModelServer;

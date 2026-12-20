@@ -7,9 +7,10 @@ use thiserror::Error;
 
 use crate::dsl::{CompiledTask, CompiledType};
 use crate::{
-    ClosedSchema, HarnessStructuralLimits, HarnessTool, ModelClient, ModelRequest, PrimitiveValue,
-    RuntimeHistoryItem, RuntimeHistoryKind, StoreError,
+    ClosedSchema, HarnessStructuralLimits, HarnessTool, PrimitiveValue, RuntimeHistoryItem,
+    RuntimeHistoryKind, StoreError,
 };
+use kiteframe_ai::{ModelClient, ModelRequest};
 
 use super::{
     HARNESS_PROTOCOL_VERSION, HarnessApprovalBroker, HarnessApprovalDecision,

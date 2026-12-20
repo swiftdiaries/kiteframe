@@ -2,17 +2,17 @@ mod support;
 
 use std::time::Duration;
 
-use kiteframe::{
-    ModelErrorKind, ModelRequest, ModelResponse, ModelResponseItemKind, ResponsesClient,
-    ResponsesConfig, Secret,
+use kiteframe_ai::{
+    ApiKey, ModelErrorKind, ModelRequest, ModelResponse, ModelResponseItemKind, ResponsesClient,
+    ResponsesConfig,
 };
 use serde_json::json;
-use support::ResponsesServer;
+use support::ModelServer;
 
 #[tokio::test]
 async fn client_replays_full_ordered_history_and_preserves_unknown_output_items() {
     let unknown = json!({"type": "provider_extension", "opaque": {"ordinal": 3}});
-    let server = ResponsesServer::start(json!({
+    let server = ModelServer::start(json!({
         "output": [
             {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ready"}]},
             unknown
@@ -21,7 +21,7 @@ async fn client_replays_full_ordered_history_and_preserves_unknown_output_items(
     .await;
     let client = ResponsesClient::new(ResponsesConfig::new(
         server.base_url(),
-        Secret::new("test-model-secret"),
+        ApiKey::new("test-model-secret"),
         "test-model",
         Duration::from_secs(2),
         4096,
@@ -80,7 +80,7 @@ fn client_rejects_unsafe_or_unbounded_configuration() {
     ] {
         let result = ResponsesClient::new(ResponsesConfig::new(
             base_url,
-            Secret::new("secret"),
+            ApiKey::new("secret"),
             "model",
             Duration::from_secs(1),
             1,
@@ -92,7 +92,7 @@ fn client_rejects_unsafe_or_unbounded_configuration() {
     }
     let result = ResponsesClient::new(ResponsesConfig::new(
         "https://provider/v1",
-        Secret::new("secret"),
+        ApiKey::new("secret"),
         "model",
         Duration::ZERO,
         1,
@@ -114,7 +114,7 @@ async fn client_rejects_incomplete_and_malformed_output() {
             {"type": "function_call", "call_id": "call_1", "name": "tool", "arguments": "{}"}
         ]}),
     ] {
-        let server = ResponsesServer::start(response).await;
+        let server = ModelServer::start(response).await;
         let client = client(&server);
         let error = client
             .respond(empty_request())
@@ -126,14 +126,14 @@ async fn client_rejects_incomplete_and_malformed_output() {
 
 #[tokio::test]
 async fn client_classifies_rate_limits_and_server_errors_as_transient() {
-    let rate_limited = ResponsesServer::start_with_status(429, json!({"error": "slow down"})).await;
+    let rate_limited = ModelServer::start_with_status(429, json!({"error": "slow down"})).await;
     let error = client(&rate_limited)
         .respond(empty_request())
         .await
         .expect_err("rate limit");
     assert_eq!(error.kind(), ModelErrorKind::RateLimited);
 
-    let unavailable = ResponsesServer::start_with_status(503, json!({"error": "down"})).await;
+    let unavailable = ModelServer::start_with_status(503, json!({"error": "down"})).await;
     let error = client(&unavailable)
         .respond(empty_request())
         .await
@@ -141,10 +141,10 @@ async fn client_classifies_rate_limits_and_server_errors_as_transient() {
     assert_eq!(error.kind(), ModelErrorKind::Unavailable);
 }
 
-fn client(server: &ResponsesServer) -> ResponsesClient {
+fn client(server: &ModelServer) -> ResponsesClient {
     ResponsesClient::new(ResponsesConfig::new(
         server.base_url(),
-        Secret::new("test-model-secret"),
+        ApiKey::new("test-model-secret"),
         "test-model",
         Duration::from_secs(2),
         4096,

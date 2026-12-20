@@ -1757,6 +1757,7 @@ dependencies = [
  "cedar-policy-mcp-schema-generator",
  "futures",
  "http",
+ "kiteframe-ai",
  "mcp-tools-sdk",
  "reqwest",
  "rmcp",
@@ -1776,6 +1777,16 @@ dependencies = [
  "url",
  "uuid",
  "yaml_serde",
+]
+
+[[package]]
+name = "kiteframe-ai"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "reqwest",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]

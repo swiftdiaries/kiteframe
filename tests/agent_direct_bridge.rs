@@ -18,12 +18,13 @@ use kiteframe::{
     ClosedSchema, CompleteAgentCommand, CreateSession, EffectKind, EvidenceId, EvidenceRecord,
     EvidenceSourceIdentity, GoalContract, GoalPhase, HarnessConfig, HarnessDispatcherTestBarrier,
     HarnessDispatcherTestBarrierPoint, HarnessDispatcherTestFault, HarnessDispatcherTestFaultPoint,
-    HarnessExecutionError, IdempotencyKey, InvokeHarness, KernelCommandPayload, ModelClient,
-    ModelError, ModelRequest, ModelResponse, OperationalStatus, PauseUserTask, PostgresStore,
-    PrincipalId, RecoverySupport, RequestContext, RuntimeEvent, StartAgent, StartRun, StoreError,
-    SubmitUserTask, SuccessCriterion, TaskLifecycle, TaskOwnerAuthorizer, TaskPreferences,
-    TaskTarget, ToolCatalogSnapshot, UserTaskId, WaitForEvent, canonical_sha256,
+    HarnessExecutionError, IdempotencyKey, InvokeHarness, KernelCommandPayload, OperationalStatus,
+    PauseUserTask, PostgresStore, PrincipalId, RecoverySupport, RequestContext, RuntimeEvent,
+    StartAgent, StartRun, StoreError, SubmitUserTask, SuccessCriterion, TaskLifecycle,
+    TaskOwnerAuthorizer, TaskPreferences, TaskTarget, ToolCatalogSnapshot, UserTaskId,
+    WaitForEvent, canonical_sha256,
 };
+use kiteframe_ai::{ModelClient, ModelError, ModelRequest, ModelResponse};
 use serde_json::{Value, json};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, Row};

@@ -9,9 +9,10 @@ use std::{
 use serde::de::{Error as _, MapAccess, Visitor};
 
 use crate::{
-    PrincipalId, ResponsesConfig, RuntimeCeilings, Secret, StoreLimits,
+    PrincipalId, RuntimeCeilings, Secret, StoreLimits,
     harness::{AcpCommand, HarnessProfileId, HarnessRouteTable},
 };
+use kiteframe_ai::{AnthropicMessagesConfig, ApiKey, ModelProviderConfig, ResponsesConfig};
 
 const CODEX_ACP_COMMAND: &str = "KITEFRAME_CODEX_ACP_COMMAND_JSON";
 const CODEX_ACP_SOURCE_REVISION: &str = "KITEFRAME_CODEX_ACP_SOURCE_REVISION";
@@ -102,7 +103,7 @@ pub struct HarnessConfig {
     pub mode: HarnessMode,
     pub local_principal: Option<PrincipalId>,
     pub bearer_bindings: Vec<BearerBinding>,
-    pub model: ResponsesConfig,
+    pub model: ModelProviderConfig,
     pub acp_v2_enabled: bool,
     pub max_remote_connections: usize,
     pub store_limits: StoreLimits,
@@ -249,19 +250,38 @@ impl HarnessConfig {
             }
         };
 
-        let base_url =
-            value("KITEFRAME_RESPONSES_BASE_URL").ok_or(ConfigError::MissingModelConfiguration)?;
-        let api_key =
-            value("KITEFRAME_RESPONSES_API_KEY").ok_or(ConfigError::MissingModelConfiguration)?;
-        let model_name =
-            value("KITEFRAME_RESPONSES_MODEL").ok_or(ConfigError::MissingModelConfiguration)?;
-        let model = ResponsesConfig::new(
-            base_url,
-            Secret::new(api_key),
-            model_name,
-            Duration::from_secs(60),
-            1024 * 1024,
-        );
+        let responses = [
+            "KITEFRAME_RESPONSES_BASE_URL",
+            "KITEFRAME_RESPONSES_API_KEY",
+            "KITEFRAME_RESPONSES_MODEL",
+        ]
+        .map(&mut value);
+        let model = match value(MODEL_CONFIG) {
+            Some(_) if responses.iter().any(Option::is_some) => {
+                return Err(ConfigError::ConflictingModelConfiguration);
+            }
+            Some(path) => {
+                let text = std::fs::read_to_string(&path).map_err(|error| {
+                    ConfigError::UnreadableModelConfig {
+                        path: path.clone(),
+                        kind: error.kind(),
+                    }
+                })?;
+                parse_model_config(&text, &mut value)?
+            }
+            None => {
+                let [Some(base_url), Some(api_key), Some(model)] = responses else {
+                    return Err(ConfigError::MissingModelConfiguration);
+                };
+                ModelProviderConfig::OpenAiResponses(ResponsesConfig::new(
+                    base_url,
+                    ApiKey::new(api_key),
+                    model,
+                    DEFAULT_MODEL_TIMEOUT,
+                    DEFAULT_MAX_RESPONSE_ITEM_BYTES,
+                ))
+            }
+        };
         let acp_v2_enabled = parse_bool(value("KITEFRAME_ENABLE_ACP_V2").as_deref())?;
         if acp_v2_enabled && !cfg!(feature = "acp-v2") {
             return Err(ConfigError::AcpV2Unavailable);
@@ -782,6 +802,84 @@ fn validate_secret(secret: &str) -> Result<(), ConfigError> {
     }
 }
 
+const MODEL_CONFIG: &str = "KITEFRAME_MODEL_CONFIG";
+const DEFAULT_MODEL_TIMEOUT: Duration = Duration::from_secs(60);
+const DEFAULT_MAX_RESPONSE_ITEM_BYTES: usize = 1024 * 1024;
+const DEFAULT_ANTHROPIC_MAX_TOKENS: u32 = 8192;
+
+/// The model provider file named by `KITEFRAME_MODEL_CONFIG`. `api` selects
+/// the wire protocol, and each protocol accepts only its own fields. The file
+/// holds no secret: `apiKeyEnv` names the variable that holds the key.
+#[derive(serde::Deserialize)]
+#[serde(tag = "api", rename_all = "kebab-case", deny_unknown_fields)]
+enum ModelConfigFile {
+    #[serde(rename_all = "camelCase")]
+    OpenaiResponses {
+        base_url: String,
+        model: String,
+        api_key_env: String,
+        timeout_seconds: Option<u64>,
+        max_response_item_bytes: Option<usize>,
+    },
+    #[serde(rename_all = "camelCase")]
+    AnthropicMessages {
+        base_url: String,
+        model: String,
+        api_key_env: String,
+        max_tokens: Option<u32>,
+        timeout_seconds: Option<u64>,
+        max_response_item_bytes: Option<usize>,
+    },
+}
+
+fn parse_model_config(
+    text: &str,
+    mut value: impl FnMut(&str) -> Option<String>,
+) -> Result<ModelProviderConfig, ConfigError> {
+    // Report only the position: a serde message can quote the offending value.
+    let file: ModelConfigFile =
+        serde_json::from_str(text).map_err(|error| ConfigError::InvalidModelConfig {
+            line: error.line(),
+            column: error.column(),
+        })?;
+    let mut api_key = |variable: String| {
+        value(&variable)
+            .map(ApiKey::new)
+            .ok_or(ConfigError::MissingModelApiKey { variable })
+    };
+    let timeout = |seconds: Option<u64>| seconds.map_or(DEFAULT_MODEL_TIMEOUT, Duration::from_secs);
+    Ok(match file {
+        ModelConfigFile::OpenaiResponses {
+            base_url,
+            model,
+            api_key_env,
+            timeout_seconds,
+            max_response_item_bytes,
+        } => ModelProviderConfig::OpenAiResponses(ResponsesConfig::new(
+            base_url,
+            api_key(api_key_env)?,
+            model,
+            timeout(timeout_seconds),
+            max_response_item_bytes.unwrap_or(DEFAULT_MAX_RESPONSE_ITEM_BYTES),
+        )),
+        ModelConfigFile::AnthropicMessages {
+            base_url,
+            model,
+            api_key_env,
+            max_tokens,
+            timeout_seconds,
+            max_response_item_bytes,
+        } => ModelProviderConfig::AnthropicMessages(AnthropicMessagesConfig::new(
+            base_url,
+            api_key(api_key_env)?,
+            model,
+            max_tokens.unwrap_or(DEFAULT_ANTHROPIC_MAX_TOKENS),
+            timeout(timeout_seconds),
+            max_response_item_bytes.unwrap_or(DEFAULT_MAX_RESPONSE_ITEM_BYTES),
+        )),
+    })
+}
+
 fn parse_bool(value: Option<&str>) -> Result<bool, ConfigError> {
     match value {
         None | Some("0" | "false" | "FALSE") => Ok(false),
@@ -815,9 +913,22 @@ pub enum ConfigError {
     #[error("configuration boolean must be true, false, 1, or 0")]
     InvalidBoolean,
     #[error(
-        "KITEFRAME_RESPONSES_BASE_URL, KITEFRAME_RESPONSES_API_KEY, and KITEFRAME_RESPONSES_MODEL must be configured"
+        "set KITEFRAME_MODEL_CONFIG to a model provider file, or set KITEFRAME_RESPONSES_BASE_URL, KITEFRAME_RESPONSES_API_KEY, and KITEFRAME_RESPONSES_MODEL"
     )]
     MissingModelConfiguration,
+    #[error("set either KITEFRAME_MODEL_CONFIG or the KITEFRAME_RESPONSES_ variables, not both")]
+    ConflictingModelConfiguration,
+    #[error("cannot read the KITEFRAME_MODEL_CONFIG file {path}: {kind}")]
+    UnreadableModelConfig {
+        path: String,
+        kind: std::io::ErrorKind,
+    },
+    #[error(
+        "the KITEFRAME_MODEL_CONFIG file is not a valid model provider configuration at line {line}, column {column}"
+    )]
+    InvalidModelConfig { line: usize, column: usize },
+    #[error("{variable}, named by apiKeyEnv in the KITEFRAME_MODEL_CONFIG file, must be set")]
+    MissingModelApiKey { variable: String },
     #[error("ACP v2 was requested but the binary was not built with the acp-v2 feature")]
     AcpV2Unavailable,
     #[error("KITEFRAME_MAX_REMOTE_CONNECTIONS must be between 1 and 4096")]
@@ -967,6 +1078,89 @@ mod tests {
         ] {
             assert!(!debug.contains(secret), "debug output leaked {secret}");
         }
+    }
+
+    #[test]
+    fn model_provider_file_selects_the_api_and_reads_the_named_key() {
+        let key =
+            |name: &str| (name == "PROVIDER_KEY").then(|| "anthropic-sentinel-secret".to_owned());
+        let example = include_str!("../config/model-provider.example.json")
+            .replace("KITEFRAME_ANTHROPIC_API_KEY", "PROVIDER_KEY");
+        let configured = super::parse_model_config(&example, key).expect("example file");
+        assert!(matches!(
+            configured,
+            kiteframe_ai::ModelProviderConfig::AnthropicMessages(_)
+        ));
+        assert!(!format!("{configured:?}").contains("anthropic-sentinel-secret"));
+
+        let responses = r#"{"api":"openai-responses","baseUrl":"https://model.example/v1","model":"m","apiKeyEnv":"PROVIDER_KEY"}"#;
+        assert!(matches!(
+            super::parse_model_config(responses, key),
+            Ok(kiteframe_ai::ModelProviderConfig::OpenAiResponses(_))
+        ));
+
+        assert!(matches!(
+            super::parse_model_config(&example.replace("PROVIDER_KEY", "UNSET_KEY"), key),
+            Err(ConfigError::MissingModelApiKey { variable }) if variable == "UNSET_KEY"
+        ));
+        for invalid in [
+            // maxTokens belongs to anthropic-messages only.
+            r#"{"api":"openai-responses","baseUrl":"https://x/v1","model":"m","apiKeyEnv":"PROVIDER_KEY","maxTokens":1}"#,
+            // A key written into the file is refused rather than ignored.
+            r#"{"api":"anthropic-messages","baseUrl":"https://x/v1","model":"m","apiKeyEnv":"PROVIDER_KEY","apiKey":"sk-inline"}"#,
+            r#"{"api":"google-generative-ai","baseUrl":"https://x/v1","model":"m","apiKeyEnv":"PROVIDER_KEY"}"#,
+            r#"{"api":"anthropic-messages","baseUrl":"https://x/v1","model":"m"}"#,
+        ] {
+            let error = super::parse_model_config(invalid, key).expect_err(invalid);
+            assert!(
+                matches!(error, ConfigError::InvalidModelConfig { .. }),
+                "{invalid}"
+            );
+            assert!(!error.to_string().contains("sk-inline"));
+        }
+    }
+
+    #[test]
+    fn model_provider_comes_from_the_file_or_the_responses_variables_not_both() {
+        let base = [
+            ("DATABASE_URL", "postgres://localhost/kiteframe"),
+            ("KITEFRAME_PRINCIPAL", "local-user"),
+        ];
+        let configured = config(&[&base[..], &model_values()[..]].concat()).expect("responses");
+        assert!(matches!(
+            configured.model,
+            kiteframe_ai::ModelProviderConfig::OpenAiResponses(_)
+        ));
+        let example = [
+            (
+                "KITEFRAME_MODEL_CONFIG",
+                "config/model-provider.example.json",
+            ),
+            ("KITEFRAME_ANTHROPIC_API_KEY", "anthropic-sentinel-secret"),
+        ];
+        let configured = config(&[&base[..], &example[..]].concat()).expect("file");
+        assert!(matches!(
+            configured.model,
+            kiteframe_ai::ModelProviderConfig::AnthropicMessages(_)
+        ));
+        assert!(matches!(
+            config(&[&base[..], &example[..], &model_values()[2..]].concat()),
+            Err(ConfigError::ConflictingModelConfiguration)
+        ));
+        assert!(matches!(
+            config(
+                &[
+                    &base[..],
+                    &[("KITEFRAME_MODEL_CONFIG", "config/absent.json")][..]
+                ]
+                .concat()
+            ),
+            Err(ConfigError::UnreadableModelConfig { .. })
+        ));
+        assert!(matches!(
+            config(&base),
+            Err(ConfigError::MissingModelConfiguration)
+        ));
     }
 
     #[test]

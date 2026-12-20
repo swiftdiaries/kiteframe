@@ -24,13 +24,14 @@ use kiteframe::{
     HarnessConfig, HarnessDispatcherTestBarrier, HarnessDispatcherTestBarrierPoint, HarnessPlugin,
     HarnessRegistry, HarnessStructuralLimits, IdempotencyKey, InvokeHarness, KernelCommand,
     KernelCommandPayload, KiteFrameId, KiteFrameSnapshot, KiteFrameState, KiteRuntimeState,
-    ModelClient, ModelError, ModelResponse, ModelRole, PauseUserTask, PostgresStore, PrincipalId,
-    RecoverySupport, RegisterConnectorConfiguration, RequestContext, ResolveContext,
-    ResumeUserTask, RuntimeCeilings, RuntimeCommandKey, RuntimeDisposition, RuntimeEvent,
-    RuntimeHandle, RuntimeStart, RuntimeStateSnapshot, RuntimeTransition, StartAgent,
-    SubmitUserTask, SuccessCriterion, TaskOwnerAuthorizer, TaskPreferences, TaskTarget,
-    ToolCatalogSnapshot, canonical_sha256,
+    ModelRole, PauseUserTask, PostgresStore, PrincipalId, RecoverySupport,
+    RegisterConnectorConfiguration, RequestContext, ResolveContext, ResumeUserTask,
+    RuntimeCeilings, RuntimeCommandKey, RuntimeDisposition, RuntimeEvent, RuntimeHandle,
+    RuntimeStart, RuntimeStateSnapshot, RuntimeTransition, StartAgent, SubmitUserTask,
+    SuccessCriterion, TaskOwnerAuthorizer, TaskPreferences, TaskTarget, ToolCatalogSnapshot,
+    canonical_sha256,
 };
+use kiteframe_ai::{ModelClient, ModelError, ModelResponse};
 use serde_json::{Value, json};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;
@@ -265,7 +266,10 @@ struct RecordingModel {
 
 #[async_trait]
 impl ModelClient for RecordingModel {
-    async fn respond(&self, request: kiteframe::ModelRequest) -> Result<ModelResponse, ModelError> {
+    async fn respond(
+        &self,
+        request: kiteframe_ai::ModelRequest,
+    ) -> Result<ModelResponse, ModelError> {
         self.requests
             .lock()
             .unwrap()

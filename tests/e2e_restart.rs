@@ -12,7 +12,7 @@ use kiteframe::{
 use serde_json::json;
 use sqlx::{PgPool, postgres::PgPoolOptions};
 mod support;
-use support::ResponsesServer;
+use support::ModelServer;
 use time::{Duration, OffsetDateTime};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout, Command};
@@ -258,6 +258,7 @@ impl HarnessChild {
             .env("KITEFRAME_RESPONSES_BASE_URL", responses_base_url)
             .env("KITEFRAME_RESPONSES_API_KEY", "process-restart-test")
             .env("KITEFRAME_RESPONSES_MODEL", "test-model")
+            .env_remove("KITEFRAME_MODEL_CONFIG")
             .env("RUST_LOG", "warn")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -383,7 +384,7 @@ async fn stdio_harness_child_completes_a_real_model_workflow_and_replays_events(
         return;
     };
     let database = IsolatedDatabase::create(&database_url).await;
-    let responses = ResponsesServer::start(json!({
+    let responses = ModelServer::start(json!({
         "output": [{
             "type":"function_call",
             "call_id":"complete-1",
@@ -482,7 +483,7 @@ async fn stdio_harness_child_discovers_and_invokes_a_real_mcp_tool() {
         return;
     };
     let database = IsolatedDatabase::create(&database_url).await;
-    let responses = ResponsesServer::start_sequence(vec![
+    let responses = ModelServer::start_sequence(vec![
         json!({"output":[{"type":"function_call","call_id":"tool-1","name":"docs/search","arguments":"{}"}]}),
         json!({"output":[{"type":"function_call","call_id":"complete-1","name":"complete_task","arguments":"{\"outcome\":\"ok\",\"fields\":{}}"}]}),
     ])

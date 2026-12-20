@@ -3,12 +3,12 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use kiteframe::{
     AcceptedSemanticEvent, Application, ApplicationCommand, ApplicationContext, ApplicationResult,
-    ConnectorEventReceipt, Engine, EngineConfig, InProcessToolRegistry, ModelClient, ModelError,
-    ModelRequest, ModelResponse, PersistedAuthorizer, PostgresStore, PrincipalId, ProtocolError,
-    V1Adapter,
+    ConnectorEventReceipt, Engine, EngineConfig, InProcessToolRegistry, PersistedAuthorizer,
+    PostgresStore, PrincipalId, ProtocolError, V1Adapter,
 };
 #[cfg(feature = "acp-v2")]
 use kiteframe::{ProtocolAdapter, V2Adapter};
+use kiteframe_ai::{ModelClient, ModelError, ModelRequest, ModelResponse};
 use serde_json::{Value, json};
 use sqlx::Row;
 use uuid::Uuid;

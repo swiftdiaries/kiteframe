@@ -25,10 +25,11 @@ use kiteframe::protocol::transport::{
 };
 use kiteframe::{
     Application, AuthenticatedConnection, CatalogTool, ClosedSchema, EffectKind, Engine,
-    EngineConfig, InProcessToolRegistry, ModelClient, ModelError, ModelRequest, ModelResponse,
-    PermissionRequestId, PersistedAuthorizer, PostgresStore, PrincipalId, RecoverySupport, RunId,
-    RunState, Secret, SessionId, ToolCatalogSnapshot, TransportKind,
+    EngineConfig, InProcessToolRegistry, PermissionRequestId, PersistedAuthorizer, PostgresStore,
+    PrincipalId, RecoverySupport, RunId, RunState, Secret, SessionId, ToolCatalogSnapshot,
+    TransportKind,
 };
+use kiteframe_ai::{ModelClient, ModelError, ModelRequest, ModelResponse};
 use serde_json::{Value, json};
 use sqlx::Row;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines, ReadHalf, WriteHalf};

@@ -14,9 +14,9 @@ use kiteframe::harness::{
 };
 use kiteframe::{
     AgentCommandId, AgentKernel, ClosedSchema, GoalPhase, GoalProjection, HarnessPlugin,
-    HarnessStructuralLimits, HarnessTool, InvokeHarness, ModelClient, ModelError, ModelResponse,
-    ModelRole, PrimitiveValue,
+    HarnessStructuralLimits, HarnessTool, InvokeHarness, ModelRole, PrimitiveValue,
 };
+use kiteframe_ai::{ModelClient, ModelError, ModelResponse};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 
@@ -108,7 +108,7 @@ impl CountingTestModel {
 impl ModelClient for CountingTestModel {
     async fn respond(
         &self,
-        _request: kiteframe::ModelRequest,
+        _request: kiteframe_ai::ModelRequest,
     ) -> Result<ModelResponse, ModelError> {
         self.calls.fetch_add(1, Ordering::SeqCst);
         Ok(ModelResponse {
@@ -121,7 +121,7 @@ impl ModelClient for CountingTestModel {
 impl ModelClient for AcceptanceAssertingModel {
     async fn respond(
         &self,
-        _request: kiteframe::ModelRequest,
+        _request: kiteframe_ai::ModelRequest,
     ) -> Result<ModelResponse, ModelError> {
         assert_eq!(
             self.0.load(Ordering::SeqCst),
@@ -142,7 +142,7 @@ impl ModelClient for AcceptanceAssertingModel {
 impl ModelClient for TestModel {
     async fn respond(
         &self,
-        _request: kiteframe::ModelRequest,
+        _request: kiteframe_ai::ModelRequest,
     ) -> Result<ModelResponse, ModelError> {
         if self.delay {
             tokio::time::sleep(Duration::from_secs(10)).await;

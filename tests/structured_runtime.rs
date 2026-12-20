@@ -5,9 +5,10 @@ use async_trait::async_trait;
 use kiteframe::dsl::{Limits, compile};
 use kiteframe::{
     AnswerQuestion, CreateSession, Engine, EngineConfig, IdempotencyKey, InProcessToolRegistry,
-    ModelClient, ModelError, ModelRequest, ModelResponse, PolicyDecision, PolicyRequest,
-    PostgresStore, PrincipalId, SessionAuthorizer, StartRun, ToolCatalogSnapshot,
+    PolicyDecision, PolicyRequest, PostgresStore, PrincipalId, SessionAuthorizer, StartRun,
+    ToolCatalogSnapshot,
 };
+use kiteframe_ai::{ModelClient, ModelError, ModelRequest, ModelResponse};
 use serde_json::{Value, json};
 use sqlx::Row;
 use time::{Duration, OffsetDateTime};

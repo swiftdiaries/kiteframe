@@ -8,12 +8,12 @@ use kiteframe::store::{HarnessPluginRegistration, PrepareHarnessInvocation};
 use kiteframe::{
     AgentCommandContext, AgentCommandId, AgentKernel, AgentRecoveryReport, AgentSelector,
     BuiltinHarnessPlugin, ClaimAgentCommand, CompleteAgentCommand, CreateSession, EvidenceId,
-    GoalContract, GoalPhase, IdempotencyKey, KiteAgentRuntime, KiteFrameState, ModelClient,
-    ModelError, ModelRequest, ModelResponse, OperationalStatus, PostgresStore, PrincipalId,
-    ResumeUserTask, RuntimeCeilings, RuntimeCommandKey, RuntimeEvent, RuntimeStateSnapshot,
-    SessionView, StartAgent, StoreError, SubmitUserTask, SuccessCriterion, TaskOwnerAuthorizer,
-    TaskPreferences, TaskTarget, ToolCatalogSnapshot, UserTaskId,
+    GoalContract, GoalPhase, IdempotencyKey, KiteAgentRuntime, KiteFrameState, OperationalStatus,
+    PostgresStore, PrincipalId, ResumeUserTask, RuntimeCeilings, RuntimeCommandKey, RuntimeEvent,
+    RuntimeStateSnapshot, SessionView, StartAgent, StoreError, SubmitUserTask, SuccessCriterion,
+    TaskOwnerAuthorizer, TaskPreferences, TaskTarget, ToolCatalogSnapshot, UserTaskId,
 };
+use kiteframe_ai::{ModelClient, ModelError, ModelRequest, ModelResponse};
 use serde_json::{Value, json};
 use sqlx::postgres::PgPoolOptions;
 use time::{Duration, OffsetDateTime};
