@@ -41,7 +41,7 @@ Both scripts need a clean worktree, because the harness embeds `KITEFRAME_SOURCE
 
 When the change adds behavior a client or operator can reach, also exercise that behavior against the deployed harness, not only through the suites.
 
-When a step fails, read the failure and decide whether the change caused it: run `verify.sh` on `origin/main` in a scratch worktree, so the comparison also gets fresh isolated databases. A failure the change caused gets a fix, a new commit, and a rerun of both scripts. A failure that also happens on `origin/main` stops the ship: report it and ask how to proceed. A skipped database test is not evidence; the scripts must run against PostgreSQL.
+When a step fails, read the failure and decide whether the change caused it: check out `origin/main` in a scratch worktree under `.worktrees/` and run this branch's copy of `verify.sh` from inside it (the script works on the checkout it runs in), so the comparison also gets fresh isolated databases. A failure the change caused gets a fix, a new commit, and a rerun of both scripts. A failure that also happens on `origin/main` stops the ship: report it and ask how to proceed. A skipped database test is not evidence; the scripts must run against PostgreSQL.
 
 If `cargo` or `psql` is missing, the orb was not prepared: run `.agents/setup`, then continue.
 
@@ -58,7 +58,7 @@ Gate: all checks green on the current head, with no unanswered review comment, a
 ## 5. Merge
 
 - Fetch. If `origin/main` moved since the last verification, merge it into the branch, rerun stage 3, push, and wait for CI again.
-- Merge with `gh pr merge <number> --merge --match-head-commit <verified-sha>`. The repository lands work as merge commits, and `--match-head-commit` refuses the merge if the head changed after you verified it. If the command queues the merge or enables auto-merge instead of merging, wait until `gh pr view <number> --json state,mergeCommit` shows `MERGED`.
+- Merge with `gh pr merge <number> --merge --match-head-commit <verified-sha>`. The repository lands work as merge commits, and `--match-head-commit` refuses the merge if the head changed after you verified it. If the command queues the merge or enables auto-merge instead of merging, end the turn and check `gh pr view <number> --json state,mergeCommit` when the next CI or pull request event arrives. If the pull request leaves the queue unmerged, stop and report.
 
 ## 6. Verify after the merge
 
@@ -66,7 +66,7 @@ Gate: all checks green on the current head, with no unanswered review comment, a
 - Run `verify.sh` and `deploy.sh` again on the merge commit. The deployment on the orb now runs `main`.
 - Subscribe to CI for the merge commit on `main` and wait for it to finish green.
 - Return to `main` and fast-forward it to `origin/main`, whether or not these checks passed.
-- If the work implements a `.scratch/` ticket, append its verification evidence, set it to `resolved`, and validate the board as `docs/agents/issue-tracker.md` describes.
+- If the work implements a `.scratch/` ticket and every post-merge check passed, append the verification evidence, set it to `resolved`, and validate the board as `docs/agents/issue-tracker.md` describes. If a check failed, append the failure as a comment and leave the ticket `claimed`.
 
 If anything fails after the merge, `main` is broken: say so first in your report. Diagnose it, then fix forward with a new pull request through this same skill, or offer a revert pull request. Do not push to `main` or revert without the user's approval.
 

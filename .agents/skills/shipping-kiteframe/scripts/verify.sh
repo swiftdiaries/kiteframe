@@ -46,7 +46,7 @@ step "cargo fmt"
 cargo fmt --all --check
 
 step "cargo clippy"
-cargo clippy --all-targets --all-features -- -D warnings
+cargo clippy --locked --all-targets --all-features -- -D warnings
 
 step "cargo test (all targets, serial like CI)"
 # CI gives the suite a brand-new database; a persistent one keeps applied
@@ -70,9 +70,10 @@ cargo build --locked --bin kiteframe-harness
 export KITEFRAME_HARNESS_PATH="$PWD/target/debug/kiteframe-harness"
 isolated_db python
 py_log="$(mktemp)"
-KITEFRAME_INTEGRATION_DATABASE_URL="$ISOLATED_URL" uv run --project clients/python pytest -q -rs clients/python/tests | tee "$py_log"
-# A skipped live test is not evidence.
-! grep -qi 'skipped' "$py_log" || { echo "verify: a Python test was skipped" >&2; exit 1; }
+KITEFRAME_INTEGRATION_DATABASE_URL="$ISOLATED_URL" uv run --project clients/python pytest -v -rs clients/python/tests | tee "$py_log"
+# A skipped live test is not evidence; prove the live harness test passed.
+grep -q 'test_local_client_initializes_a_real_harness_when_integration_inputs_are_configured PASSED' "$py_log" ||
+  { echo "verify: the Python live harness test did not run and pass" >&2; exit 1; }
 rm -f "$py_log"
 (cd clients/python && uv run ruff check src tests scripts && uv run pyright)
 
