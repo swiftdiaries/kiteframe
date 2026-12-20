@@ -1,7 +1,5 @@
 use std::sync::Arc;
 
-use sqlx::Row;
-
 use crate::{
     AgentKernel, ContextResultDispatcher, Controller, CreateSession, Engine, EventWaitDispatcher,
     McpManager, McpServerConfig, PostgresStore, SessionId, TaskOwnerAuthorizer,
@@ -138,7 +136,7 @@ impl Application {
                     .list_sessions(&context.connection_principal)
                     .await?
                 {
-                    let metadata = self.session_metadata(&view.id).await?;
+                    let metadata = self.store.session_metadata(&view.id).await?;
                     if metadata.retention_until > time::OffsetDateTime::now_utc() {
                         sessions.push(ApplicationSession {
                             view,
@@ -433,7 +431,7 @@ impl Application {
             .store
             .resume_session(session_id.clone(), principal)
             .await?;
-        let metadata = self.session_metadata(&session_id).await?;
+        let metadata = self.store.session_metadata(&session_id).await?;
         if metadata.retention_until <= time::OffsetDateTime::now_utc() {
             return Err(ProtocolError::SessionExpired);
         }
@@ -481,26 +479,4 @@ impl Application {
             .map_err(|error| ProtocolError::Application(error.to_string()))?;
         Ok(())
     }
-
-    async fn session_metadata(
-        &self,
-        session_id: &crate::SessionId,
-    ) -> Result<SessionMetadata, ProtocolError> {
-        let row =
-            sqlx::query("SELECT working_directory, retention_until FROM sessions WHERE id = $1")
-                .bind(*session_id.as_uuid())
-                .fetch_optional(self.store.pool())
-                .await
-                .map_err(crate::StoreError::from)?
-                .ok_or(crate::StoreError::SessionNotFound)?;
-        Ok(SessionMetadata {
-            working_directory: row.get("working_directory"),
-            retention_until: row.get("retention_until"),
-        })
-    }
-}
-
-struct SessionMetadata {
-    working_directory: String,
-    retention_until: time::OffsetDateTime,
 }

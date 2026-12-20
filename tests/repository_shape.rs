@@ -571,6 +571,24 @@ fn no_v1_runtime_surface_exposes_cordis_package_lifecycle() {
 }
 
 #[test]
+fn protocol_reaches_postgres_only_through_store_methods() {
+    let mut sources = Vec::new();
+    collect_rust_sources(std::path::Path::new("src/protocol"), &mut sources);
+    assert!(!sources.is_empty(), "no protocol sources found");
+
+    for source in sources {
+        let text = std::fs::read_to_string(&source).unwrap();
+        for forbidden in ["sqlx", ".pool()"] {
+            assert!(
+                !text.contains(forbidden),
+                "{forbidden} in {}: SQL lives only in src/store",
+                source.display()
+            );
+        }
+    }
+}
+
+#[test]
 fn ci_runs_the_python_live_smoke_in_a_disposable_database_after_rust_tests() {
     let workflow = std::fs::read_to_string(".github/workflows/ci.yml").unwrap();
 

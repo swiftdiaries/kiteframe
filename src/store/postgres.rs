@@ -39,6 +39,15 @@ impl PostgresStore {
         &self.pool
     }
 
+    /// Round-trips `SELECT 1`. An error means the database cannot serve
+    /// queries; the call has no timeout of its own.
+    pub(crate) async fn ping(&self) -> Result<(), StoreError> {
+        sqlx::query_scalar::<_, i32>("SELECT 1")
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(())
+    }
+
     pub async fn create_session(&self, request: CreateSession) -> Result<SessionView, StoreError> {
         let id = uuid::Uuid::now_v7();
         let session_id = SessionId::new(id);
@@ -165,6 +174,24 @@ impl PostgresStore {
                 .fetch_one(&self.pool)
                 .await?,
         )
+    }
+
+    /// Returns a session's working directory and retention deadline, in any
+    /// state. A missing session is `SessionNotFound`.
+    pub(crate) async fn session_metadata(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<super::SessionMetadata, StoreError> {
+        let row =
+            sqlx::query("SELECT working_directory, retention_until FROM sessions WHERE id = $1")
+                .bind(*session_id.as_uuid())
+                .fetch_optional(&self.pool)
+                .await?
+                .ok_or(StoreError::SessionNotFound)?;
+        Ok(super::SessionMetadata {
+            working_directory: row.get("working_directory"),
+            retention_until: row.get("retention_until"),
+        })
     }
 
     pub async fn append_catalog_epoch(
@@ -859,6 +886,87 @@ impl PostgresStore {
             resolved: row.get::<String, _>("state") == "resolved",
             resolution_idempotency_key: row.get("resolution_idempotency_key"),
         })
+    }
+
+    /// Returns the subset of `request_ids` that is still pending. An unknown
+    /// id is treated as no longer pending.
+    pub(crate) async fn pending_permission_request_ids(
+        &self,
+        request_ids: &[crate::PermissionRequestId],
+    ) -> Result<std::collections::HashSet<crate::PermissionRequestId>, StoreError> {
+        let request_ids = request_ids
+            .iter()
+            .map(|request_id| *request_id.as_uuid())
+            .collect::<Vec<_>>();
+        Ok(sqlx::query_scalar::<_, uuid::Uuid>(
+            "SELECT id FROM permission_requests WHERE id = ANY($1) AND state = 'pending'",
+        )
+        .bind(&request_ids)
+        .fetch_all(&self.pool)
+        .await?
+        .into_iter()
+        .map(crate::PermissionRequestId::new)
+        .collect())
+    }
+
+    /// Claims up to `limit` pending permission requests of a session, least
+    /// recently offered first, and stamps them offered now. Requests in
+    /// `excluded` and rows another connection holds locked are skipped, so two
+    /// connections bound to one session do not offer the same request at once.
+    pub(crate) async fn offer_pending_permissions(
+        &self,
+        session_id: &SessionId,
+        excluded: &std::collections::HashSet<crate::PermissionRequestId>,
+        limit: i64,
+    ) -> Result<Vec<super::OfferedPermission>, StoreError> {
+        let excluded = excluded
+            .iter()
+            .map(|request_id| *request_id.as_uuid())
+            .collect::<Vec<_>>();
+        let rows = sqlx::query(
+            "WITH claimed AS ( \
+               SELECT p.id FROM permission_requests p \
+               JOIN runs r ON r.id = p.run_id \
+               WHERE r.session_id = $1 AND p.state = 'pending' \
+                 AND NOT (p.id = ANY($2)) \
+               ORDER BY COALESCE(p.last_offered_at, p.created_at), p.created_at, p.id \
+               LIMIT $3 FOR UPDATE OF p SKIP LOCKED \
+             ), offered AS ( \
+               UPDATE permission_requests p SET last_offered_at = CURRENT_TIMESTAMP \
+               FROM claimed WHERE p.id = claimed.id RETURNING p.* \
+             ) \
+             SELECT p.id AS request_id, p.run_id, f.id AS frame_id, f.revision, \
+             t.id AS tool_call_id, p.provider_call_id, p.qualified_tool, \
+             p.descriptor_digest, t.arguments \
+             FROM offered p \
+             JOIN frames f ON f.id = p.frame_id \
+             JOIN tool_calls t ON t.frame_id = p.frame_id \
+                AND t.provider_call_id = p.provider_call_id \
+             ORDER BY p.last_offered_at, p.created_at, p.id",
+        )
+        .bind(*session_id.as_uuid())
+        .bind(excluded)
+        .bind(limit)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|row| super::OfferedPermission {
+                request_id: crate::PermissionRequestId::new(row.get("request_id")),
+                run_id: crate::RunId::new(row.get("run_id")),
+                pending: super::PendingPermission {
+                    tool_call_id: row.get("tool_call_id"),
+                    frame_id: crate::FrameId::new(row.get("frame_id")),
+                    revision: row.get::<i64, _>("revision") as u64,
+                    provider_call_id: row.get("provider_call_id"),
+                    qualified_name: row.get("qualified_tool"),
+                    descriptor_digest: row.get("descriptor_digest"),
+                    arguments: row.get("arguments"),
+                    resolved: false,
+                    resolution_idempotency_key: None,
+                },
+            })
+            .collect())
     }
 
     pub async fn question_suspension(
