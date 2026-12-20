@@ -14,6 +14,11 @@
 //! Anything else, such as a `reasoning` item from another provider, is
 //! rejected rather than dropped, so the model never sees a silently shortened
 //! transcript.
+//!
+//! Messages accepts only tool names matching `^[a-zA-Z0-9_-]{1,128}$`, while
+//! Kiteframe qualifies MCP tools as `{alias}/{tool}`. Each request therefore
+//! sends a provider name for every tool and call, and translates tool calls in
+//! the reply back to the Kiteframe name; see `ToolNames`.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -81,7 +86,8 @@ impl AnthropicMessagesClient {
         <Self as ModelClient>::respond(self, request).await
     }
 
-    fn request_body(&self, request: &ModelRequest) -> Result<Value, ModelError> {
+    fn request_body(&self, request: &ModelRequest) -> Result<(Value, ToolNames), ModelError> {
+        let mut names = ToolNames::default();
         let mut body = Map::new();
         body.insert("model".to_owned(), json!(self.connection.model));
         body.insert("max_tokens".to_owned(), json!(self.max_tokens));
@@ -91,22 +97,26 @@ impl AnthropicMessagesClient {
         }
         body.insert(
             "messages".to_owned(),
-            Value::Array(messages(&request.input)?),
+            Value::Array(messages(&request.input, &mut names)?),
         );
         // Messages rejects tool_choice without tools.
         if !request.tools.is_empty() {
             let tools = request
                 .tools
                 .iter()
-                .map(tool)
+                .map(|definition| tool(definition, &mut names))
                 .collect::<Result<Vec<_>, _>>()?;
             body.insert("tools".to_owned(), Value::Array(tools));
             body.insert("tool_choice".to_owned(), json!({"type": "auto"}));
         }
-        Ok(Value::Object(body))
+        Ok((Value::Object(body), names))
     }
 
-    fn parse_response(&self, response: &Value) -> Result<ModelResponse, ModelError> {
+    fn parse_response(
+        &self,
+        response: &Value,
+        names: &ToolNames,
+    ) -> Result<ModelResponse, ModelError> {
         match response.get("stop_reason").and_then(Value::as_str) {
             Some("end_turn" | "tool_use" | "stop_sequence") => {}
             Some("max_tokens" | "model_context_window_exceeded") => {
@@ -139,7 +149,7 @@ impl AnthropicMessagesClient {
         let items = content
             .iter()
             .map(|block| {
-                let item = response_item(block, &mut call_ids)?;
+                let item = response_item(block, &mut call_ids, names)?;
                 self.connection.check_item_size(&item)?;
                 Ok(item)
             })
@@ -151,7 +161,7 @@ impl AnthropicMessagesClient {
 #[async_trait]
 impl ModelClient for AnthropicMessagesClient {
     async fn respond(&self, request: ModelRequest) -> Result<ModelResponse, ModelError> {
-        let body = self.request_body(&request)?;
+        let (body, names) = self.request_body(&request)?;
         let response = send_json(
             self.client
                 .post(self.connection.endpoint("messages")?)
@@ -160,7 +170,59 @@ impl ModelClient for AnthropicMessagesClient {
                 .json(&body),
         )
         .await?;
-        self.parse_response(&response)
+        self.parse_response(&response, &names)
+    }
+}
+
+/// The longest tool name Messages accepts.
+const MAX_TOOL_NAME_CHARS: usize = 128;
+
+/// Provider names for the Kiteframe tool names of one request.
+///
+/// A provider name replaces every character outside `[a-zA-Z0-9_-]` with `_`
+/// and keeps the first 128 characters, so `docs/search` becomes `docs_search`.
+/// Two Kiteframe names that map to one provider name fail the request instead
+/// of letting the reply call the wrong tool.
+#[derive(Default)]
+struct ToolNames {
+    to_provider: BTreeMap<String, String>,
+    to_kiteframe: BTreeMap<String, String>,
+}
+
+impl ToolNames {
+    fn provider(&mut self, kiteframe: &str) -> Result<String, ModelError> {
+        if let Some(provider) = self.to_provider.get(kiteframe) {
+            return Ok(provider.clone());
+        }
+        let provider = kiteframe
+            .chars()
+            .map(|character| {
+                if character.is_ascii_alphanumeric() || matches!(character, '_' | '-') {
+                    character
+                } else {
+                    '_'
+                }
+            })
+            .take(MAX_TOOL_NAME_CHARS)
+            .collect::<String>();
+        if let Some(other) = self.to_kiteframe.get(&provider) {
+            return Err(ModelError::Protocol(format!(
+                "tools {other} and {kiteframe} both map to the Anthropic Messages tool name {provider}"
+            )));
+        }
+        self.to_kiteframe
+            .insert(provider.clone(), kiteframe.to_owned());
+        self.to_provider
+            .insert(kiteframe.to_owned(), provider.clone());
+        Ok(provider)
+    }
+
+    /// The Kiteframe name for a name in the reply. A name the request never
+    /// sent is returned as is, so the caller rejects it as an unknown tool.
+    fn kiteframe<'a>(&'a self, provider: &'a str) -> &'a str {
+        self.to_kiteframe
+            .get(provider)
+            .map_or(provider, String::as_str)
     }
 }
 
@@ -206,7 +268,7 @@ impl Turns {
 /// `tool_use`. Outputs are therefore matched by call id and placed after the
 /// assistant turn that made the call. An output whose call is absent is an
 /// error; a call without an output is sent as is and left to the provider.
-fn messages(input: &[Value]) -> Result<Vec<Value>, ModelError> {
+fn messages(input: &[Value], names: &mut ToolNames) -> Result<Vec<Value>, ModelError> {
     let mut outputs = BTreeMap::new();
     for item in input {
         if item_type(item)? == Some("function_call_output") {
@@ -227,7 +289,7 @@ fn messages(input: &[Value]) -> Result<Vec<Value>, ModelError> {
     for item in input {
         match item_type(item)? {
             Some("function_call") => {
-                let (call_id, block) = tool_use(item)?;
+                let (call_id, block) = tool_use(item, names)?;
                 turns.push(Role::Assistant, block);
                 pending.push(call_id);
             }
@@ -335,9 +397,9 @@ fn message(item: &Value) -> Result<(Role, Vec<Value>), ModelError> {
     Ok((role, blocks))
 }
 
-fn tool_use(item: &Value) -> Result<(&str, Value), ModelError> {
+fn tool_use<'a>(item: &'a Value, names: &mut ToolNames) -> Result<(&'a str, Value), ModelError> {
     let call_id = required_str(item, "call_id", "function_call")?;
-    let name = required_str(item, "name", "function_call")?;
+    let name = names.provider(required_str(item, "name", "function_call")?)?;
     // Responses encodes arguments as a JSON string; Kiteframe also accepts an object.
     let input = match item.get("arguments") {
         Some(Value::String(arguments)) => serde_json::from_str(arguments)
@@ -360,13 +422,13 @@ fn tool_use(item: &Value) -> Result<(&str, Value), ModelError> {
     ))
 }
 
-fn tool(tool: &Value) -> Result<Value, ModelError> {
+fn tool(tool: &Value, names: &mut ToolNames) -> Result<Value, ModelError> {
     if tool.get("type").and_then(Value::as_str) != Some("function") {
         return Err(ModelError::Protocol(
             "only function tools can be sent to Anthropic Messages".to_owned(),
         ));
     }
-    let name = required_str(tool, "name", "tool")?;
+    let name = names.provider(required_str(tool, "name", "tool")?)?;
     let parameters = tool
         .get("parameters")
         .filter(|parameters| parameters.is_object())
@@ -382,7 +444,11 @@ fn tool(tool: &Value) -> Result<Value, ModelError> {
     Ok(translated)
 }
 
-fn response_item(block: &Value, call_ids: &mut BTreeSet<String>) -> Result<Value, ModelError> {
+fn response_item(
+    block: &Value,
+    call_ids: &mut BTreeSet<String>,
+    names: &ToolNames,
+) -> Result<Value, ModelError> {
     match block.get("type").and_then(Value::as_str) {
         Some("text") => {
             let text = block.get("text").and_then(Value::as_str).ok_or_else(|| {
@@ -396,7 +462,7 @@ fn response_item(block: &Value, call_ids: &mut BTreeSet<String>) -> Result<Value
         }
         Some("tool_use") => {
             let id = required_str(block, "id", "tool_use")?;
-            let name = required_str(block, "name", "tool_use")?;
+            let name = names.kiteframe(required_str(block, "name", "tool_use")?);
             let input = block
                 .get("input")
                 .filter(|input| input.is_object())

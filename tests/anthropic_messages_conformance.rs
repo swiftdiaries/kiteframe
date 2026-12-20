@@ -28,15 +28,15 @@ async fn client_translates_the_stored_transcript_and_returns_replayable_items() 
             input: vec![
                 json!({"bindings": {"repo": "kiteframe"}}),
                 json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "first"}]}),
-                json!({"type": "function_call", "call_id": "toolu_1", "name": "docs_search", "arguments": "{\"query\":\"rust\"}"}),
+                json!({"type": "function_call", "call_id": "toolu_1", "name": "docs/search", "arguments": "{\"query\":\"rust\"}"}),
                 json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "second"}]}),
-                json!({"type": "function_call", "call_id": "toolu_2", "name": "docs_search", "arguments": {"query": "serde"}}),
+                json!({"type": "function_call", "call_id": "toolu_2", "name": "docs/search", "arguments": {"query": "serde"}}),
                 json!({"type": "function_call_output", "call_id": "toolu_1", "output": "rust result"}),
                 json!({"type": "function_call_output", "call_id": "toolu_2", "output": {"code": "not_found"}}),
             ],
             tools: vec![
                 json!({"type": "function", "name": "complete_task", "description": "Complete.", "strict": true, "outcomes": ["done"], "parameters": {"type": "object", "properties": {}}}),
-                json!({"type": "function", "name": "docs_search", "description": "", "parameters": {"type": "object", "additionalProperties": false}}),
+                json!({"type": "function", "name": "docs/search", "description": "", "parameters": {"type": "object", "additionalProperties": false}}),
             ],
         })
         .await
@@ -82,7 +82,7 @@ async fn client_translates_the_stored_transcript_and_returns_replayable_items() 
         response.items,
         vec![
             json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "searching again"}]}),
-            json!({"type": "function_call", "call_id": "toolu_3", "name": "docs_search", "arguments": "{\"query\":\"tokio\"}"}),
+            json!({"type": "function_call", "call_id": "toolu_3", "name": "docs/search", "arguments": "{\"query\":\"tokio\"}"}),
         ]
     );
 
@@ -138,6 +138,22 @@ async fn client_rejects_transcripts_it_cannot_translate_faithfully() {
             .expect_err("untranslatable input");
         assert_eq!(error.kind(), ModelErrorKind::Protocol);
     }
+}
+
+#[tokio::test]
+async fn client_rejects_tools_whose_provider_names_collide() {
+    let server = ModelServer::start(end_turn()).await;
+    let tool =
+        |name: &str| json!({"type": "function", "name": name, "parameters": {"type": "object"}});
+    let error = client(&server)
+        .respond(ModelRequest {
+            instructions: "test".to_owned(),
+            input: vec![json!({"type": "message", "role": "user", "content": "hi"})],
+            tools: vec![tool("docs/search"), tool("docs_search")],
+        })
+        .await
+        .expect_err("colliding tool names");
+    assert_eq!(error.kind(), ModelErrorKind::Protocol);
 }
 
 #[tokio::test]
@@ -225,7 +241,7 @@ async fn live_api_completes_a_tool_round_trip() {
     .expect("valid configuration");
     let tools = vec![json!({
         "type": "function",
-        "name": "lookup_code",
+        "name": "codes/lookup_code",
         "description": "Returns the secret code for a name.",
         "parameters": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"], "additionalProperties": false},
     })];
@@ -247,7 +263,7 @@ async fn live_api_completes_a_tool_round_trip() {
         .iter()
         .find(|item| item["type"] == "function_call")
         .expect("the model calls the tool");
-    assert_eq!(call["name"], "lookup_code");
+    assert_eq!(call["name"], "codes/lookup_code");
     let call_id = call["call_id"].clone();
     input.extend(first.items);
     input.push(json!({"type": "function_call_output", "call_id": call_id, "output": "ZEBRA-42"}));
