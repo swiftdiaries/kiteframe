@@ -93,6 +93,8 @@ try:
                 "version": 1,
                 "state": "waiting_for_permission",
                 "revision": 2,
+                "output": None,
+                "failure": None,
             }
         elif method == "_kiteframe/run/get":
             result = {
@@ -102,6 +104,8 @@ try:
                 "version": 1,
                 "state": "completed",
                 "revision": 4,
+                "output": "demo answer",
+                "failure": None,
             }
         elif method == "_kiteframe/run/event":
             after = params["after"]

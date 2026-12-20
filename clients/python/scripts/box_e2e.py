@@ -5,8 +5,8 @@ unless each one completes:
 - box_smoke: one task, one outcome.
 - box_handoff: two tasks joined by goto, several outcomes, an optional field.
 
-The client cannot read a run's output yet, so read `runs.output` from the
-server's database to see the answers.
+The last line of each scenario prints the run's output, which is the model's
+answer, and the run's failure if it failed.
 
 Usage, from the repository root, where KITEFRAME_TOKEN is a secret from the
 server's KITEFRAME_BEARER_BINDINGS:
@@ -145,7 +145,13 @@ async def run_scenario(
     ]
     ok = run.state == "completed" and not missing
     verdict = "ok" if ok else f"FAIL (missing events: {missing})"
-    print(f"[{name}] final state={run.state} in {time.monotonic() - started:.1f}s: {verdict}")
+    result = f"output={json.dumps(run.output)}"
+    if run.failure is not None:
+        result += f" failure={json.dumps(run.failure)}"
+    print(
+        f"[{name}] final state={run.state} in {time.monotonic() - started:.1f}s: "
+        f"{verdict}; {result}"
+    )
     return ok
 
 

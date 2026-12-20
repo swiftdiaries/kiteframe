@@ -20,7 +20,8 @@ export type HarnessConfig = {
   enableAcpV2?: boolean;
 };
 export type PublishedWorkflow = { id: string; name: string; version: number; definitionHash: string };
-export type Run = { id: string; sessionId: string; workflowName: string; version: number; state: string; revision: number };
+/** `output` is the workflow's JSON result and `failure` the stored JSON failure, such as `{ code: "model_turn_limit_exceeded" }`; each is null until the run completes or fails. */
+export type Run = { id: string; sessionId: string; workflowName: string; version: number; state: string; revision: number; output: unknown; failure: unknown };
 export type RunEvent = { sequence: number; kind: string; metadata: unknown };
 export type EventPage = { events: readonly RunEvent[]; cursor: number };
 export type PermissionChoice = "allow-once" | "allow-session" | "deny-once" | "deny-session";

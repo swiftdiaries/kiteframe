@@ -3,7 +3,7 @@ import { Kiteframe, type LocalOptions, type SessionPolicy } from "../src/client"
 
 const emptyPolicy: SessionPolicy = { version: 1, rules: [] };
 
-test("local initializes ACP, persists typed policy, and starts a workflow", async () => {
+test("local initializes ACP, persists typed policy, starts a workflow, and reads run results", async () => {
   const script = `
     const reader = Bun.stdin.stream().getReader();
     const decoder = new TextDecoder(); let pending = "";
@@ -17,7 +17,9 @@ test("local initializes ACP, persists typed policy, and starts a workflow", asyn
         else if (message.method === "session/new") result = { sessionId: "019ff3d8-9d86-7de0-9070-0f0185d5f413" };
         else if (message.method === "_kiteframe/session/policy/update") result = { revision: 1 };
         else if (message.method === "_kiteframe/workflow/publish") result = { id: "019ff3d8-9d86-7de0-9070-0f0185d5f414", name: "support", version: 1, definitionHash: "abc" };
-        else if (message.method === "_kiteframe/run/start") result = { id: "019ff3d8-9d86-7de0-9070-0f0185d5f415", sessionId: "019ff3d8-9d86-7de0-9070-0f0185d5f413", workflowName: "support", version: 1, state: "runnable", revision: 0 };
+        else if (message.method === "_kiteframe/run/start") result = { id: "019ff3d8-9d86-7de0-9070-0f0185d5f415", sessionId: "019ff3d8-9d86-7de0-9070-0f0185d5f413", workflowName: "support", version: 1, state: "runnable", revision: 0, output: null, failure: null };
+        else if (message.method === "_kiteframe/run/get" && message.params.runId === "019ff3d8-9d86-7de0-9070-0f0185d5f415") result = { id: message.params.runId, sessionId: "019ff3d8-9d86-7de0-9070-0f0185d5f413", workflowName: "support", version: 1, state: "completed", revision: 3, output: "The refund was issued.", failure: null };
+        else if (message.method === "_kiteframe/run/get") result = { id: message.params.runId, sessionId: "019ff3d8-9d86-7de0-9070-0f0185d5f413", workflowName: "support", version: 1, state: "failed", revision: 1, output: null, failure: { code: "model_turn_limit_exceeded" } };
         else if (message.method === "_kiteframe/run/event") result = { events: [{ sequence: 4, kind: "run.started", metadata: {} }] };
         else result = {};
         console.log(JSON.stringify({ jsonrpc: "2.0", id: message.id, result }));
@@ -39,11 +41,16 @@ test("local initializes ACP, persists typed policy, and starts a workflow", asyn
   const published = await client.publish("workflow support() -> string { start t() }");
   const run = await client.start("support", {}, { idempotencyKey: "typescript-start-1" });
   const events = await client.events(run.id, { after: 3, limit: 10 });
+  const completed = await client.get(run.id);
+  const failed = await client.get("019ff3d8-9d86-7de0-9070-0f0185d5f416");
   await client.close();
 
   expect(published.name).toBe("support");
   expect(run.sessionId).toBe(client.sessionId);
+  expect(run.output).toBeNull();
   expect(events.cursor).toBe(4);
+  expect([completed.state, completed.output, completed.failure]).toEqual(["completed", "The refund was issued.", null]);
+  expect([failed.state, failed.output, failed.failure]).toEqual(["failed", null, { code: "model_turn_limit_exceeded" }]);
 });
 
 test("remote connects over WebSocket before considering HTTP fallback", async () => {

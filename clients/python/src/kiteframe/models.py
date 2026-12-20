@@ -218,6 +218,11 @@ class Run:
     version: int
     state: RunState
     revision: int
+    output: Any
+    """The workflow's JSON result; None until the run completes."""
+    failure: Any
+    """The stored JSON failure, such as ``{"code": "model_turn_limit_exceeded"}``;
+    None unless the run failed."""
 
     @classmethod
     def from_json(cls, value: Mapping[str, Any]) -> Run:
@@ -228,6 +233,8 @@ class Run:
             version=int(value["version"]),
             state=cast(RunState, value["state"]),
             revision=int(value["revision"]),
+            output=value["output"],
+            failure=value["failure"],
         )
 
 
