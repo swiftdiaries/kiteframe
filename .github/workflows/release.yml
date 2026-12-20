@@ -1,0 +1,137 @@
+name: Release packages
+
+# Builds and smoke-tests the per-platform Python wheels and npm packages.
+# These take 5 to 15 minutes each on macOS and Windows runners, so they run on
+# main, on tags, on demand, and only for pull requests that change packaging.
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - Cargo.toml
+      - Cargo.lock
+      - rust-toolchain.toml
+      - clients/python/pyproject.toml
+      - clients/python/scripts/**
+      - clients/typescript/package.json
+      - clients/typescript/bun.lock
+      - clients/typescript/scripts/**
+      - clients/typescript/npm/**
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  python-wheels:
+    name: Python wheel (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS arm64
+            runner: macos-15
+            target: aarch64-apple-darwin
+          - name: macOS x86_64
+            runner: macos-15-intel
+            target: x86_64-apple-darwin
+          - name: Linux glibc arm64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+          - name: Linux glibc x86_64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - name: Windows x86_64
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.11"
+
+      - name: Build platform wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          args: --release --out dist
+          manylinux: auto
+          working-directory: clients/python
+
+      - name: Inspect, install, import, and launch wheel
+        shell: bash
+        run: python scripts/inspect_wheel.py "$(find dist -maxdepth 1 -name '*.whl' -print -quit)"
+        working-directory: clients/python
+
+  typescript-platform-packages:
+    name: TypeScript platform package (${{ matrix.name }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: macOS arm64
+            runner: macos-15
+            package: darwin-arm64
+            binary: kiteframe-harness
+          - name: macOS x86_64
+            runner: macos-15-intel
+            package: darwin-x64
+            binary: kiteframe-harness
+          - name: Linux arm64
+            runner: ubuntu-24.04-arm
+            package: linux-arm64
+            binary: kiteframe-harness
+          - name: Linux x86_64
+            runner: ubuntu-24.04
+            package: linux-x64
+            binary: kiteframe-harness
+          - name: Windows x86_64
+            runner: windows-latest
+            package: win32-x64
+            binary: kiteframe-harness.exe
+    runs-on: ${{ matrix.runner }}
+    env:
+      KITEFRAME_SOURCE_REVISION: ${{ github.sha }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      - name: Install Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Build harness and stage platform package
+        shell: bash
+        run: |
+          cargo build --release --bin kiteframe-harness
+          bun install --frozen-lockfile
+          bun run package-platform -- "${{ matrix.package }}" "../../target/release/${{ matrix.binary }}"
+          (cd "npm/${{ matrix.package }}" && bun pm pack)
+          tar -tzf "npm/${{ matrix.package }}"/*.tgz | grep -F "package/${{ matrix.binary }}"
+          KITEFRAME_BUN_SMOKE_DIR="$(mktemp -d)"
+          bun init -y --cwd "$KITEFRAME_BUN_SMOKE_DIR"
+          bun add --cwd "$KITEFRAME_BUN_SMOKE_DIR" "$(pwd)/npm/${{ matrix.package }}"/*.tgz
+          "$KITEFRAME_BUN_SMOKE_DIR/node_modules/.bin/kiteframe-harness" --version
+        working-directory: clients/typescript
+
+      - name: Upload packed platform artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: kiteframe-${{ matrix.package }}
+          path: clients/typescript/npm/${{ matrix.package }}/*.tgz
+
+      - name: Test, type-check, and build TypeScript client
+        run: |
+          bun test
+          bun run typecheck
+          bun run build
+        working-directory: clients/typescript
