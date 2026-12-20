@@ -14,8 +14,9 @@ use kiteframe::harness::{
 use kiteframe::store::HarnessInvocationEventRecord;
 use kiteframe::{
     AgentCommandId, ClosedSchema, GoalProjection, HarnessStructuralLimits, InvokeHarness,
-    ModelRole, PostgresStore,
+    PostgresStore,
 };
+use kiteframe_dsl::ModelRole;
 use serde_json::json;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;

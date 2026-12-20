@@ -14,9 +14,10 @@ use kiteframe::harness::{
 };
 use kiteframe::{
     AgentCommandId, AgentKernel, ClosedSchema, GoalPhase, GoalProjection, HarnessPlugin,
-    HarnessStructuralLimits, HarnessTool, InvokeHarness, ModelRole, PrimitiveValue,
+    HarnessStructuralLimits, HarnessTool, InvokeHarness, PrimitiveValue,
 };
 use kiteframe_ai::{ModelClient, ModelError, ModelResponse};
+use kiteframe_dsl::ModelRole;
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 

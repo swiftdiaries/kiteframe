@@ -5,11 +5,11 @@ use crate::controller::{
     AssignmentView, ConditionView, ObservationView, Phase, StartAssignment, Verdict, goal_contract,
     validate_input,
 };
-use crate::dsl::CompiledAgent;
 use crate::{
     AcceptedUserTask, AgentLifecycleAction, AgentLifecycleAuthorizer, PolicyRevision, PrincipalId,
     PublishedDefinition, SessionId, TaskPreferences, TaskTarget, UserTaskId,
 };
+use kiteframe_dsl::CompiledAgent;
 
 use super::agent::{agent_execution_from_row, append_agent_task_event, valid_reason_code};
 use super::connector::current_context_routes;

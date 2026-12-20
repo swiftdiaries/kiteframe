@@ -6,7 +6,6 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use kiteframe::dsl::{CompiledDefinition, Limits, compile};
 use kiteframe::harness::{
     AcpCommand, AcpHarnessPlugin, AcpLimits, BuiltinHarnessPlugin, HarnessApprovalBroker,
     HarnessApprovalDecision, HarnessApprovalRequest, HarnessCapabilities, HarnessEventSender,
@@ -24,14 +23,15 @@ use kiteframe::{
     HarnessConfig, HarnessDispatcherTestBarrier, HarnessDispatcherTestBarrierPoint, HarnessPlugin,
     HarnessRegistry, HarnessStructuralLimits, IdempotencyKey, InvokeHarness, KernelCommand,
     KernelCommandPayload, KiteFrameId, KiteFrameSnapshot, KiteFrameState, KiteRuntimeState,
-    ModelRole, PauseUserTask, PostgresStore, PrincipalId, RecoverySupport,
-    RegisterConnectorConfiguration, RequestContext, ResolveContext, ResumeUserTask,
-    RuntimeCeilings, RuntimeCommandKey, RuntimeDisposition, RuntimeEvent, RuntimeHandle,
-    RuntimeStart, RuntimeStateSnapshot, RuntimeTransition, StartAgent, SubmitUserTask,
-    SuccessCriterion, TaskOwnerAuthorizer, TaskPreferences, TaskTarget, ToolCatalogSnapshot,
-    canonical_sha256,
+    PauseUserTask, PostgresStore, PrincipalId, RecoverySupport, RegisterConnectorConfiguration,
+    RequestContext, ResolveContext, ResumeUserTask, RuntimeCeilings, RuntimeCommandKey,
+    RuntimeDisposition, RuntimeEvent, RuntimeHandle, RuntimeStart, RuntimeStateSnapshot,
+    RuntimeTransition, StartAgent, SubmitUserTask, SuccessCriterion, TaskOwnerAuthorizer,
+    TaskPreferences, TaskTarget, ToolCatalogSnapshot, canonical_sha256,
 };
 use kiteframe_ai::{ModelClient, ModelError, ModelResponse};
+use kiteframe_dsl::ModelRole;
+use kiteframe_dsl::{CompiledDefinition, Limits, compile};
 use serde_json::{Value, json};
 use time::{Duration, OffsetDateTime};
 use uuid::Uuid;

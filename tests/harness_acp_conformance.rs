@@ -23,8 +23,9 @@ use kiteframe::harness::{
 };
 use kiteframe::{
     AgentCommandId, ClosedSchema, GoalPhase, GoalProjection, HarnessStructuralLimits,
-    InvokeHarness, ModelRole, PrimitiveValue,
+    InvokeHarness, PrimitiveValue,
 };
+use kiteframe_dsl::ModelRole;
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 use uuid::Uuid;

@@ -5,12 +5,12 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 use thiserror::Error;
 
-use crate::dsl::CompiledType;
 use crate::{
     ClosedSchema, HarnessStructuralLimits, HarnessTool, PrimitiveValue, RuntimeHistoryItem,
     RuntimeHistoryKind,
 };
 use kiteframe_ai::{ModelClient, ModelRequest};
+use kiteframe_dsl::CompiledType;
 
 use super::{
     HARNESS_PROTOCOL_VERSION, HarnessApprovalBroker, HarnessApprovalDecision,

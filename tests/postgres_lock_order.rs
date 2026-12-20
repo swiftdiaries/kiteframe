@@ -5,7 +5,6 @@ use std::future::Future;
 use std::sync::Arc;
 use std::time::Duration;
 
-use kiteframe::dsl::{Limits, compile};
 use kiteframe::{
     AgentKernel, AgentRuntime, AgentRuntimeError, AgentSelector, CancelUserTask, CatalogTool,
     ClaimAgentCommand, ClosedSchema, CompleteAgentCommand, ConnectorConfiguration, ConnectorId,
@@ -19,6 +18,7 @@ use kiteframe::{
     SuccessCriterion, TaskLifecycle, TaskOwnerAuthorizer, TaskPreferences, TaskTarget,
     ToolCatalogSnapshot, UserTaskId,
 };
+use kiteframe_dsl::{Limits, compile};
 use serde_json::json;
 use sqlx::Row;
 use time::{Duration as TimeDuration, OffsetDateTime};
@@ -346,7 +346,7 @@ struct LockStartRuntime {
 impl AgentRuntime for LockStartRuntime {
     fn validate_agent(
         &self,
-        _definition: &kiteframe::dsl::CompiledDefinition,
+        _definition: &kiteframe_dsl::CompiledDefinition,
     ) -> Result<(), AgentRuntimeError> {
         Ok(())
     }

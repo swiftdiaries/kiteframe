@@ -3,7 +3,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use kiteframe::dsl::{CompiledDefinition, Limits, compile};
 use kiteframe::ingress::{
     ContextArtifactSubmission, ContextDefinition, ContextPluginUnavailable, ContextRole,
     OpaqueStorageReference, ResolveContext,
@@ -20,6 +19,7 @@ use kiteframe::{
     RuntimeStart, RuntimeStateSnapshot, RuntimeTransition, StartAgent, SuccessCriterion,
     TaskOwnerAuthorizer, TaskPreferences, TaskTarget, ToolCatalogSnapshot, canonical_sha256,
 };
+use kiteframe_dsl::{CompiledDefinition, Limits, compile};
 use serde_json::json;
 use sqlx::Row;
 use time::{Duration, OffsetDateTime};
@@ -803,7 +803,7 @@ impl AgentRuntime for ApprovalThenContextRuntime {
                 KiteFrameState::WaitingForApproval {
                     command_key: command_key.clone(),
                     binding: "approved".to_owned(),
-                    answer_type: kiteframe::dsl::CompiledType::String,
+                    answer_type: kiteframe_dsl::CompiledType::String,
                 },
             )?,
             commands: vec![KernelCommand {
@@ -832,7 +832,7 @@ impl AgentRuntime for ApprovalThenContextRuntime {
                         KiteFrameState::WaitingForApproval {
                             command_key: command_key.clone(),
                             binding: "approved".to_owned(),
-                            answer_type: kiteframe::dsl::CompiledType::String,
+                            answer_type: kiteframe_dsl::CompiledType::String,
                         },
                     )?,
                     commands: vec![KernelCommand {

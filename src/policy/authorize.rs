@@ -10,7 +10,8 @@ use super::compile::{
 };
 use super::input::{Argument, argument_at};
 use super::{PolicyError, SessionPolicy};
-use crate::{Capability, CatalogEpochId, PolicyRevision, SessionId, ToolCatalogSnapshot};
+use crate::{Capability, PolicyRevision, SessionId, ToolCatalogSnapshot};
+use kiteframe_dsl::CatalogEpochId;
 
 #[derive(Clone, Debug)]
 pub struct PolicyRequest {

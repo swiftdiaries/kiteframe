@@ -5,7 +5,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(feature = "test-support")]
 use std::sync::{Condvar, Mutex};
 
-use kiteframe::dsl::{CompiledDefinition, Limits, compile};
 use kiteframe::{
     AgentCommandState, AgentCommandView, AgentExecutionView, AgentKernel, AgentRuntime,
     AgentRuntimeError, AgentSelector, BlockGoal, ClaimAgentCommand, ClosedSchema,
@@ -18,6 +17,7 @@ use kiteframe::{
     SuccessCriterion, TaskLifecycle, TaskOwnerAuthorizer, TaskPreferences, TaskTarget,
     ToolCatalogSnapshot, UserTaskId,
 };
+use kiteframe_dsl::{CompiledDefinition, Limits, compile};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use time::{Duration, OffsetDateTime};

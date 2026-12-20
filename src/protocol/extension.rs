@@ -1,11 +1,11 @@
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::dsl::DefinitionKind;
 use crate::{
     AnswerQuestion, CancelRun, IdempotencyKey, PolicyRevision, RetryRecovery, RunId, SessionId,
     SessionPolicy, StartRun, UserTaskId,
 };
+use kiteframe_dsl::DefinitionKind;
 
 use super::{
     AgentEventCursor, ApplicationCommand, EventCursor, GetAgentExecution, GetAssignment, GetRun,

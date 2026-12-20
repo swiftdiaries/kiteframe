@@ -21,8 +21,9 @@ use kiteframe::harness::{
 };
 use kiteframe::{
     AgentCommandId, ClosedSchema, GoalPhase, GoalProjection, HarnessConfig,
-    HarnessStructuralLimits, InvokeHarness, ModelRole, PrimitiveValue,
+    HarnessStructuralLimits, InvokeHarness, PrimitiveValue,
 };
+use kiteframe_dsl::ModelRole;
 use serde_json::json;
 use uuid::Uuid;
 

@@ -3,17 +3,18 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use thiserror::Error;
 
-use crate::dsl::{CompiledDefinition, DefinitionKind};
 use crate::harness::{
     HARNESS_PROTOCOL_VERSION, HarnessInvocationEvent, HarnessInvocationId, HarnessProfileId,
     HarnessTransport,
 };
 use crate::{
-    AgentCommandId, AgentExecutionView, AgentPolicyDecision, CatalogEpochId, FrameId, GoalContract,
-    IdempotencyKey, KernelCommandPayload, PolicyRevision, PrincipalId, RunId, RuntimeCeilings,
-    RuntimeCommandKey, RuntimeTransition, SessionId, StartAgent, TaskPreferences, TaskTarget,
-    UserTaskId, canonical_sha256,
+    AgentCommandId, AgentExecutionView, AgentPolicyDecision, FrameId, GoalContract, IdempotencyKey,
+    KernelCommandPayload, PolicyRevision, PrincipalId, RunId, RuntimeCeilings, RuntimeCommandKey,
+    RuntimeTransition, SessionId, StartAgent, TaskPreferences, TaskTarget, UserTaskId,
+    canonical_sha256,
 };
+use kiteframe_dsl::CatalogEpochId;
+use kiteframe_dsl::{CompiledDefinition, DefinitionKind};
 
 #[derive(Clone, Debug)]
 pub struct CreateSession {
@@ -375,7 +376,7 @@ pub struct RunnableFrame {
     pub statement_index: usize,
     pub bindings: Value,
     pub revision: u64,
-    pub workflow: crate::dsl::CompiledWorkflow,
+    pub workflow: kiteframe_dsl::CompiledWorkflow,
 }
 
 #[derive(Clone, Debug)]

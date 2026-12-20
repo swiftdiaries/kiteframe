@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use serde::Serialize;
 
-use crate::canonical_sha256;
+use crate::hash::canonical_sha256;
 
 use super::super::{
     CompiledAgent, CompiledType, DefinitionKind, Diagnostic, GoalCondition, Limits,

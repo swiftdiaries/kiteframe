@@ -4,8 +4,9 @@ fn repository_contains_one_runtime() {
     // path when test artifacts are reused. Integration tests execute at this
     // package's current working directory, which is the checkout to inspect.
     let root = std::env::current_dir().expect("resolve repository root");
-    // `crates/kiteframe-ai` is a library of model provider clients, not a
-    // runtime; the crates of the removed multi-crate runtime stay absent.
+    // `crates/kiteframe-ai` (model provider clients) and `crates/kiteframe-dsl`
+    // (the `.kite` compiler) are libraries, not runtimes; the crates of the
+    // removed multi-crate runtime stay absent.
     for removed in [
         "crates/kiteframe-audit",
         "crates/kiteframe-cli",

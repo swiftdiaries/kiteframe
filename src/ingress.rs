@@ -966,34 +966,12 @@ fn validate_identifier(kind: &str, value: &str) -> Result<(), IngressError> {
 }
 
 fn validate_semantic_type(kind: &str, value: &str) -> Result<(), IngressError> {
-    if !valid_semantic_name(value) {
+    if !kiteframe_dsl::names::semantic_name(value) {
         return Err(IngressError::Invalid(format!(
             "{kind} must be a lowercase dotted semantic name ending in .v<positive integer>"
         )));
     }
     Ok(())
-}
-
-pub(crate) fn valid_semantic_name(value: &str) -> bool {
-    value.len() <= MAX_CONNECTOR_IDENTIFIER_LENGTH
-        && value.rsplit_once('.').is_some_and(|(prefix, version)| {
-            !prefix.is_empty()
-                && prefix.split('.').all(valid_semantic_component)
-                && version.strip_prefix('v').is_some_and(|number| {
-                    !number.is_empty()
-                        && !number.starts_with('0')
-                        && number.bytes().all(|byte| byte.is_ascii_digit())
-                        && number.parse::<u32>().is_ok_and(|number| number > 0)
-                })
-        })
-}
-
-fn valid_semantic_component(value: &str) -> bool {
-    let mut bytes = value.bytes();
-    matches!(bytes.next(), Some(byte) if byte.is_ascii_lowercase())
-        && bytes.all(|byte| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
-        })
 }
 
 fn validate_classification(value: &str) -> Result<(), IngressError> {

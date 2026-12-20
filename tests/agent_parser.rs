@@ -1,6 +1,6 @@
 use std::fs;
 
-use kiteframe::dsl::{
+use kiteframe_dsl::{
     ContextModeAst, DefinitionAst, ModelRoleAst, ParseLimits, StatementAst, parse_report,
 };
 

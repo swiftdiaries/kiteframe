@@ -1,4 +1,4 @@
-use kiteframe::dsl::{
+use kiteframe_dsl::{
     CompiledAgent, CompiledSource, DefinitionAst, DefinitionKind, Limits, ParseLimits, compile,
     compile_report, compile_source, parse_report,
 };

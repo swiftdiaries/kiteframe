@@ -6,7 +6,6 @@ use std::{
     time::Duration as StdDuration,
 };
 
-use kiteframe::dsl::{CompiledDefinition, Limits, compile};
 use kiteframe::{
     AgentKernel, AgentRuntime, AgentRuntimeError, AgentSelector, CancelUserTask, CatalogTool,
     ChannelRole, ClosedSchema, ConnectorBinding, ConnectorConfiguration, ConnectorEventReceipt,
@@ -20,6 +19,7 @@ use kiteframe::{
     SuccessCriterion, TaskOwnerAuthorizer, TaskPreferences, TaskTarget, ToolCatalogSnapshot,
     WaitForEvent,
 };
+use kiteframe_dsl::{CompiledDefinition, Limits, compile};
 use serde_json::json;
 use sqlx::Row;
 use time::{Duration, OffsetDateTime};

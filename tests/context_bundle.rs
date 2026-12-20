@@ -4,8 +4,9 @@ use kiteframe::harness::{
 use kiteframe::{
     AgentCommandId, ClosedSchema, ContextArtifactContent, ContextBundle, ContextBundleArtifact,
     ContextBundleError, ContextBundleLimits, ContextTruncation, GoalProjection,
-    HarnessStructuralLimits, InvokeHarness, ModelRole, canonical_sha256,
+    HarnessStructuralLimits, InvokeHarness, canonical_sha256,
 };
+use kiteframe_dsl::ModelRole;
 
 #[tokio::test]
 async fn default_context_loader_fails_closed_without_storage_authority() {

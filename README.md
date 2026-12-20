@@ -14,6 +14,11 @@ are implemented. Workflows can model typed tasks, model outcomes, MCP tools,
 questions, child calls, parallel work, limits, and terminal results. Start with
 the small [support workflow](examples/support.kite).
 
+The `.kite` lexer, parser, and compiler live in the `kiteframe-dsl` crate
+(`crates/kiteframe-dsl`). It does no I/O: it compiles against any catalog that
+implements its `ToolCatalog` trait, so `cargo test -p kiteframe-dsl` runs
+without PostgreSQL or the kernel.
+
 Declarative-agent work is complete through the first three V1 slices:
 
 | Completed slice | Available outcome |

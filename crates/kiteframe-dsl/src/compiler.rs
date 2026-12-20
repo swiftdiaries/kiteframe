@@ -2,7 +2,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde::Serialize;
 
-use crate::{ToolCatalogSnapshot, canonical_sha256};
+use crate::ToolCatalog;
+use crate::hash::canonical_sha256;
 
 mod persistent_agent;
 
@@ -58,7 +59,7 @@ pub struct Compilation {
 /// Parses and compiles one author-authored definition against a principal-visible catalog.
 pub fn compile(
     source: &str,
-    catalog: &ToolCatalogSnapshot,
+    catalog: &dyn ToolCatalog,
     ceilings: &Limits,
 ) -> Result<CompiledDefinition, Vec<Diagnostic>> {
     compile_report(source, catalog, ceilings).map(|value| value.definition)
@@ -68,7 +69,7 @@ pub fn compile(
 /// use [`compile_source`] for it.
 pub fn compile_report(
     source: &str,
-    catalog: &ToolCatalogSnapshot,
+    catalog: &dyn ToolCatalog,
     ceilings: &Limits,
 ) -> Result<Compilation, Vec<Diagnostic>> {
     match compile_source(source, catalog, ceilings)? {
@@ -102,7 +103,7 @@ impl CompiledSource {
 
 pub fn compile_source(
     source: &str,
-    catalog: &ToolCatalogSnapshot,
+    catalog: &dyn ToolCatalog,
     ceilings: &Limits,
 ) -> Result<CompiledSource, Vec<Diagnostic>> {
     let parsed = parse_report(
@@ -155,7 +156,7 @@ struct Compiler<'a> {
     source: &'a str,
     ast: &'a SourceFile,
     view: DefinitionView<'a>,
-    catalog: &'a ToolCatalogSnapshot,
+    catalog: &'a dyn ToolCatalog,
     ceilings: &'a Limits,
     diagnostics: Vec<Diagnostic>,
     remaining_diagnostics: usize,
@@ -214,7 +215,7 @@ impl<'a> Compiler<'a> {
         source: &'a str,
         ast: &'a SourceFile,
         view: DefinitionView<'a>,
-        catalog: &'a ToolCatalogSnapshot,
+        catalog: &'a dyn ToolCatalog,
         ceilings: &'a Limits,
         diagnostics: Vec<Diagnostic>,
         max_diagnostics: usize,
@@ -354,7 +355,7 @@ impl<'a> Compiler<'a> {
             ),
             ("wait event type", wait.event_type.as_str(), wait.span),
         ] {
-            if !crate::ingress::valid_semantic_name(value) {
+            if !crate::names::semantic_name(value) {
                 self.error(
                     format!("{kind} must be a lowercase dotted semantic name ending in .v<positive integer>"),
                     span,
@@ -540,10 +541,10 @@ impl<'a> Compiler<'a> {
             }
             let mut matches = self
                 .catalog
-                .tools()
-                .iter()
-                .filter(|(qualified, _)| {
-                    *qualified == declared
+                .qualified_names()
+                .into_iter()
+                .filter(|qualified| {
+                    qualified == declared
                         || (self.view.kind == DefinitionKind::Agent
                             && qualified.replace('/', "_") == *declared)
                         || qualified
@@ -551,28 +552,28 @@ impl<'a> Compiler<'a> {
                             .is_some_and(|(_, short)| short == declared)
                 })
                 .collect::<Vec<_>>();
-            matches.sort_by(|left, right| left.0.cmp(right.0));
+            matches.sort_unstable();
             match matches.as_slice() {
                 [] => self.error(
                     "declared tool is not in the visible tool catalog",
                     task.span,
                 ),
-                [(qualified_name, descriptor)] => {
-                    if let Err(error) = self
-                        .catalog
-                        .resolve(qualified_name, descriptor.descriptor_digest())
-                    {
-                        self.error(
-                            format!("visible tool contract is invalid: {error}"),
-                            task.span,
-                        );
-                        continue;
-                    }
+                [qualified_name] => {
+                    let resolved = match self.catalog.resolve_tool(qualified_name) {
+                        Ok(resolved) => resolved,
+                        Err(error) => {
+                            self.error(
+                                format!("visible tool contract is invalid: {error}"),
+                                task.span,
+                            );
+                            continue;
+                        }
+                    };
                     let binding = CompiledToolBinding {
-                        qualified_name: (*qualified_name).clone(),
+                        qualified_name: (*qualified_name).to_owned(),
                         catalog_epoch_id: self.catalog.epoch_id().clone(),
-                        descriptor_digest: descriptor.descriptor_digest().to_owned(),
-                        descriptor: (*descriptor).clone(),
+                        descriptor_digest: resolved.descriptor_digest,
+                        descriptor: resolved.descriptor,
                     };
                     self.all_tool_bindings
                         .entry(binding.qualified_name.clone())
@@ -1072,12 +1073,7 @@ fn workflow_definition_hash(
 
     let descriptors = tool_bindings
         .iter()
-        .map(|binding| {
-            (
-                binding.qualified_name.as_str(),
-                binding.descriptor.normalized_descriptor(),
-            )
-        })
+        .map(|binding| (binding.qualified_name.as_str(), binding.descriptor.clone()))
         .collect();
     canonical_sha256(&Identity {
         dsl_version,
@@ -1161,12 +1157,7 @@ fn agent_definition_hash(
 
     let descriptors = tool_bindings
         .iter()
-        .map(|binding| {
-            (
-                binding.qualified_name.as_str(),
-                binding.descriptor.normalized_descriptor(),
-            )
-        })
+        .map(|binding| (binding.qualified_name.as_str(), binding.descriptor.clone()))
         .collect();
     canonical_sha256(&Identity {
         dsl_version,

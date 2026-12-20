@@ -30,7 +30,7 @@ Some existing code still breaks these rules; do not copy it.
   and nothing else.
 - **No boolean parameters that switch behaviour.** Use an enum so the call
   site says what it does. `Parser::call` takes `DefinitionSyntax::Workflow` or
-  `DefinitionSyntax::Agent` (`src/dsl/parser.rs`).
+  `DefinitionSyntax::Agent` (`crates/kiteframe-dsl/src/parser.rs`).
 - **Delete replaced code.** When a new path replaces an old one, migrate the
   callers and delete the old path in the same change. No shims, no
   re-exports kept "for compatibility", and no `dead_code` kept for a later

@@ -187,8 +187,8 @@ impl Parser {
             self.expect_colon();
             let type_span = self.current_span();
             let evidence_type = self.string()?;
-            if !crate::ingress::valid_semantic_name(&evidence_type)
-                || !crate::goal::evidence_type(&evidence_type)
+            if !crate::names::semantic_name(&evidence_type)
+                || !crate::names::evidence_type(&evidence_type)
             {
                 self.error(
                     "invalid_evidence_type",

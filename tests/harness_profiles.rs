@@ -3,7 +3,8 @@ use std::fs;
 use std::path::PathBuf;
 
 use kiteframe::harness::{HarnessCapability, HarnessProfile, HarnessRouteTable};
-use kiteframe::{ConfigError, HarnessConfig, HarnessRole, ModelRole};
+use kiteframe::{ConfigError, HarnessConfig, HarnessRole};
+use kiteframe_dsl::ModelRole;
 use serde_json::Value;
 use uuid::Uuid;
 

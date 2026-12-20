@@ -143,7 +143,7 @@ fn accepted_task_fixture() -> kiteframe::AcceptedUserTask {
         principal: PrincipalId::new("user_456").unwrap(),
         definition: kiteframe::PublishedDefinition {
             id: Uuid::parse_str("019ff3d8-9d86-7de0-9070-0f0185d5f416").unwrap(),
-            kind: kiteframe::dsl::DefinitionKind::Agent,
+            kind: kiteframe_dsl::DefinitionKind::Agent,
             name: request.agent.name,
             version: request.agent.version.unwrap(),
             definition_hash: "sha256:agent-fixture".to_owned(),
@@ -725,7 +725,7 @@ fn v1_standard_responses_use_sdk_dtos_and_permission_reaches_core() {
             .encode_result(ApplicationResult::Published(
                 kiteframe::PublishedDefinition {
                     id: Uuid::parse_str("019ff3d8-9d86-7de0-9070-0f0185d5f416").unwrap(),
-                    kind: kiteframe::dsl::DefinitionKind::Workflow,
+                    kind: kiteframe_dsl::DefinitionKind::Workflow,
                     name: "support".to_owned(),
                     version: 7,
                     definition_hash: "sha256:fixture".to_owned(),
@@ -798,7 +798,7 @@ fn publication_methods_bind_their_expected_definition_kind() {
     };
     assert_eq!(
         legacy.expected_kind,
-        Some(kiteframe::dsl::DefinitionKind::Workflow)
+        Some(kiteframe_dsl::DefinitionKind::Workflow)
     );
 
     let ApplicationCommand::Publish(generic) =
@@ -821,7 +821,7 @@ fn publication_methods_bind_their_expected_definition_kind() {
         };
         assert_eq!(
             legacy.expected_kind,
-            Some(kiteframe::dsl::DefinitionKind::Workflow)
+            Some(kiteframe_dsl::DefinitionKind::Workflow)
         );
         let ApplicationCommand::Publish(generic) = V2Adapter::new(true)
             .decode_extension("_kiteframe/definition/publish", json!({"source": source}))
@@ -897,7 +897,7 @@ fn publication_response_keeps_legacy_bytes_and_tags_generic_definitions() {
     let fixture = v1_fixture();
     let definition = kiteframe::PublishedDefinition {
         id: Uuid::parse_str("019ff3d8-9d86-7de0-9070-0f0185d5f416").unwrap(),
-        kind: kiteframe::dsl::DefinitionKind::Workflow,
+        kind: kiteframe_dsl::DefinitionKind::Workflow,
         name: "support".to_owned(),
         version: 7,
         definition_hash: "sha256:fixture".to_owned(),
@@ -1389,7 +1389,7 @@ async fn dispatcher_owns_durable_session_lifecycle_and_principal_binding() {
         .dispatch(
             &bound_context,
             ApplicationCommand::Publish(PublishDefinition {
-                expected_kind: Some(kiteframe::dsl::DefinitionKind::Workflow),
+                expected_kind: Some(kiteframe_dsl::DefinitionKind::Workflow),
                 source,
             }),
         )
@@ -1761,7 +1761,7 @@ mod v2 {
                 .encode_result(ApplicationResult::Published(
                     kiteframe::PublishedDefinition {
                         id: Uuid::parse_str("019ff3d8-9d86-7de0-9070-0f0185d5f416").unwrap(),
-                        kind: kiteframe::dsl::DefinitionKind::Workflow,
+                        kind: kiteframe_dsl::DefinitionKind::Workflow,
                         name: "support".to_owned(),
                         version: 7,
                         definition_hash: "sha256:fixture".to_owned(),

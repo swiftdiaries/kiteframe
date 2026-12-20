@@ -3,14 +3,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::dsl::{
-    CompiledCall, CompiledContextDeclaration, CompiledDefinition, CompiledStatement, CompiledTask,
-    CompiledToolBinding, CompiledType, CompiledValue, CompiledWaitDeclaration, CompletionContract,
-    ContextMode, DefinitionKind,
-};
 use crate::{
     AcceptedUserTask, ClosedSchema, CriterionAssertion, EvidenceId, GoalContract, GoalPhase,
     OperationalStatus, PrimitiveValue, TaskLifecycle, TaskTarget, canonical_json,
+};
+use kiteframe_dsl::{
+    CompiledCall, CompiledContextDeclaration, CompiledDefinition, CompiledStatement, CompiledTask,
+    CompiledToolBinding, CompiledType, CompiledValue, CompiledWaitDeclaration, CompletionContract,
+    ContextMode, DefinitionKind,
 };
 
 use super::{
@@ -220,7 +220,7 @@ impl AgentRuntime for KiteAgentRuntime {
                 !definition
                     .tool_bindings
                     .iter()
-                    .any(|frozen| same_tool_binding(task_tool, frozen))
+                    .any(|frozen| task_tool == frozen)
             }) {
                 return Err(AgentRuntimeError::InvalidDefinition(
                     "task tool does not match a frozen definition binding".into(),
@@ -501,8 +501,8 @@ fn validate_ingress_declarations(definition: &CompiledDefinition) -> Result<(), 
     if context.binding.is_empty()
         || wait.binding.is_empty()
         || context.binding == wait.binding
-        || !crate::ingress::valid_semantic_name(&context.evidence_type)
-        || !crate::ingress::valid_semantic_name(&wait.event_type)
+        || !kiteframe_dsl::names::semantic_name(&context.evidence_type)
+        || !kiteframe_dsl::names::semantic_name(&wait.event_type)
         || wait.approval.is_empty()
         || wait.approval.len() > 512
         || (!definition.events.is_empty()
@@ -1469,12 +1469,10 @@ fn validate_completion_contract(task: &CompiledTask) -> Result<(), AgentRuntimeE
 
 fn validate_tools(bindings: &[CompiledToolBinding]) -> Result<(), AgentRuntimeError> {
     for binding in bindings {
-        binding
-            .descriptor
-            .verify_descriptor_digest()
+        let descriptor = crate::CatalogTool::from_normalized(&binding.descriptor)
             .map_err(|error| AgentRuntimeError::InvalidDefinition(error.to_string()))?;
-        if binding.qualified_name != binding.descriptor.qualified_name()
-            || binding.descriptor_digest != binding.descriptor.descriptor_digest()
+        if binding.qualified_name != descriptor.qualified_name()
+            || binding.descriptor_digest != descriptor.descriptor_digest()
         {
             return Err(AgentRuntimeError::InvalidDefinition(
                 "tool descriptor binding does not match".into(),
@@ -1482,13 +1480,6 @@ fn validate_tools(bindings: &[CompiledToolBinding]) -> Result<(), AgentRuntimeEr
         }
     }
     Ok(())
-}
-
-fn same_tool_binding(left: &CompiledToolBinding, right: &CompiledToolBinding) -> bool {
-    left.qualified_name == right.qualified_name
-        && left.catalog_epoch_id == right.catalog_epoch_id
-        && left.descriptor_digest == right.descriptor_digest
-        && left.descriptor.normalized_descriptor() == right.descriptor.normalized_descriptor()
 }
 
 fn validate_statement_context(statement: &CompiledStatement) -> Result<(), AgentRuntimeError> {
@@ -1523,7 +1514,7 @@ fn harness_tools(bindings: &[CompiledToolBinding]) -> Vec<HarnessTool> {
         .map(|binding| HarnessTool {
             qualified_name: binding.qualified_name.clone(),
             descriptor_digest: binding.descriptor_digest.clone(),
-            descriptor: binding.descriptor.normalized_descriptor(),
+            descriptor: binding.descriptor.clone(),
         })
         .collect::<Vec<_>>();
     tools.sort_by(|left, right| left.qualified_name.cmp(&right.qualified_name));

@@ -6,7 +6,6 @@ pub mod context_bundle;
 pub mod context_result;
 pub mod controller;
 pub mod domain;
-pub mod dsl;
 pub mod engine;
 pub mod event_ingress;
 pub mod event_wait;
@@ -51,10 +50,9 @@ pub use controller::{
     AssignmentView, ConditionView, Controller, ObservationView, Phase, StartAssignment, Verdict,
 };
 pub use domain::{
-    Capability, CatalogEpochId, FrameId, IdempotencyKey, PermissionRequestId, PolicyRevision,
-    PrincipalId, RunId, Secret, SessionId, UserTaskId,
+    Capability, FrameId, IdempotencyKey, PermissionRequestId, PolicyRevision, PrincipalId, RunId,
+    Secret, SessionId, UserTaskId,
 };
-pub use dsl::ModelRole;
 pub use engine::{
     AgentCommandDispatcher, AnswerQuestion, CancelRun, Engine, EngineConfig, EngineError,
     HarnessDispatcherError, HarnessExecutionError, HarnessExecutionResult, HarnessRecoveryReport,

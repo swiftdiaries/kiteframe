@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
 
 use serde::de::Error as _;
-use serde::ser::SerializeStruct;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::{CatalogEpochId, CatalogTool};
+use crate::CatalogEpochId;
+use crate::hash::canonical_sha256;
 
 /// Deployment ceilings for author-supplied definition budgets.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -69,26 +69,17 @@ pub enum ModelRole {
 }
 
 /// A descriptor binding captured from a principal-scoped catalog at publication time.
-#[derive(Clone, Debug)]
+///
+/// `descriptor` is the catalog's normalized descriptor JSON. Deserializing
+/// checks that it names `qualified_name` and hashes to `descriptor_digest`; it
+/// does not check what the descriptor says, which the runtime validates where
+/// it uses the tool.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct CompiledToolBinding {
     pub qualified_name: String,
     pub catalog_epoch_id: CatalogEpochId,
     pub descriptor_digest: String,
-    pub descriptor: CatalogTool,
-}
-
-impl Serialize for CompiledToolBinding {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let mut state = serializer.serialize_struct("CompiledToolBinding", 4)?;
-        state.serialize_field("qualified_name", &self.qualified_name)?;
-        state.serialize_field("catalog_epoch_id", &self.catalog_epoch_id)?;
-        state.serialize_field("descriptor_digest", &self.descriptor_digest)?;
-        state.serialize_field("descriptor", &self.descriptor.normalized_descriptor())?;
-        state.end()
-    }
+    pub descriptor: serde_json::Value,
 }
 
 impl<'de> Deserialize<'de> for CompiledToolBinding {
@@ -106,10 +97,13 @@ impl<'de> Deserialize<'de> for CompiledToolBinding {
         }
 
         let stored = StoredBinding::deserialize(deserializer)?;
-        let descriptor =
-            CatalogTool::from_normalized(&stored.descriptor).map_err(D::Error::custom)?;
-        if descriptor.qualified_name() != stored.qualified_name
-            || descriptor.descriptor_digest() != stored.descriptor_digest
+        let digest = canonical_sha256(&stored.descriptor).map_err(D::Error::custom)?;
+        if stored
+            .descriptor
+            .get("qualified_name")
+            .and_then(serde_json::Value::as_str)
+            != Some(stored.qualified_name.as_str())
+            || digest != stored.descriptor_digest
         {
             return Err(D::Error::custom(
                 "compiled tool binding does not match its descriptor",
@@ -119,7 +113,7 @@ impl<'de> Deserialize<'de> for CompiledToolBinding {
             qualified_name: stored.qualified_name,
             catalog_epoch_id: stored.catalog_epoch_id,
             descriptor_digest: stored.descriptor_digest,
-            descriptor,
+            descriptor: stored.descriptor,
         })
     }
 }

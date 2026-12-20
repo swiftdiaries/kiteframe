@@ -3,8 +3,8 @@ use std::collections::BTreeSet;
 use serde_json::json;
 use thiserror::Error;
 
-use crate::dsl::CompiledDefinition;
 use crate::{AgentExecutionView, canonical_json, canonical_sha256};
+use kiteframe_dsl::CompiledDefinition;
 
 use super::{
     KernelCommand, KernelCommandPayload, RuntimeCeilings, RuntimeDisposition, RuntimeEvent,

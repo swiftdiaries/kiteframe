@@ -1,8 +1,8 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use kiteframe::dsl::{CompiledDefinition, DefinitionKind, Limits, compile};
 use kiteframe::{CreateSession, IdempotencyKey, PostgresStore, PrincipalId, StartRun, StoreError};
+use kiteframe_dsl::{CompiledDefinition, DefinitionKind, Limits, compile};
 use serde_json::json;
 use sqlx::postgres::PgPoolOptions;
 use time::{Duration, OffsetDateTime};
