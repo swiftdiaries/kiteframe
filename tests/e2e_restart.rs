@@ -473,10 +473,10 @@ async fn stdio_harness_child_completes_a_real_model_workflow_and_replays_events(
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    assert_eq!(
-        completed.expect("model workflow completed")["state"],
-        "completed"
-    );
+    let completed = completed.expect("model workflow completed");
+    assert_eq!(completed["state"], "completed");
+    assert_eq!(completed["output"], "done");
+    assert_eq!(completed["failure"], serde_json::Value::Null);
     let replay = child
         .request(
             41,

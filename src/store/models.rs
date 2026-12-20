@@ -363,6 +363,11 @@ pub struct RunView {
     pub root_frame_id: FrameId,
     pub state: RunState,
     pub revision: u64,
+    /// The root frame's result, set only once the run has completed.
+    pub output: Option<Value>,
+    /// The stored failure, such as `{"code": "model_turn_limit_exceeded"}`,
+    /// set only once the run has failed.
+    pub failure: Option<Value>,
 }
 
 #[derive(Clone, Debug)]

@@ -509,7 +509,7 @@ impl PostgresStore {
             .ok_or(StoreError::CatalogScopeViolation)?;
         let definition_id = published_definition.id;
         if let Some(existing) = sqlx::query(
-            "SELECT id, definition_id, input_digest, state, revision FROM runs WHERE session_id = $1 AND start_idempotency_key = $2",
+            "SELECT id, definition_id, input_digest, state, revision, output, failure FROM runs WHERE session_id = $1 AND start_idempotency_key = $2",
         )
         .bind(*request.session_id.as_uuid())
         .bind(request.idempotency_key.as_str())
@@ -534,6 +534,8 @@ impl PostgresStore {
                 root_frame_id: crate::FrameId::new(root.get("id")),
                 state: run_state(&existing.get::<String, _>("state"))?,
                 revision: existing.get::<i64, _>("revision") as u64,
+                output: existing.get("output"),
+                failure: existing.get("failure"),
             });
         }
         let active_runs: i64 = sqlx::query_scalar(
@@ -633,6 +635,8 @@ impl PostgresStore {
             root_frame_id: crate::FrameId::new(frame_id),
             state: RunState::Runnable,
             revision: 0,
+            output: None,
+            failure: None,
         })
     }
 
@@ -653,7 +657,7 @@ impl PostgresStore {
         session_id: crate::SessionId,
         run_id: crate::RunId,
     ) -> Result<super::RunView, StoreError> {
-        let row = sqlx::query("SELECT r.id, r.session_id, r.state, r.revision, d.id AS definition_id, d.definition_kind, d.name AS definition_name, d.version AS definition_version, d.definition_hash FROM runs r JOIN workflow_definitions d ON d.id = r.definition_id WHERE r.id = $1 AND r.session_id = $2")
+        let row = sqlx::query("SELECT r.id, r.session_id, r.state, r.revision, r.output, r.failure, d.id AS definition_id, d.definition_kind, d.name AS definition_name, d.version AS definition_version, d.definition_hash FROM runs r JOIN workflow_definitions d ON d.id = r.definition_id WHERE r.id = $1 AND r.session_id = $2")
             .bind(*run_id.as_uuid()).bind(*session_id.as_uuid()).fetch_optional(&self.pool).await?
             .ok_or(StoreError::SessionNotFound)?;
         let root =
@@ -674,6 +678,8 @@ impl PostgresStore {
             },
             state: run_state(&row.get::<String, _>("state"))?,
             revision: row.get::<i64, _>("revision") as u64,
+            output: row.get("output"),
+            failure: row.get("failure"),
         })
     }
 

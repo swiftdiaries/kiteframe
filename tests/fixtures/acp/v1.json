@@ -41,6 +41,26 @@
     "version": 7,
     "definitionHash": "sha256:fixture"
   },
+  "completedRunResponse": {
+    "id": "019ff3d8-9d86-7de0-9070-0f0185d5f415",
+    "sessionId": "019ff3d8-9d86-7de0-9070-0f0185d5f413",
+    "workflowName": "support",
+    "version": 7,
+    "state": "completed",
+    "revision": 3,
+    "output": "The refund was issued.",
+    "failure": null
+  },
+  "failedRunResponse": {
+    "id": "019ff3d8-9d86-7de0-9070-0f0185d5f417",
+    "sessionId": "019ff3d8-9d86-7de0-9070-0f0185d5f413",
+    "workflowName": "support",
+    "version": 7,
+    "state": "failed",
+    "revision": 1,
+    "output": null,
+    "failure": { "code": "model_turn_limit_exceeded" }
+  },
   "permission": {
     "jsonrpc": "2.0",
     "id": 4,
