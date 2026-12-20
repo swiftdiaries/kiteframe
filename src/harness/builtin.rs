@@ -5,10 +5,10 @@ use std::time::Duration;
 use serde_json::{Map, Value, json};
 use thiserror::Error;
 
-use crate::dsl::{CompiledTask, CompiledType};
+use crate::dsl::CompiledType;
 use crate::{
     ClosedSchema, HarnessStructuralLimits, HarnessTool, PrimitiveValue, RuntimeHistoryItem,
-    RuntimeHistoryKind, StoreError,
+    RuntimeHistoryKind,
 };
 use kiteframe_ai::{ModelClient, ModelRequest};
 
@@ -347,8 +347,8 @@ fn completion_contract(
     Ok((outcome_schema, outcome_fields))
 }
 
-fn completion_tool_from_schema(result_schema: &ClosedSchema) -> Value {
-    let (outcome, fields) = match completion_contract(result_schema) {
+pub(crate) fn completion_tool_from_schema(result_schema: &ClosedSchema) -> Value {
+    let (outcome, fields, description) = match completion_contract(result_schema) {
         Ok((outcome, outcomes)) => {
             let field_properties = outcomes
                 .values()
@@ -364,6 +364,21 @@ fn completion_tool_from_schema(result_schema: &ClosedSchema) -> Value {
             } else {
                 Vec::new()
             };
+            // With several outcomes the schema cannot say which fields belong
+            // to which outcome, so the description names them.
+            let outcome_signatures = outcomes
+                .iter()
+                .map(|(name, schema)| {
+                    let fields = match schema {
+                        ClosedSchema::Object { properties, .. } => {
+                            properties.keys().cloned().collect::<Vec<_>>().join(", ")
+                        }
+                        _ => String::new(),
+                    };
+                    format!("{name}({fields})")
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
             (
                 model_schema_json(outcome),
                 json!({
@@ -372,6 +387,9 @@ fn completion_tool_from_schema(result_schema: &ClosedSchema) -> Value {
                     "properties": field_properties,
                     "required": required,
                 }),
+                format!(
+                    "Complete the current task with one declared outcome. Send only the chosen outcome's fields: {outcome_signatures}."
+                ),
             )
         }
         Err(_) => (
@@ -382,12 +400,13 @@ fn completion_tool_from_schema(result_schema: &ClosedSchema) -> Value {
                 "properties": {},
                 "required": [],
             }),
+            "Complete the current task with one declared outcome.".to_owned(),
         ),
     };
     json!({
         "type": "function",
         "name": "complete_task",
-        "description": "Complete the current task with one declared outcome.",
+        "description": description,
         "parameters": {
             "type": "object",
             "additionalProperties": false,
@@ -463,38 +482,8 @@ fn harness_tool_json(tool: &HarnessTool) -> Value {
     })
 }
 
-pub(crate) fn completion_tool(task: &CompiledTask) -> Value {
-    json!({"type":"function", "name":"complete_task", "description":"Complete the current task with one declared outcome.", "parameters":{"type":"object", "additionalProperties":false, "properties":{"outcome":{"type":"string"}, "fields":{"type":"object"}}, "required":["outcome", "fields"]}, "outcomes": task.completion.outcomes})
-}
-
 pub(crate) fn parse_completion_item_legacy(item: &Value) -> Option<(String, Value)> {
     parse_completion_item(item)
-}
-
-pub(crate) fn validate_completion(
-    task: &CompiledTask,
-    outcome: &str,
-    fields: &Value,
-) -> Result<(), StoreError> {
-    let expected = task.completion.outcomes.get(outcome).ok_or_else(|| {
-        StoreError::InvalidData("model selected an undeclared outcome".to_owned())
-    })?;
-    let actual = fields.as_object().ok_or_else(|| {
-        StoreError::InvalidData("model completion fields must be an object".to_owned())
-    })?;
-    if actual.len() != expected.len() || expected.keys().any(|field| !actual.contains_key(field)) {
-        return Err(StoreError::InvalidData(
-            "model completion fields do not match the selected outcome".to_owned(),
-        ));
-    }
-    for (name, ty) in expected {
-        if !matches_type(&actual[name], ty) {
-            return Err(StoreError::InvalidData(format!(
-                "model completion field has the wrong type: {name}"
-            )));
-        }
-    }
-    Ok(())
 }
 
 pub(crate) fn matches_type(value: &Value, ty: &CompiledType) -> bool {

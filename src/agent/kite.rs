@@ -1389,7 +1389,7 @@ fn closed_object_schema(
     ))
 }
 
-fn completion_result_schema(
+pub(crate) fn completion_result_schema(
     completion: &CompletionContract,
     definition: &CompiledDefinition,
 ) -> Result<ClosedSchema, AgentRuntimeError> {
