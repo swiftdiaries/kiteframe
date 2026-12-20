@@ -2,7 +2,9 @@
 //!
 //! Requests and responses already use Kiteframe's transcript format, so this
 //! module forwards items unchanged and only checks the ones Kiteframe acts on.
-//! The exception is tool names: OpenAI accepts only names matching
+//! One exception is an input item without `type`, such as frame bindings,
+//! which goes out as a user message holding the item's JSON. The other is
+//! tool names: OpenAI accepts only names matching
 //! `^[a-zA-Z0-9_-]{1,64}$`, so function tools and calls go out under provider
 //! names and calls in the reply come back under the Kiteframe name.
 
@@ -64,6 +66,20 @@ impl ResponsesClient {
             rename(tool, "function", &mut names)?;
         }
         for item in &mut request.input {
+            // An item without `type` is Kiteframe structured context, such as
+            // frame bindings. Responses rejects it as an invalid item, so it
+            // goes out as user text holding its JSON, as Anthropic Messages
+            // sends it.
+            if item
+                .as_object()
+                .is_some_and(|object| !object.contains_key("type"))
+            {
+                *item = json!({
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": item.to_string()}],
+                });
+            }
             rename(item, "function_call", &mut names)?;
         }
         let body = json!({

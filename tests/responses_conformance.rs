@@ -39,6 +39,7 @@ async fn client_replays_full_ordered_history_and_preserves_unknown_output_items(
         .respond(ModelRequest {
             instructions: "Complete the task.".to_owned(),
             input: vec![
+                json!({"bindings": {"repo": "kiteframe"}}),
                 json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "first"}]}),
                 json!({"type": "function_call", "call_id": "call_1", "name": "docs/search", "arguments": "{\"query\":\"rust\"}"}),
                 json!({"type": "function_call_output", "call_id": "call_1", "output": "result"}),
@@ -57,6 +58,8 @@ async fn client_replays_full_ordered_history_and_preserves_unknown_output_items(
             "model": "test-model",
             "instructions": "Complete the task.",
             "input": [
+                // Responses rejects an untyped item, so bindings go out as user text.
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "{\"bindings\":{\"repo\":\"kiteframe\"}}"}]},
                 {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "first"}]},
                 {"type": "function_call", "call_id": "call_1", "name": "docs_search", "arguments": "{\"query\":\"rust\"}"},
                 {"type": "function_call_output", "call_id": "call_1", "output": "result"}
@@ -352,8 +355,10 @@ async fn live_openrouter_completes_a_tool_round_trip() {
         "description": "Returns the secret code for a name.",
         "parameters": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"], "additionalProperties": false},
     })];
+    // The engine sends frame bindings as an untyped first item.
     let mut input = vec![
-        json!({"type": "message", "role": "user", "content": "Look up the code for the name kite with lookup_code, then reply with only the code."}),
+        json!({"bindings": {"name": "kite"}}),
+        json!({"type": "message", "role": "user", "content": "Look up the code for the bound name with lookup_code, then reply with only the code."}),
     ];
 
     let first = client
