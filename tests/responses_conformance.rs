@@ -15,7 +15,8 @@ async fn client_replays_full_ordered_history_and_preserves_unknown_output_items(
     let server = ModelServer::start(json!({
         "output": [
             {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ready"}]},
-            unknown
+            unknown,
+            {"type": "function_call", "call_id": "call_2", "name": "docs_search", "arguments": "{}"}
         ]
     }))
     .await;
@@ -51,15 +52,19 @@ async fn client_replays_full_ordered_history_and_preserves_unknown_output_items(
             "instructions": "Complete the task.",
             "input": [
                 {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "first"}]},
-                {"type": "function_call", "call_id": "call_1", "name": "docs/search", "arguments": "{\"query\":\"rust\"}"},
+                {"type": "function_call", "call_id": "call_1", "name": "docs_search", "arguments": "{\"query\":\"rust\"}"},
                 {"type": "function_call_output", "call_id": "call_1", "output": "result"}
             ],
-            "tools": [{"type": "function", "name": "docs/search", "strict": true, "parameters": {"type": "object", "additionalProperties": false}}],
+            "tools": [{"type": "function", "name": "docs_search", "strict": true, "parameters": {"type": "object", "additionalProperties": false}}],
             "tool_choice": "auto",
             "store": false
         })
     );
     assert_eq!(response.items[1], unknown);
+    assert_eq!(
+        response.items[2],
+        json!({"type": "function_call", "call_id": "call_2", "name": "docs/search", "arguments": "{}"})
+    );
     assert_eq!(
         ModelResponse::item_kind(&response.items[0]),
         ModelResponseItemKind::Message
@@ -68,6 +73,40 @@ async fn client_replays_full_ordered_history_and_preserves_unknown_output_items(
         ModelResponse::item_kind(&response.items[1]),
         ModelResponseItemKind::Unknown
     );
+}
+
+#[tokio::test]
+async fn client_truncates_long_tool_names_and_rejects_collisions() {
+    let tool =
+        |name: &str| json!({"type": "function", "name": name, "parameters": {"type": "object"}});
+    let long = format!("server/{}", "t".repeat(70));
+    let server = ModelServer::start(
+        json!({"output": [{"type": "message", "role": "assistant", "content": []}]}),
+    )
+    .await;
+    client(&server)
+        .respond(ModelRequest {
+            instructions: "test".to_owned(),
+            input: Vec::new(),
+            tools: vec![tool(&long)],
+        })
+        .await
+        .expect("model response");
+    assert_eq!(
+        server.one_request().await.body["tools"][0]["name"],
+        json!(format!("server_{}", "t".repeat(57)))
+    );
+
+    let server = ModelServer::start(json!({"output": []})).await;
+    let error = client(&server)
+        .respond(ModelRequest {
+            instructions: "test".to_owned(),
+            input: Vec::new(),
+            tools: vec![tool("docs/search"), tool("docs_search")],
+        })
+        .await
+        .expect_err("colliding tool names");
+    assert_eq!(error.kind(), ModelErrorKind::Protocol);
 }
 
 #[test]

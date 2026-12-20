@@ -18,7 +18,7 @@
 //! Messages accepts only tool names matching `^[a-zA-Z0-9_-]{1,128}$`, while
 //! Kiteframe qualifies MCP tools as `{alias}/{tool}`. Each request therefore
 //! sends a provider name for every tool and call, and translates tool calls in
-//! the reply back to the Kiteframe name; see `ToolNames`.
+//! the reply back to the Kiteframe name.
 
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -31,6 +31,7 @@ use serde_json::{Map, Value, json};
 use crate::{
     ApiKey, ModelClient, ModelError, ModelRequest, ModelResponse,
     connection::{Connection, send_json},
+    tool_names::ToolNames,
 };
 
 /// The Messages API version this module speaks.
@@ -87,7 +88,7 @@ impl AnthropicMessagesClient {
     }
 
     fn request_body(&self, request: &ModelRequest) -> Result<(Value, ToolNames), ModelError> {
-        let mut names = ToolNames::default();
+        let mut names = ToolNames::new("Anthropic Messages", MAX_TOOL_NAME_CHARS);
         let mut body = Map::new();
         body.insert("model".to_owned(), json!(self.connection.model));
         body.insert("max_tokens".to_owned(), json!(self.max_tokens));
@@ -187,55 +188,6 @@ impl ModelClient for AnthropicMessagesClient {
 
 /// The longest tool name Messages accepts.
 const MAX_TOOL_NAME_CHARS: usize = 128;
-
-/// Provider names for the Kiteframe tool names of one request.
-///
-/// A provider name replaces every character outside `[a-zA-Z0-9_-]` with `_`
-/// and keeps the first 128 characters, so `docs/search` becomes `docs_search`.
-/// Two Kiteframe names that map to one provider name fail the request instead
-/// of letting the reply call the wrong tool.
-#[derive(Default)]
-struct ToolNames {
-    to_provider: BTreeMap<String, String>,
-    to_kiteframe: BTreeMap<String, String>,
-}
-
-impl ToolNames {
-    fn provider(&mut self, kiteframe: &str) -> Result<String, ModelError> {
-        if let Some(provider) = self.to_provider.get(kiteframe) {
-            return Ok(provider.clone());
-        }
-        let provider = kiteframe
-            .chars()
-            .map(|character| {
-                if character.is_ascii_alphanumeric() || matches!(character, '_' | '-') {
-                    character
-                } else {
-                    '_'
-                }
-            })
-            .take(MAX_TOOL_NAME_CHARS)
-            .collect::<String>();
-        if let Some(other) = self.to_kiteframe.get(&provider) {
-            return Err(ModelError::Protocol(format!(
-                "tools {other} and {kiteframe} both map to the Anthropic Messages tool name {provider}"
-            )));
-        }
-        self.to_kiteframe
-            .insert(provider.clone(), kiteframe.to_owned());
-        self.to_provider
-            .insert(kiteframe.to_owned(), provider.clone());
-        Ok(provider)
-    }
-
-    /// The Kiteframe name for a name in the reply. A name the request never
-    /// sent is returned as is, so the caller rejects it as an unknown tool.
-    fn kiteframe<'a>(&'a self, provider: &'a str) -> &'a str {
-        self.to_kiteframe
-            .get(provider)
-            .map_or(provider, String::as_str)
-    }
-}
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Role {
