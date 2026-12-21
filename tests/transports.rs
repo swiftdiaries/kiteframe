@@ -9,7 +9,8 @@ use std::{
 };
 
 use agent_client_protocol::{
-    Channel, Client, ConnectTo, RawJsonRpcMessage, TransportFrame, schema::v1::RequestId,
+    Channel, Client, ConnectTo, RawJsonRpcMessage, TransportBatch, TransportFrame,
+    schema::v1::RequestId,
 };
 use agent_client_protocol_http::HttpClient;
 use async_trait::async_trait;
@@ -125,6 +126,23 @@ trait RpcPeer {
     async fn next_message(&mut self) -> Value;
     async fn respond(&mut self, id: Value, result: Value);
     async fn close(&mut self);
+
+    /// Sends a response, then a request behind it on the same ordered input,
+    /// and returns the request's reply. The server reads its input in order,
+    /// so the reply proves it has consumed the response.
+    async fn respond_then_request(
+        &mut self,
+        id: Value,
+        result: Value,
+        method: &str,
+        params: Value,
+    ) -> Value
+    where
+        Self: Send,
+    {
+        self.respond(id, result).await;
+        self.request(method, params).await
+    }
 }
 
 struct StdioPeer {
@@ -408,6 +426,36 @@ impl RpcPeer for HttpPeer {
             .expect("send HTTP response");
     }
 
+    // Separate POSTs for a response and a request can reach the server in
+    // either order, so send both in one batch, which the server reads in order.
+    async fn respond_then_request(
+        &mut self,
+        id: Value,
+        result: Value,
+        method: &str,
+        params: Value,
+    ) -> Value {
+        let request_id = self.next_id;
+        self.next_id += 1;
+        let response_id = serde_json::from_value(id).expect("JSON-RPC request id");
+        let batch = TransportBatch::from_messages([
+            RawJsonRpcMessage::response(response_id, Ok(result)),
+            RawJsonRpcMessage::request(method.to_owned(), params, RequestId::Number(request_id))
+                .expect("JSON-RPC request"),
+        ])
+        .expect("non-empty batch");
+        self.channel
+            .tx
+            .unbounded_send(TransportFrame::Batch(batch))
+            .expect("send HTTP batch");
+        let reply = self.receive().await;
+        let [response] = reply.as_array().expect("HTTP batch reply").as_slice() else {
+            panic!("HTTP batch must reply to exactly its one request: {reply}");
+        };
+        assert_eq!(response["id"], request_id);
+        response.clone()
+    }
+
     async fn close(&mut self) {
         self.channel.tx.close_channel();
         self.driver
@@ -682,12 +730,15 @@ async fn exercise_permission<P: RpcPeer + Send>(
             .any(|option| option["optionId"] == "deny-once")
     );
 
-    peer.respond(
-        json!(format!("unknown-{}", Uuid::now_v7())),
-        json!({"outcome": {"outcome": "selected", "optionId": "deny-once"}}),
-    )
-    .await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    success(
+        peer.respond_then_request(
+            json!(format!("unknown-{}", Uuid::now_v7())),
+            json!({"outcome": {"outcome": "selected", "optionId": "deny-once"}}),
+            "_kiteframe/run/get",
+            json!({"runId": run_id.as_uuid()}),
+        )
+        .await,
+    );
     assert!(
         !store
             .pending_permission(session_id.clone(), run_id.clone(), request_id.clone())
@@ -702,45 +753,51 @@ async fn exercise_permission<P: RpcPeer + Send>(
     )
     .await;
 
-    tokio::time::timeout(Duration::from_secs(2), async {
+    // The permission resolves in one transaction and the denied tool call
+    // fails in a later one, so wait for the durable denied outcome itself.
+    let denied = match tokio::time::timeout(Duration::from_secs(2), async {
         loop {
-            if store
-                .pending_permission(session_id.clone(), run_id.clone(), request_id.clone())
-                .await
-                .expect("read permission")
-                .resolved
-            {
-                break;
+            let state = permission_outcome(store, &run_id, &request_id).await;
+            if state["toolCallState"] == "failed" {
+                break state;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("permission response must resolve the durable request");
-
-    peer.respond(
-        permission["id"].clone(),
-        json!({"outcome": {"outcome": "selected", "optionId": "allow-once"}}),
-    )
-    .await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let row = sqlx::query(
-        "SELECT t.state, t.error, f.state AS frame_state \
-         FROM tool_calls t JOIN frames f ON f.id = t.frame_id \
-         WHERE f.run_id = $1",
-    )
-    .bind(*run_id.as_uuid())
-    .fetch_one(store.pool())
-    .await
-    .expect("denied tool call");
-    assert_eq!(row.get::<String, _>("state"), "failed");
-    assert_eq!(row.get::<String, _>("frame_state"), "runnable");
+    {
+        Ok(state) => state,
+        Err(_) => panic!(
+            "deny-once must durably fail the tool call; observed {}",
+            permission_outcome(store, &run_id, &request_id).await
+        ),
+    };
+    assert_eq!(denied["permissionState"], "resolved");
+    assert_eq!(denied["resolution"], json!({"choice": "deny_once"}));
+    assert_eq!(denied["frameState"], "runnable");
     assert_eq!(
-        row.get::<Option<Value>, _>("error"),
-        Some(json!({
+        denied["toolCallError"],
+        json!({
             "code": "permission_denied",
             "message": "Tool invocation denied by user"
-        }))
+        })
+    );
+
+    // The reply to the request queued behind the duplicate proves the server
+    // has consumed the duplicate, so any effect it had is visible now.
+    success(
+        peer.respond_then_request(
+            permission["id"].clone(),
+            json!({"outcome": {"outcome": "selected", "optionId": "allow-once"}}),
+            "_kiteframe/run/get",
+            json!({"runId": run_id.as_uuid()}),
+        )
+        .await,
+    );
+    assert_eq!(
+        permission_outcome(store, &run_id, &request_id).await,
+        denied,
+        "a duplicate allow-once response must not change the denied outcome"
     );
     assert_eq!(
         store
@@ -777,6 +834,41 @@ async fn exercise_permission<P: RpcPeer + Send>(
             .count(),
         1
     );
+}
+
+/// Durable rows a permission response can change: the request, its tool
+/// call and frame, and the run's event log.
+async fn permission_outcome(
+    store: &PostgresStore,
+    run_id: &RunId,
+    request_id: &PermissionRequestId,
+) -> Value {
+    let row = sqlx::query(
+        "SELECT p.state AS permission_state, p.resolution, p.resolution_idempotency_key, \
+                t.state AS tool_call_state, t.error, t.updated_at::text AS tool_call_updated_at, \
+                f.state AS frame_state, f.revision AS frame_revision, \
+                (SELECT COUNT(*) FROM events e WHERE e.run_id = p.run_id) AS event_count \
+         FROM permission_requests p \
+         JOIN frames f ON f.id = p.frame_id \
+         JOIN tool_calls t ON t.frame_id = p.frame_id AND t.provider_call_id = p.provider_call_id \
+         WHERE p.id = $1 AND p.run_id = $2",
+    )
+    .bind(*request_id.as_uuid())
+    .bind(*run_id.as_uuid())
+    .fetch_one(store.pool())
+    .await
+    .expect("permission outcome");
+    json!({
+        "permissionState": row.get::<String, _>("permission_state"),
+        "resolution": row.get::<Option<Value>, _>("resolution"),
+        "resolutionKey": row.get::<Option<String>, _>("resolution_idempotency_key"),
+        "toolCallState": row.get::<String, _>("tool_call_state"),
+        "toolCallError": row.get::<Option<Value>, _>("error"),
+        "toolCallUpdatedAt": row.get::<String, _>("tool_call_updated_at"),
+        "frameState": row.get::<String, _>("frame_state"),
+        "frameRevision": row.get::<i64, _>("frame_revision"),
+        "eventCount": row.get::<i64, _>("event_count"),
+    })
 }
 
 #[tokio::test]
@@ -1369,7 +1461,13 @@ async fn permission_replays_after_errors_cancellation_and_reconnect() {
         .await
         .expect("initial permission request");
     first.respond_error(first_request["id"].clone()).await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // A retry is offered only after the previous response has been handled,
+    // so check the durable request once the retry arrives.
+    let second_request = tokio::time::timeout(Duration::from_secs(2), first.next_message())
+        .await
+        .expect("permission retry after error response");
+    assert_ne!(second_request["id"], first_request["id"]);
     assert!(
         !store
             .pending_permission(session_id.clone(), run_id.clone(), request_id.clone())
@@ -1377,18 +1475,16 @@ async fn permission_replays_after_errors_cancellation_and_reconnect() {
             .expect("error response leaves permission pending")
             .resolved
     );
-
-    let second_request = tokio::time::timeout(Duration::from_secs(2), first.next_message())
-        .await
-        .expect("permission retry after error response");
-    assert_ne!(second_request["id"], first_request["id"]);
     first
         .respond(
             second_request["id"].clone(),
             json!({"outcome": {"outcome": "cancelled"}}),
         )
         .await;
-    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    let disconnected_request = tokio::time::timeout(Duration::from_secs(2), first.next_message())
+        .await
+        .expect("permission retry after cancelled outcome");
     assert!(
         !store
             .pending_permission(session_id.clone(), run_id.clone(), request_id.clone())
@@ -1396,10 +1492,6 @@ async fn permission_replays_after_errors_cancellation_and_reconnect() {
             .expect("cancelled outcome leaves permission pending")
             .resolved
     );
-
-    let disconnected_request = tokio::time::timeout(Duration::from_secs(2), first.next_message())
-        .await
-        .expect("permission retry after cancelled outcome");
     first.close().await;
 
     let mut resumed = StdioPeer::new(application, store.clone(), owner);
@@ -2821,7 +2913,7 @@ async fn remote_admission_is_bounded_and_database_gated() {
     );
 
     first.close().await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    wait_for_connection_capacity(&remote, 1).await;
     let mut retried = WebSocketPeer::connect(server.address, "bounded-secret").await;
     retried.close().await;
 
