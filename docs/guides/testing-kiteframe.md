@@ -83,18 +83,10 @@ Before considering a feature ready:
    and assert the durable winner and idempotent loser behavior.
 4. If it must survive a restart, use a fresh store against the persisted
    database and cover each relevant command state.
-5. Run the full Rust gate and every affected client gate from the repository
-   root:
-
-   ```console
-   set -a; source .env; set +a
-   export KITEFRAME_SOURCE_REVISION="$(git rev-parse HEAD)"
-   cargo fmt --all -- --check
-   cargo clippy --all-targets --all-features -- -D warnings
-   cargo test --all-features
-   cd clients/python && uv run ruff check . && uv run pyright && uv run pytest
-   cd ../typescript && bun run typecheck && bun test && bun run build
-   ```
+5. Run `tools/check full` from the repository root. It runs the full Rust
+   gate and both client gates, as CI does, each against its own isolated
+   PostgreSQL 16 database. While iterating, `tools/check` runs the fast
+   subset for the files the branch changed.
 
 Tests that start the harness binary fail without `KITEFRAME_SOURCE_REVISION`
 at build time. The README's [Local stdio](../../README.md#local-stdio) section

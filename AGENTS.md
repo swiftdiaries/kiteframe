@@ -19,3 +19,15 @@ This is a single-context repository with `CONTEXT.md` and system ADRs under
 
 Before writing or reviewing Rust, read `docs/agents/rust-style.md`. It covers
 the design rules for this refactor and a review checklist.
+
+### Verifying your work
+
+Run `tools/check` before reporting a change done. It runs fmt, clippy, unit
+tests, the `tests/*.rs` files your branch changed, and the checks for any
+client you touched, in about 10 seconds once the build is warm. Name the test
+targets that cover a `src/` change: `tools/check task_store recovery`.
+
+Run `tools/check full` when the change touches `src/store`, `migrations/`, or
+a client, and when `tools/check` says to. It runs everything CI's rust,
+python, and typescript jobs run, against isolated PostgreSQL 16 databases.
+Don't wait for CI to find out whether your change works.

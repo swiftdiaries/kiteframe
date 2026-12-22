@@ -1,0 +1,163 @@
+#!/usr/bin/env bash
+# One command to verify a change before reporting it done.
+#
+#   tools/check [test-target...]       quick: fmt, clippy on every target, unit
+#                                      tests, the tests/*.rs files this branch
+#                                      changed plus any named targets, and the
+#                                      checks for each client the branch touched
+#   tools/check full                   everything CI's rust, python, and
+#                                      typescript jobs run
+#
+# Test targets are file names under tests/ without .rs, such as task_store.
+# Database tests run against a fresh isolated PostgreSQL 16 database created
+# from DATABASE_URL (default: the orb's local `kiteframe` database) and
+# dropped on exit. Without PostgreSQL, quick still runs and those tests skip.
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+export PATH="$HOME/.cargo/bin:$PATH" # installed by .agents/setup
+
+level=quick
+if [ "${1:-}" = full ]; then
+  level=full
+  shift
+  [ $# -eq 0 ] || { echo "check: full runs every test; it takes no targets" >&2; exit 2; }
+fi
+targets=("$@")
+
+if [ -f .env ]; then set -a; . ./.env; set +a; fi
+# Tests that start the harness need a revision at build time. With
+# uncommitted changes this still names HEAD; never ship that binary.
+KITEFRAME_SOURCE_REVISION="${KITEFRAME_SOURCE_REVISION:-$(git rev-parse HEAD)}"
+export KITEFRAME_SOURCE_REVISION
+export DATABASE_URL="${DATABASE_URL:-postgres://postgres:postgres@127.0.0.1:5432/kiteframe}"
+# Install only the Python client's dependencies: installing the project itself
+# compiles a release harness, which only the release workflow needs.
+export UV_NO_SYNC=1
+
+run_id="$(date +%s)_$$"
+created=()
+step() { echo; echo "==> $1 ($(date +%T))"; }
+
+isolated_db() { # name -> sets ISOLATED_URL and ISOLATED_TOKEN, or returns 1
+  local name="kiteframe_check_${1}_${run_id}" out
+  out="$(mktemp)"
+  if ! python3 tests/ci/isolated_database.py create \
+    --database-url "$DATABASE_URL" --database-name "$name" --github-output "$out" >/dev/null; then
+    rm -f "$out"
+    return 1
+  fi
+  created+=("$name")
+  ISOLATED_URL="$(sed -n 's/^database_url=//p' "$out")"
+  ISOLATED_TOKEN="$(sed -n 's/^isolation_token=//p' "$out")"
+  rm -f "$out"
+}
+
+cleanup() {
+  for name in "${created[@]}"; do
+    python3 tests/ci/isolated_database.py drop --database-url "$DATABASE_URL" --database-name "$name" >/dev/null 2>&1 || true
+  done
+}
+trap cleanup EXIT
+
+python_client() { # live: also require the live harness test to pass
+  uv sync --project clients/python --no-install-project -q
+  local log
+  log="$(mktemp)"
+  uv run --project clients/python pytest -v -rs clients/python/tests | tee "$log"
+  if [ "$1" = live ] &&
+    ! grep -q 'test_local_client_initializes_a_real_harness_when_integration_inputs_are_configured PASSED' "$log"; then
+    echo "check: the Python live harness test did not run and pass" >&2
+    exit 1
+  fi
+  rm -f "$log"
+  (cd clients/python && uv run ruff check src tests scripts && uv run pyright)
+}
+
+typescript_client() { # live: also require the local integration test to pass
+  local log
+  log="$(mktemp)"
+  (cd clients/typescript && bun install --frozen-lockfile && bun test 2>&1) | tee "$log"
+  if [ "$1" = live ] && ! grep -q '(pass) local client initializes the real compiled harness' "$log"; then
+    echo "check: the TypeScript local integration test did not run and pass" >&2
+    exit 1
+  fi
+  rm -f "$log"
+  (cd clients/typescript && bun run typecheck && bun run build)
+}
+
+echo "check $level: $(git log -1 --format='%h %s')"
+
+step "cargo fmt"
+cargo fmt --all --check
+
+step "cargo clippy"
+cargo clippy --locked --all-targets --all-features -- -D warnings
+
+if [ "$level" = full ]; then
+  step "cargo test (all targets, serial like CI)"
+  # A persistent database keeps applied migrations across runs and fails
+  # strict migration checks, so the suite gets a brand-new one, as in CI.
+  isolated_db rust
+  DATABASE_URL="$ISOLATED_URL" cargo test --locked --all-targets --all-features -- --test-threads=1
+
+  step "cargo check without default features"
+  cargo check --locked --no-default-features --lib --bin kiteframe-harness
+
+  step "isolated database helper"
+  python3 tests/ci/test_isolated_database.py
+
+  step "Slice 4 cumulative release gate"
+  isolated_db slice4
+  DATABASE_URL="$ISOLATED_URL" KITEFRAME_ISOLATED_DATABASE_TOKEN="$ISOLATED_TOKEN" \
+    cargo test --all-features --test slice4_release_gate slice4_cumulative_release_gate -- --ignored --exact --test-threads=1
+
+  step "Python client against the compiled harness"
+  cargo build --locked --bin kiteframe-harness
+  export KITEFRAME_HARNESS_PATH="$PWD/target/debug/kiteframe-harness"
+  isolated_db python
+  KITEFRAME_INTEGRATION_DATABASE_URL="$ISOLATED_URL" python_client live
+
+  step "TypeScript client against the compiled harness"
+  isolated_db typescript
+  KITEFRAME_INTEGRATION_DATABASE_URL="$ISOLATED_URL" typescript_client live
+
+  echo
+  echo "check full: PASS $KITEFRAME_SOURCE_REVISION"
+  exit 0
+fi
+
+# Files this branch changed, committed or not, relative to origin/main.
+base="$(git merge-base HEAD origin/main 2>/dev/null || git rev-parse HEAD)"
+changed="$({ git diff --name-only "$base"; git ls-files --others --exclude-standard; } | sort -u)"
+for file in $(grep -E '^tests/[^/]+\.rs$' <<<"$changed" || true); do
+  [ -f "$file" ] && targets+=("$(basename "$file" .rs)")
+done
+mapfile -t targets < <(printf '%s\n' ${targets[@]+"${targets[@]}"} | sort -u | sed '/^$/d')
+
+step "cargo test: unit tests${targets[*]:+ and ${targets[*]}}"
+test_args=(--lib --bins)
+for target in ${targets[@]+"${targets[@]}"}; do test_args+=(--test "$target"); done
+if isolated_db quick; then
+  DATABASE_URL="$ISOLATED_URL" cargo test --locked --all-features "${test_args[@]}"
+else
+  echo "check: PostgreSQL is unreachable at DATABASE_URL; database tests will skip, which proves nothing about them" >&2
+  env -u DATABASE_URL cargo test --locked --all-features "${test_args[@]}"
+fi
+
+if grep -q '^clients/python/' <<<"$changed"; then
+  step "Python client"
+  python_client offline
+fi
+if grep -q '^clients/typescript/' <<<"$changed"; then
+  step "TypeScript client"
+  typescript_client offline
+fi
+
+echo
+echo "check quick: PASS ($KITEFRAME_SOURCE_REVISION plus uncommitted changes)"
+if grep -qE '^(src/store/|migrations/|clients/)' <<<"$changed" ||
+  { grep -q '^src/' <<<"$changed" && [ ${#targets[@]} -eq 0 ]; }; then
+  echo "check: this change touches the store, migrations, or clients, or changes src/ without running"
+  echo "       an integration test (name one: tools/check <target>);"
+  echo "       run tools/check full before reporting it done"
+fi
