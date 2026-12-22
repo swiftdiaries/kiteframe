@@ -571,6 +571,8 @@ fn encode_application_result_with_kind(
             "version": run.definition.version,
             "state": run_state_name(run.state),
             "revision": run.revision,
+            "output": run.output,
+            "failure": run.failure,
         }),
         ApplicationResult::Events(events) => json!({
             "events": events.into_iter().map(|event| json!({

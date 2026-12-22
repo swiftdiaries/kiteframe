@@ -423,6 +423,13 @@ async fn start_run_snapshots_definition_and_replays_only_identical_requests() {
         agent_goal_fingerprint(&store, &accepted_agent.id).await,
         agent_before
     );
+    let completed = store
+        .get_run(session.id.clone(), started.id.clone())
+        .await
+        .expect("completed run");
+    assert_eq!(completed.state, kiteframe::RunState::Completed);
+    assert_eq!(completed.output, Some(json!("done")));
+    assert_eq!(completed.failure, None);
     let cancellable = store
         .start_run(StartRun {
             session_id: session.id.clone(),
@@ -523,6 +530,34 @@ async fn start_run_snapshots_definition_and_replays_only_identical_requests() {
             .collect::<Vec<_>>()
             .windows(2)
             .any(|kinds| kinds == ["model.late_result", "tool.late_result"])
+    );
+    let failing = store
+        .start_run(StartRun {
+            session_id: session.id.clone(),
+            workflow_name: definition.name.clone(),
+            version: Some(definition.version),
+            input: json!({"query": "fail"}),
+            idempotency_key: IdempotencyKey::new(format!("fail-{}", Uuid::now_v7())).unwrap(),
+        })
+        .await
+        .expect("start failing run");
+    store
+        .fail_frame_with_code(
+            failing.root_frame_id.clone(),
+            0,
+            "model_turn_limit_exceeded",
+        )
+        .await
+        .expect("fail root frame");
+    let failed = store
+        .get_run(session.id.clone(), failing.id.clone())
+        .await
+        .expect("failed run");
+    assert_eq!(failed.state, kiteframe::RunState::Failed);
+    assert_eq!(failed.output, None);
+    assert_eq!(
+        failed.failure,
+        Some(json!({"code": "model_turn_limit_exceeded"}))
     );
     let recoverable = store
         .start_run(StartRun {

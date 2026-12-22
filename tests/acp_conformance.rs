@@ -20,6 +20,8 @@ struct V1Fixture {
     session_new_response: Value,
     session_load_response: Value,
     published_response: Value,
+    completed_run_response: Value,
+    failed_run_response: Value,
     permission: Value,
     permission_response: Value,
     extensions: Vec<ExtensionFixture>,
@@ -733,6 +735,48 @@ fn v1_standard_responses_use_sdk_dtos_and_permission_reaches_core() {
             ))
             .unwrap(),
         fixture.published_response
+    );
+    let run = |id: &str, state, revision, output, failure| kiteframe::RunView {
+        id: RunId::new(Uuid::parse_str(id).unwrap()),
+        session_id: SessionId::new(
+            Uuid::parse_str("019ff3d8-9d86-7de0-9070-0f0185d5f413").unwrap(),
+        ),
+        definition: kiteframe::PublishedDefinition {
+            id: Uuid::parse_str("019ff3d8-9d86-7de0-9070-0f0185d5f416").unwrap(),
+            kind: kiteframe::dsl::DefinitionKind::Workflow,
+            name: "support".to_owned(),
+            version: 7,
+            definition_hash: "sha256:fixture".to_owned(),
+        },
+        root_frame_id: kiteframe::FrameId::new(Uuid::now_v7()),
+        state,
+        revision,
+        output,
+        failure,
+    };
+    assert_eq!(
+        adapter
+            .encode_result(ApplicationResult::Run(run(
+                "019ff3d8-9d86-7de0-9070-0f0185d5f415",
+                kiteframe::RunState::Completed,
+                3,
+                Some(json!("The refund was issued.")),
+                None,
+            )))
+            .unwrap(),
+        fixture.completed_run_response
+    );
+    assert_eq!(
+        adapter
+            .encode_result(ApplicationResult::Run(run(
+                "019ff3d8-9d86-7de0-9070-0f0185d5f417",
+                kiteframe::RunState::Failed,
+                1,
+                None,
+                Some(json!({"code": "model_turn_limit_exceeded"})),
+            )))
+            .unwrap(),
+        fixture.failed_run_response
     );
     assert!(matches!(
         adapter.encode_result(ApplicationResult::Session(fixture_application_session(
