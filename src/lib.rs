@@ -93,15 +93,15 @@ pub use ingress::{
     ResolvedContextArtifact, TaskStart,
 };
 pub use mcp::{
-    AuthenticatedMcpPeer, CatalogRefresh, McpError, McpLimits, McpManager, McpServerConfig,
-    RemoteTool, RmcpPeer, closed_schema,
+    AuthenticatedMcpPeer, CatalogRefresh, McpCatalogStore, McpError, McpLimits, McpManager,
+    McpServerConfig, RemoteTool, RmcpPeer, closed_schema,
 };
 #[cfg(feature = "test-support")]
 pub use policy::TypedAuthorizer;
 pub use policy::{
     CedarAuthorizer, OneOfPrimitive, PersistedAuthorizer, PolicyDecision, PolicyEffect,
-    PolicyError, PolicyEvaluation, PolicyGeneration, PolicyRequest, PolicyRule, PolicyTarget,
-    Primitive, SessionAuthorizer, SessionPolicy,
+    PolicyError, PolicyEvaluation, PolicyGeneration, PolicyRequest, PolicyRule, PolicyStore,
+    PolicyTarget, Primitive, SessionAuthorizer, SessionPolicy,
 };
 #[cfg(feature = "acp-v2")]
 pub use protocol::V2Adapter;

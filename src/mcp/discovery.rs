@@ -301,11 +301,33 @@ pub enum McpError {
     SessionNotAttached,
 }
 
+/// Where `McpManager` records each catalog epoch it builds. A failed append
+/// fails the attach or refresh before the manager serves the new catalog.
+#[async_trait]
+pub trait McpCatalogStore: Send + Sync {
+    async fn append_mcp_catalog_epoch(
+        &self,
+        epoch: &ToolCatalogSnapshot,
+    ) -> Result<(), crate::StoreError>;
+}
+
+/// `Self::` names the inherent store method, which takes precedence over
+/// this impl's, so the call does not recurse.
+#[async_trait]
+impl McpCatalogStore for PostgresStore {
+    async fn append_mcp_catalog_epoch(
+        &self,
+        epoch: &ToolCatalogSnapshot,
+    ) -> Result<(), crate::StoreError> {
+        Self::append_mcp_catalog_epoch(self, epoch).await
+    }
+}
+
 type SessionConnections = BTreeMap<SessionId, BTreeMap<String, Arc<dyn AuthenticatedMcpPeer>>>;
 
 pub struct McpManager {
     limits: McpLimits,
-    store: Option<Arc<PostgresStore>>,
+    store: Option<Arc<dyn McpCatalogStore>>,
     connections: RwLock<SessionConnections>,
     catalogs: RwLock<BTreeMap<SessionId, ToolCatalogSnapshot>>,
 }
@@ -321,7 +343,7 @@ impl McpManager {
         }
     }
     #[must_use]
-    pub fn with_store(limits: McpLimits, store: Arc<PostgresStore>) -> Self {
+    pub fn with_store(limits: McpLimits, store: Arc<dyn McpCatalogStore>) -> Self {
         Self {
             limits,
             store: Some(store),
@@ -627,5 +649,116 @@ impl TrustedTool for McpTrustedTool {
     }
     async fn status(&self, _key: &IdempotencyKey) -> Result<ToolStatus, ToolError> {
         Err(ToolError::InvocationFailed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Mutex;
+
+    use super::*;
+
+    /// Records each appended epoch, or refuses every append once `fail` is set.
+    #[derive(Default)]
+    struct FakeCatalogStore {
+        appended: Mutex<Vec<ToolCatalogSnapshot>>,
+        fail: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl McpCatalogStore for FakeCatalogStore {
+        async fn append_mcp_catalog_epoch(
+            &self,
+            epoch: &ToolCatalogSnapshot,
+        ) -> Result<(), crate::StoreError> {
+            if self.fail.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(crate::StoreError::SessionNotFound);
+            }
+            self.appended.lock().unwrap().push(epoch.clone());
+            Ok(())
+        }
+    }
+
+    /// Lists whatever tool names it currently holds, in one page.
+    struct FakePeer(Mutex<Vec<&'static str>>);
+
+    #[async_trait]
+    impl AuthenticatedMcpPeer for FakePeer {
+        async fn list_tools(
+            &self,
+            _cursor: Option<String>,
+        ) -> Result<(Vec<RemoteTool>, Option<String>), McpError> {
+            let tools = self
+                .0
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|name| RemoteTool {
+                    name: (*name).to_owned(),
+                    description: "test".to_owned(),
+                    input: ClosedSchema::object("input", BTreeMap::new()),
+                    output: ClosedSchema::object("output", BTreeMap::new()),
+                    metadata: serde_json::json!({ "name": name }),
+                })
+                .collect();
+            Ok((tools, None))
+        }
+        async fn call_tool(&self, _name: &str, _arguments: Value) -> Result<Value, McpError> {
+            Err(McpError::Protocol("not called".to_owned()))
+        }
+    }
+
+    fn names(catalog: &ToolCatalogSnapshot) -> Vec<String> {
+        catalog.tools().keys().cloned().collect()
+    }
+
+    #[tokio::test]
+    async fn manager_serves_only_catalog_epochs_the_store_accepted() {
+        let store = Arc::new(FakeCatalogStore::default());
+        let manager = McpManager::with_store(McpLimits::default(), store.clone());
+        let session = SessionId::new(uuid::Uuid::now_v7());
+        let peer = Arc::new(FakePeer(Mutex::new(vec!["search"])));
+
+        let attached = manager
+            .attach_peer(
+                session.clone(),
+                PrincipalId::new("alice").unwrap(),
+                "docs".to_owned(),
+                peer.clone(),
+            )
+            .await
+            .unwrap();
+        *peer.0.lock().unwrap() = vec!["search", "fetch"];
+        let refreshed = manager.refresh(session.clone(), "docs").await.unwrap();
+        assert_eq!(
+            store
+                .appended
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|epoch| epoch.epoch_id().clone())
+                .collect::<Vec<_>>(),
+            vec![
+                attached.epoch_id().clone(),
+                refreshed.epoch.epoch_id().clone()
+            ],
+            "each served epoch must be durable first"
+        );
+
+        store.fail.store(true, std::sync::atomic::Ordering::SeqCst);
+        *peer.0.lock().unwrap() = vec!["delete"];
+        assert!(matches!(
+            manager.refresh(session.clone(), "docs").await,
+            Err(McpError::Store(crate::StoreError::SessionNotFound))
+        ));
+        store.fail.store(false, std::sync::atomic::Ordering::SeqCst);
+        *peer.0.lock().unwrap() = vec!["search", "fetch"];
+        let after = manager.refresh(session, "docs").await.unwrap();
+        assert_eq!(
+            (after.added, after.removed),
+            (vec![], vec![]),
+            "an epoch the store refused replaced the served catalog"
+        );
+        assert_eq!(names(&after.epoch), ["docs/fetch", "docs/search"]);
     }
 }
