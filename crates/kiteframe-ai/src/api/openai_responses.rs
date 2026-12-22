@@ -3,10 +3,11 @@
 //! Requests and responses already use Kiteframe's transcript format, so this
 //! module forwards items unchanged and only checks the ones Kiteframe acts on.
 //! One exception is an input item without `type`, such as frame bindings,
-//! which goes out as a user message holding the item's JSON. The other is
-//! tool names: OpenAI accepts only names matching
-//! `^[a-zA-Z0-9_-]{1,64}$`, so function tools and calls go out under provider
-//! names and calls in the reply come back under the Kiteframe name.
+//! which goes out as a user message holding the item's JSON. Another is a
+//! `function_call_output` whose `output` is not a string, which goes out as
+//! the output's JSON text. The last is tool names: OpenAI accepts only names
+//! matching `^[a-zA-Z0-9_-]{1,64}$`, so function tools and calls go out under
+//! provider names and calls in the reply come back under the Kiteframe name.
 
 use std::{collections::BTreeSet, time::Duration};
 
@@ -15,7 +16,7 @@ use serde_json::{Value, json};
 
 use crate::{
     ApiKey, ModelClient, ModelError, ModelRequest, ModelResponse, connection::Connection,
-    tool_names::ToolNames,
+    tool_names::ToolNames, tool_output::tool_output_text,
 };
 
 /// The longest function name OpenAI accepts.
@@ -81,6 +82,7 @@ impl ResponsesClient {
                 });
             }
             rename(item, "function_call", &mut names)?;
+            stringify_output(item);
         }
         let body = json!({
             "model": self.connection.model,
@@ -173,6 +175,21 @@ fn rename(value: &mut Value, kind: &str, names: &mut ToolNames) -> Result<(), Mo
         *name = names.provider(name)?;
     }
     Ok(())
+}
+
+/// Replaces a non-string `output` of a `function_call_output` with its JSON
+/// text, because Responses accepts only a string there and Kiteframe stores a
+/// tool's result or error as any JSON value. A missing output is forwarded
+/// unchanged for the provider to reject.
+fn stringify_output(item: &mut Value) {
+    if item.get("type").and_then(Value::as_str) != Some("function_call_output") {
+        return;
+    }
+    if let Some(output) = item.get_mut("output")
+        && !output.is_string()
+    {
+        *output = Value::String(tool_output_text(output));
+    }
 }
 
 fn validate_known_item(item: &Value, call_ids: &mut BTreeSet<String>) -> Result<(), ModelError> {

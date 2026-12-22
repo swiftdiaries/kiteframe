@@ -130,6 +130,43 @@ async fn client_truncates_long_tool_names_and_rejects_collisions() {
     }
 }
 
+#[tokio::test]
+async fn client_sends_tool_outputs_as_strings() {
+    let server = ModelServer::start(json!({
+        "status": "completed",
+        "output": [{"type": "message", "role": "assistant", "content": []}]
+    }))
+    .await;
+    let call = |call_id: &str| json!({"type": "function_call", "call_id": call_id, "name": "lookup", "arguments": "{}"});
+    let output = |call_id: &str, output: Value| json!({"type": "function_call_output", "call_id": call_id, "output": output});
+    client(&server)
+        .respond(ModelRequest {
+            instructions: "test".to_owned(),
+            input: vec![
+                call("call_1"),
+                call("call_2"),
+                call("call_3"),
+                output("call_1", json!({"code": "not_found", "detail": ["a", 1]})),
+                output("call_2", json!("{\"already\":\"text\"}")),
+                output("call_3", json!(42)),
+            ],
+            tools: Vec::new(),
+        })
+        .await
+        .expect("model response");
+
+    // Responses accepts only a string output, so a stored JSON result goes
+    // out as its JSON text, as Anthropic Messages sends it, and a string is
+    // not encoded a second time.
+    let body = server.one_request().await.body;
+    assert_eq!(
+        body["input"][3]["output"],
+        json!("{\"code\":\"not_found\",\"detail\":[\"a\",1]}")
+    );
+    assert_eq!(body["input"][4]["output"], json!("{\"already\":\"text\"}"));
+    assert_eq!(body["input"][5]["output"], json!("42"));
+}
+
 #[test]
 fn client_rejects_unsafe_or_unbounded_configuration() {
     for base_url in [
