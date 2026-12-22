@@ -10,8 +10,9 @@ use serde::de::{Error as _, MapAccess, Visitor};
 
 use crate::{
     PrincipalId, RuntimeCeilings, Secret, StoreLimits,
-    harness::{AcpCommand, HarnessProfileId, HarnessRouteTable},
+    harness::{HarnessProfileId, HarnessRouteTable},
 };
+use kiteframe_acp::AcpCommand;
 use kiteframe_ai::{AnthropicMessagesConfig, ApiKey, ModelProviderConfig, ResponsesConfig};
 
 const CODEX_ACP_COMMAND: &str = "KITEFRAME_CODEX_ACP_COMMAND_JSON";

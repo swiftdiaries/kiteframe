@@ -1,7 +1,5 @@
-use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -89,20 +87,6 @@ pub struct HarnessInvocationOutput {
     pub outcome: String,
     pub fields: serde_json::Value,
     pub history: Vec<RuntimeHistoryItem>,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct AcpCommand {
-    pub program: PathBuf,
-    pub args: Vec<OsString>,
-    pub source_revision: String,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct AcpLimits {
-    pub max_frame_bytes: usize,
-    pub shutdown_grace: Duration,
-    pub max_pre_accept_attempts: u32,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

@@ -1,0 +1,20 @@
+[package]
+name = "kiteframe-acp"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97.1"
+license = "Apache-2.0"
+description = "Agent Client Protocol stdio client for Kiteframe: spawns an ACP agent and speaks JSON-RPC over its stdin and stdout."
+
+[features]
+test-support = []
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "sync", "time"] }
+tokio-util = "0.7"
+
+[lints.rust]
+unsafe_code = "forbid"

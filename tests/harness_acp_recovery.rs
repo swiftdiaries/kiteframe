@@ -370,8 +370,7 @@ mod fake_acp_boundaries {
 
     use async_trait::async_trait;
     use kiteframe::harness::{
-        AcpCommand, AcpHarnessPlugin, AcpLimits, AcpTestBarrier, AcpTestBarrierPoint,
-        HarnessAcceptanceBarrier, HarnessApprovalBroker, HarnessApprovalDecision,
+        AcpHarnessPlugin, HarnessAcceptanceBarrier, HarnessApprovalBroker, HarnessApprovalDecision,
         HarnessApprovalRequest, HarnessCapability, HarnessEventEnvelope, HarnessEventSink,
         HarnessFailure, HarnessInvocationId, HarnessInvocationRequest, HarnessProfile,
         HarnessProfileId, HarnessRegistry, HarnessTerminal, HarnessTransport,
@@ -380,6 +379,7 @@ mod fake_acp_boundaries {
         AgentCommandId, ClosedSchema, GoalProjection, HarnessStructuralLimits, InvokeHarness,
         ModelRole, PrimitiveValue,
     };
+    use kiteframe_acp::{AcpCommand, AcpLimits, AcpTestBarrier, AcpTestBarrierPoint};
     use serde_json::{Value, json};
     use tokio::sync::Notify;
     use uuid::Uuid;
@@ -761,8 +761,7 @@ mod integrated_postgres_fake_restart {
 
     use kiteframe::dsl::{Limits, compile};
     use kiteframe::harness::{
-        AcpCommand, AcpHarnessPlugin, AcpTestBarrier, AcpTestBarrierPoint, DenyAllHarnessApprovals,
-        HarnessRegistry, HarnessRouteTable,
+        AcpHarnessPlugin, DenyAllHarnessApprovals, HarnessRegistry, HarnessRouteTable,
     };
     use kiteframe::store::{HarnessInvocationState, HarnessPluginRegistration};
     use kiteframe::{
@@ -773,6 +772,7 @@ mod integrated_postgres_fake_restart {
         SuccessCriterion, TaskOwnerAuthorizer, TaskPreferences, TaskTarget, ToolCatalogSnapshot,
         UserTaskId,
     };
+    use kiteframe_acp::{AcpCommand, AcpTestBarrier, AcpTestBarrierPoint};
     use serde_json::Value;
     use sqlx::postgres::PgPoolOptions;
     use time::{Duration, OffsetDateTime};
@@ -1038,7 +1038,7 @@ mod integrated_postgres_fake_restart {
             invocation_script: Option<&str>,
             acp_barrier: Arc<AcpTestBarrier>,
             dispatcher_barrier: Option<Arc<HarnessDispatcherTestBarrier>>,
-            acp_limits: kiteframe::harness::AcpLimits,
+            acp_limits: kiteframe_acp::AcpLimits,
             process_log: Option<&std::path::Path>,
         ) -> (Arc<AgentCommandDispatcher>, PathBuf) {
             self.observation_index += 1;

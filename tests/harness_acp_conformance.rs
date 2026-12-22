@@ -14,8 +14,7 @@ use harness_conformance::{
     RecordingTerminalJournal, assert_normative_harness,
 };
 use kiteframe::harness::{
-    AcpCommand, AcpHarnessPlugin, AcpLimits, AcpStdioClient, AcpTestBarrier, AcpTestBarrierPoint,
-    HarnessAcceptanceBarrier, HarnessApprovalBroker, HarnessApprovalDecision,
+    AcpHarnessPlugin, HarnessAcceptanceBarrier, HarnessApprovalBroker, HarnessApprovalDecision,
     HarnessApprovalRequest, HarnessCapability, HarnessEventEnvelope, HarnessEventSink,
     HarnessFailure, HarnessInvocationId, HarnessInvocationRequest, HarnessProfile,
     HarnessProfileId, HarnessRegistry, HarnessTerminal, HarnessTransport,
@@ -25,6 +24,7 @@ use kiteframe::{
     AgentCommandId, ClosedSchema, GoalPhase, GoalProjection, HarnessStructuralLimits,
     InvokeHarness, ModelRole, PrimitiveValue,
 };
+use kiteframe_acp::{AcpCommand, AcpLimits, AcpStdioClient, AcpTestBarrier, AcpTestBarrierPoint};
 use serde_json::{Value, json};
 use tokio::sync::Notify;
 use uuid::Uuid;

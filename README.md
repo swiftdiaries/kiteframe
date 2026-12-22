@@ -118,6 +118,11 @@ does not promise resume, editor, MCP, or rich progress surfaces. A harness
 terminal supplies bounded invocation evidence only. The Rust kernel alone
 commits durable task and goal state.
 
+The ACP stdio client lives in the `kiteframe-acp` crate (`crates/kiteframe-acp`).
+It spawns the agent and speaks ACP's wire format; the harness adapter in
+`src/harness/acp` maps that to Kiteframe's capabilities, permissions, and
+terminals.
+
 These ACP extensions are private application methods, not a public provider or
 plugin protocol:
 

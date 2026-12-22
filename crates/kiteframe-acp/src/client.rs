@@ -16,7 +16,7 @@ use tokio::sync::{Mutex as AsyncMutex, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use super::super::{AcpCommand, AcpLimits, HarnessCapability};
+use crate::{AcpCommand, AcpLimits};
 
 const MAX_PENDING_REQUESTS: usize = 32;
 const MAX_INBOUND_REQUESTS: usize = 32;
@@ -150,7 +150,7 @@ impl AcpTestBarrier {
         }
     }
 
-    pub(crate) async fn pause_before_adapter_shutdown(&self) {
+    pub async fn pause_before_adapter_shutdown(&self) {
         self.pause(
             "adapter/shutdown",
             AcpTestBarrierPoint::BeforeAdapterShutdown,
@@ -158,7 +158,7 @@ impl AcpTestBarrier {
         .await;
     }
 
-    pub(crate) async fn pause_before_acceptance(&self) {
+    pub async fn pause_before_acceptance(&self) {
         self.pause("acceptance", AcpTestBarrierPoint::BeforeAcceptance)
             .await;
     }
@@ -347,7 +347,12 @@ struct PendingRequestGuard {
     requests: Arc<PendingRequests>,
 }
 
-pub(crate) struct AcpPreparedRequest {
+/// A request that holds a pending-request slot but has not been written yet.
+///
+/// The caller decides when the frame reaches the agent: `write` sends it at
+/// most once, and `cancel_before_write` keeps it from ever being sent if the
+/// writer has not picked it up. Dropping the request frees its slot.
+pub struct AcpPreparedRequest {
     writer: mpsc::Sender<WriterMessage>,
     requests: Arc<PendingRequests>,
     response: oneshot::Receiver<Result<Value, AcpError>>,
@@ -358,7 +363,7 @@ pub(crate) struct AcpPreparedRequest {
 }
 
 impl AcpPreparedRequest {
-    pub(crate) async fn write(&mut self) -> Result<(), AcpError> {
+    pub async fn write(&mut self) -> Result<(), AcpError> {
         let bytes = self
             .bytes
             .take()
@@ -373,11 +378,14 @@ impl AcpPreparedRequest {
         .await
     }
 
-    pub(crate) fn cancel_before_write(&self) -> bool {
+    /// Returns `true` when the frame was still queued and will now never be
+    /// written; `false` when the writer already took it, so the agent may
+    /// have seen it.
+    pub fn cancel_before_write(&self) -> bool {
         self.control.cancel_before_write()
     }
 
-    pub(crate) async fn response<R>(self) -> Result<R, AcpError>
+    pub async fn response<R>(self) -> Result<R, AcpError>
     where
         R: DeserializeOwned,
     {
@@ -582,7 +590,9 @@ impl AcpStdioClient {
         request.response().await
     }
 
-    pub(crate) async fn prepare_prompt(
+    /// Admits a `session/prompt` request without writing it; see
+    /// [`AcpPreparedRequest`].
+    pub async fn prepare_prompt(
         &self,
         session_id: String,
         text: String,
@@ -1224,7 +1234,10 @@ fn json_rpc_request_id(value: &Value) -> Result<JsonRpcRequestId, AcpError> {
     }
 }
 
-pub(crate) fn canonical_request_id(value: &Value) -> Result<String, AcpError> {
+/// Maps a JSON-RPC request id to a key that keeps `1` and `"1"` distinct.
+/// Fails on ids outside the JSON-RPC domain: fractions, numbers beyond `i64`,
+/// arrays, objects, and booleans.
+pub fn canonical_request_id(value: &Value) -> Result<String, AcpError> {
     Ok(match json_rpc_request_id(value)? {
         JsonRpcRequestId::Null => "null".to_owned(),
         JsonRpcRequestId::Number(value) => format!("number:{value}"),
@@ -1331,23 +1344,6 @@ pub struct AgentCapabilities {
     pub auth: Value,
     #[serde(default, rename = "_meta")]
     pub meta: Option<Value>,
-}
-
-impl AgentCapabilities {
-    pub fn optional_capabilities(&self) -> BTreeMap<HarnessCapability, bool> {
-        BTreeMap::from([
-            (HarnessCapability::SessionLoad, self.load_session),
-            (
-                HarnessCapability::EmbeddedContext,
-                self.prompt_capabilities.embedded_context,
-            ),
-            (
-                HarnessCapability::ImagePrompt,
-                self.prompt_capabilities.image,
-            ),
-            (HarnessCapability::McpHttp, self.mcp_capabilities.http),
-        ])
-    }
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]

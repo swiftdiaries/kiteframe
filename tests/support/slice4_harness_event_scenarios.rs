@@ -8,10 +8,10 @@ use std::sync::{Arc, Mutex};
 use async_trait::async_trait;
 use kiteframe::dsl::{CompiledDefinition, Limits, compile};
 use kiteframe::harness::{
-    AcpCommand, AcpHarnessPlugin, AcpLimits, BuiltinHarnessPlugin, HarnessApprovalBroker,
-    HarnessApprovalDecision, HarnessApprovalRequest, HarnessCapabilities, HarnessEventSender,
-    HarnessFailure, HarnessInvocationEvent, HarnessInvocationOutput, HarnessProfile,
-    HarnessTerminal, builtin_harness_profile, emit_and_wait,
+    AcpHarnessPlugin, BuiltinHarnessPlugin, HarnessApprovalBroker, HarnessApprovalDecision,
+    HarnessApprovalRequest, HarnessCapabilities, HarnessEventSender, HarnessFailure,
+    HarnessInvocationEvent, HarnessInvocationOutput, HarnessProfile, HarnessTerminal,
+    builtin_harness_profile, emit_and_wait,
 };
 use kiteframe::ingress::OpaqueStorageReference;
 use kiteframe::{
@@ -31,6 +31,7 @@ use kiteframe::{
     SuccessCriterion, TaskOwnerAuthorizer, TaskPreferences, TaskTarget, ToolCatalogSnapshot,
     canonical_sha256,
 };
+use kiteframe_acp::{AcpCommand, AcpLimits};
 use kiteframe_ai::{ModelClient, ModelError, ModelResponse};
 use serde_json::{Value, json};
 use time::{Duration, OffsetDateTime};

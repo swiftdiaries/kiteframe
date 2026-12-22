@@ -11,7 +11,7 @@ use std::{
 use agent_client_protocol::{ConnectTo, Stdio};
 use kiteframe::config::{ExternalHarnessCommands, ExternalHarnessEnvironments};
 use kiteframe::harness::{
-    AcpHarnessPlugin, AcpLimits, DenyAllHarnessApprovals, HarnessProfile, HarnessRegistry,
+    AcpHarnessPlugin, DenyAllHarnessApprovals, HarnessProfile, HarnessRegistry,
     builtin_harness_profile,
 };
 use kiteframe::protocol::transport::{AcpService, BearerAuthenticator, RemoteService};
@@ -21,6 +21,7 @@ use kiteframe::{
     ContextResultDispatcher, Engine, EngineConfig, EventWaitDispatcher, HarnessConfig, HarnessMode,
     McpLimits, McpManager, PersistedAuthorizer, PostgresStore, TransportKind,
 };
+use kiteframe_acp::AcpLimits;
 use kiteframe_ai::{ModelClient, ModelRequest};
 use tokio::sync::watch;
 

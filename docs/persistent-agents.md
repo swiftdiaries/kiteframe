@@ -153,7 +153,7 @@ Durability is the strong part: restart recovery, frozen definitions, the command
 | Wake repeatedly on events | One wait per agent, then an approval nothing can answer | `src/agent/kite.rs:413`, `src/engine/harness.rs:1760` | 1, 2, 3 |
 | Observations that satisfy a goal | Only harness results count | `src/goal.rs:45` | 1, 2, 3 |
 | Approvals | `RequestApproval` fails as unavailable | `src/engine/harness.rs:556` | 1, 2, 3 |
-| Actions | The built-in harness rejects tool calls. ACP sessions get no MCP servers. Permission requests are refused | `src/harness/builtin.rs:151`, `src/harness/acp/client.rs:569`, `src/main.rs:279` | 1, 2, 3 |
+| Actions | The built-in harness rejects tool calls. ACP sessions get no MCP servers. Permission requests are refused | `src/harness/builtin.rs:151`, `crates/kiteframe-acp/src/client.rs:577`, `src/main.rs:279` | 1, 2, 3 |
 | Use real coding harnesses | Any ACP update that is not text fails the run | `src/harness/acp/adapter.rs:640-670` | 1, 2, 3 |
 | Isolated worktree per run | The harness runs in the session's own `working_directory` | `src/engine/harness.rs:783` | 1, 2, 3 |
 | Spend limit | No metering or limit on the agent path | none in `src/agent/` or `src/harness/` | 1, 2, 3 |
