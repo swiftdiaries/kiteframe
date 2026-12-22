@@ -12,7 +12,7 @@ if [ -n "$(git status --porcelain --untracked-files=normal)" ]; then
   exit 1
 fi
 
-KITEFRAME_SOURCE_REVISION="$(git rev-parse HEAD)" tools/check full
+tools/check full # builds with KITEFRAME_SOURCE_REVISION=HEAD
 
 echo
 echo "==> whitespace ($(date +%T))"

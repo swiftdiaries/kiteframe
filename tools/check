@@ -25,9 +25,10 @@ fi
 targets=("$@")
 
 if [ -f .env ]; then set -a; . ./.env; set +a; fi
-# Tests that start the harness need a revision at build time. With
-# uncommitted changes this still names HEAD; never ship that binary.
-KITEFRAME_SOURCE_REVISION="${KITEFRAME_SOURCE_REVISION:-$(git rev-parse HEAD)}"
+# Tests that start the harness need a revision at build time. Always HEAD, so
+# a stale value in .env cannot misreport provenance. With uncommitted changes
+# this still names HEAD; never ship that binary.
+KITEFRAME_SOURCE_REVISION="$(git rev-parse HEAD)"
 export KITEFRAME_SOURCE_REVISION
 export DATABASE_URL="${DATABASE_URL:-postgres://postgres:postgres@127.0.0.1:5432/kiteframe}"
 # Install only the Python client's dependencies: installing the project itself
@@ -36,6 +37,7 @@ export UV_NO_SYNC=1
 
 run_id="$(date +%s)_$$"
 created=()
+pids=()
 step() { echo; echo "==> $1 ($(date +%T))"; }
 
 isolated_db() { # name -> sets ISOLATED_URL and ISOLATED_TOKEN, or returns 1
@@ -53,6 +55,10 @@ isolated_db() { # name -> sets ISOLATED_URL and ISOLATED_TOKEN, or returns 1
 }
 
 cleanup() {
+  for pid in ${pids[@]+"${pids[@]}"}; do
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+  done
   for name in "${created[@]}"; do
     python3 tests/ci/isolated_database.py drop --database-url "$DATABASE_URL" --database-name "$name" >/dev/null 2>&1 || true
   done
@@ -83,6 +89,43 @@ typescript_client() { # live: also require the local integration test to pass
   fi
   rm -f "$log"
   (cd clients/typescript && bun run typecheck && bun run build)
+}
+
+wait_ready() { # url
+  for _ in $(seq 1 50); do
+    curl --fail --silent "$1" >/dev/null && return 0
+    sleep 0.1
+  done
+  curl --fail --silent "$1" >/dev/null
+}
+
+typescript_remote() { # the remote smoke from CI's rust job
+  # The fixture's port is fixed; reuse one that deploy.sh already runs.
+  if ! curl --fail --silent http://127.0.0.1:38474/ready >/dev/null; then
+    python3 tests/fixtures/responses_ready.py &
+    pids+=($!)
+    wait_ready http://127.0.0.1:38474/ready
+  fi
+  # 38473 belongs to the harness deploy.sh runs, so use the next port.
+  KITEFRAME_DATABASE_URL="$1" \
+  KITEFRAME_BIND=127.0.0.1:38475 \
+  KITEFRAME_TLS_TERMINATED=true \
+  KITEFRAME_BEARER_BINDINGS='[{"secret":"remote-integration-token","principal":"typescript-remote"}]' \
+  KITEFRAME_RESPONSES_BASE_URL=http://127.0.0.1:38474/v1 \
+  KITEFRAME_RESPONSES_API_KEY=fixture-key \
+  KITEFRAME_RESPONSES_MODEL=test-model \
+    ./target/debug/kiteframe-harness &
+  pids+=($!)
+  wait_ready http://127.0.0.1:38475/readyz
+  local log
+  log="$(mktemp)"
+  (cd clients/typescript &&
+    KITEFRAME_REMOTE_INTEGRATION_URL=ws://127.0.0.1:38475/acp \
+    KITEFRAME_REMOTE_INTEGRATION_TOKEN=remote-integration-token \
+    bun test 2>&1) | tee "$log"
+  grep -q '(pass) remote client initializes the real harness over WebSocket' "$log" ||
+    { echo "check: the TypeScript remote integration test did not run and pass" >&2; exit 1; }
+  rm -f "$log"
 }
 
 echo "check $level: $(git log -1 --format='%h %s')"
@@ -120,6 +163,10 @@ if [ "$level" = full ]; then
   step "TypeScript client against the compiled harness"
   isolated_db typescript
   KITEFRAME_INTEGRATION_DATABASE_URL="$ISOLATED_URL" typescript_client live
+
+  step "TypeScript client against the remote harness"
+  isolated_db typescript_remote
+  typescript_remote "$ISOLATED_URL"
 
   echo
   echo "check full: PASS $KITEFRAME_SOURCE_REVISION"
