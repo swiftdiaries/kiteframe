@@ -405,6 +405,21 @@ pub struct PendingPermission {
     pub resolution_idempotency_key: Option<String>,
 }
 
+/// A pending permission request that `PostgresStore::offer_pending_permissions`
+/// has just marked as offered to the session's client.
+#[derive(Clone, Debug)]
+pub(crate) struct OfferedPermission {
+    pub request_id: crate::PermissionRequestId,
+    pub run_id: RunId,
+    pub pending: PendingPermission,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SessionMetadata {
+    pub working_directory: String,
+    pub retention_until: time::OffsetDateTime,
+}
+
 #[derive(Clone, Debug)]
 pub struct RunEvent {
     pub sequence: u64,

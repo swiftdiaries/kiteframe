@@ -20,4 +20,5 @@ pub use models::{
     RecoverableToolCall, RunEvent, RunState, RunToolBinding, RunView, RunnableFrame, SessionView,
     StartRun, StoreError, StoreLimits, SuspensionFrame, ToolCallIntent,
 };
+pub(crate) use models::{OfferedPermission, SessionMetadata};
 pub use postgres::PostgresStore;

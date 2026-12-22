@@ -111,7 +111,7 @@ proves which behaviour, read
   error to `ConfigError::InvalidExternalHarnessCommand`, which names the
   variable, not its value.
 - **Compare tokens in constant time.** `BearerAuthenticator::authenticate`
-  (`src/protocol/transport.rs`) hashes the candidate, compares it with
+  (`src/protocol/transport/auth.rs`) hashes the candidate, compares it with
   `ct_eq` against every binding, and does not exit early.
 - **Child processes get an explicit environment.** `AcpStdioClient::spawn_inner`
   (`src/harness/acp/client.rs`) calls `env_clear()` before it sets the
