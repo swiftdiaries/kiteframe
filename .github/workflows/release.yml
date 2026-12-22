@@ -1,8 +1,8 @@
 name: Release packages
 
-# Builds and smoke-tests the per-platform Python wheels and npm packages.
-# These take 5 to 15 minutes each on macOS and Windows runners, so they run on
-# main, on tags, on demand, and only for pull requests that change packaging.
+# Builds and smoke-tests the Linux Python wheels and npm packages (x86_64 and
+# arm64). They take about 5 minutes each, so they run on main, on tags, on
+# demand, and only for pull requests that change packaging.
 on:
   push:
     branches: [main]
@@ -35,21 +35,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: macOS arm64
-            runner: macos-15
-            target: aarch64-apple-darwin
-          - name: macOS x86_64
-            runner: macos-15-intel
-            target: x86_64-apple-darwin
           - name: Linux glibc arm64
             runner: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
           - name: Linux glibc x86_64
             runner: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
-          - name: Windows x86_64
-            runner: windows-latest
-            target: x86_64-pc-windows-msvc
     runs-on: ${{ matrix.runner }}
     steps:
       - name: Check out repository
@@ -79,26 +70,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: macOS arm64
-            runner: macos-15
-            package: darwin-arm64
-            binary: kiteframe-harness
-          - name: macOS x86_64
-            runner: macos-15-intel
-            package: darwin-x64
-            binary: kiteframe-harness
           - name: Linux arm64
             runner: ubuntu-24.04-arm
             package: linux-arm64
-            binary: kiteframe-harness
           - name: Linux x86_64
             runner: ubuntu-24.04
             package: linux-x64
-            binary: kiteframe-harness
-          - name: Windows x86_64
-            runner: windows-latest
-            package: win32-x64
-            binary: kiteframe-harness.exe
     runs-on: ${{ matrix.runner }}
     env:
       KITEFRAME_SOURCE_REVISION: ${{ github.sha }}
@@ -114,9 +91,9 @@ jobs:
         run: |
           cargo build --release --bin kiteframe-harness
           bun install --frozen-lockfile
-          bun run package-platform -- "${{ matrix.package }}" "../../target/release/${{ matrix.binary }}"
+          bun run package-platform -- "${{ matrix.package }}" "../../target/release/kiteframe-harness"
           (cd "npm/${{ matrix.package }}" && bun pm pack)
-          tar -tzf "npm/${{ matrix.package }}"/*.tgz | grep -F "package/${{ matrix.binary }}"
+          tar -tzf "npm/${{ matrix.package }}"/*.tgz | grep -F "package/kiteframe-harness"
           KITEFRAME_BUN_SMOKE_DIR="$(mktemp -d)"
           bun init -y --cwd "$KITEFRAME_BUN_SMOKE_DIR"
           bun add --cwd "$KITEFRAME_BUN_SMOKE_DIR" "$(pwd)/npm/${{ matrix.package }}"/*.tgz

@@ -2,11 +2,8 @@ import { chmod, copyFile, mkdir, stat } from "node:fs/promises";
 import { join } from "node:path";
 
 const ARTIFACTS: Readonly<Record<string, string>> = {
-  "darwin-arm64": "kiteframe-harness",
-  "darwin-x64": "kiteframe-harness",
   "linux-arm64": "kiteframe-harness",
   "linux-x64": "kiteframe-harness",
-  "win32-x64": "kiteframe-harness.exe",
 };
 
 async function main(): Promise<void> {
@@ -25,9 +22,7 @@ async function main(): Promise<void> {
   const destination = join(import.meta.dir, "..", "npm", platform, artifact);
   await mkdir(join(import.meta.dir, "..", "npm", platform), { recursive: true });
   await copyFile(source, destination);
-  if (process.platform !== "win32") {
-    await chmod(destination, 0o755);
-  }
+  await chmod(destination, 0o755);
 }
 
 await main();

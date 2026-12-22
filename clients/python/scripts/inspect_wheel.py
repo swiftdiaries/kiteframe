@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import argparse
-import os
 import subprocess
 import tempfile
 import zipfile
@@ -11,7 +10,7 @@ EXPECTED_VERSION = "0.1.0"
 
 
 def inspect_wheel(wheel: Path) -> None:
-    executable = "kiteframe-harness.exe" if os.name == "nt" else "kiteframe-harness"
+    executable = "kiteframe-harness"
     with zipfile.ZipFile(wheel) as archive:
         names = archive.namelist()
     required = {
