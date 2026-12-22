@@ -230,7 +230,7 @@ async fn start_run_snapshots_definition_and_replays_only_identical_requests() {
     );
     assert_eq!(
         store
-            .model_attempt_count(started.root_frame_id.clone())
+            .task_model_attempt_count(started.root_frame_id.clone())
             .await
             .expect("count attempts"),
         1
