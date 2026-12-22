@@ -123,13 +123,17 @@ async fn application_with_model(
 #[async_trait]
 trait RpcPeer {
     async fn request(&mut self, method: &str, params: Value) -> Value;
+    /// Sends a request without reading anything and returns its id.
+    async fn send_request(&mut self, method: &str, params: Value) -> i64;
     async fn next_message(&mut self) -> Value;
     async fn respond(&mut self, id: Value, result: Value);
     async fn close(&mut self);
 
     /// Sends a response, then a request behind it on the same ordered input,
     /// and returns the request's reply. The server reads its input in order,
-    /// so the reply proves it has consumed the response.
+    /// so the reply proves it has read the response. Permission re-offers the
+    /// server sends meanwhile, and their cancellations, are skipped; nothing
+    /// else may come first.
     async fn respond_then_request(
         &mut self,
         id: Value,
@@ -141,7 +145,31 @@ trait RpcPeer {
         Self: Send,
     {
         self.respond(id, result).await;
-        self.request(method, params).await
+        let id = self.send_request(method, params).await;
+        let mut reoffers = Vec::new();
+        loop {
+            let message = self.next_message().await;
+            if message.get("method").is_none() {
+                assert_eq!(message["id"], id, "unexpected reply: {message}");
+                return message;
+            }
+            skip_permission_reoffer(&message, &mut reoffers);
+        }
+    }
+}
+
+/// The server re-offers a still-pending permission with a fresh id once the
+/// earlier offer is answered, and cancels that re-offer once it sees the
+/// request resolved, so a reader waiting for its own reply may see either.
+/// Records re-offer ids so a cancellation must name one already seen.
+fn skip_permission_reoffer(message: &Value, reoffers: &mut Vec<Value>) {
+    match message["method"].as_str() {
+        Some("session/request_permission") => reoffers.push(message["id"].clone()),
+        Some("$/cancel_request") => assert!(
+            reoffers.contains(&message["params"]["requestId"]),
+            "a cancellation may only name a skipped re-offer: {message}"
+        ),
+        _ => panic!("only a permission re-offer may precede a reply: {message}"),
     }
 }
 
@@ -228,6 +256,13 @@ impl StdioPeer {
 #[async_trait]
 impl RpcPeer for StdioPeer {
     async fn request(&mut self, method: &str, params: Value) -> Value {
+        let id = self.send_request(method, params).await;
+        let response = self.next_message().await;
+        assert_eq!(response["id"], id);
+        response
+    }
+
+    async fn send_request(&mut self, method: &str, params: Value) -> i64 {
         let id = self.next_id;
         self.next_id += 1;
         let request = json!({
@@ -241,9 +276,7 @@ impl RpcPeer for StdioPeer {
             .await
             .expect("write stdio request");
         self.writer.flush().await.expect("flush stdio request");
-        let response = self.next_message().await;
-        assert_eq!(response["id"], id);
-        response
+        id
     }
 
     async fn next_message(&mut self) -> Value {
@@ -302,6 +335,19 @@ impl NdjsonPeer {
 #[async_trait]
 impl RpcPeer for NdjsonPeer {
     async fn request(&mut self, method: &str, params: Value) -> Value {
+        let id = self.send_request(method, params).await;
+        let line = self
+            .lines
+            .next_line()
+            .await
+            .expect("read NDJSON response")
+            .expect("NDJSON response before EOF");
+        let response: Value = serde_json::from_str(&line).expect("JSON-RPC NDJSON response");
+        assert_eq!(response["id"], id);
+        response
+    }
+
+    async fn send_request(&mut self, method: &str, params: Value) -> i64 {
         let id = self.next_id;
         self.next_id += 1;
         let request = json!({
@@ -315,15 +361,7 @@ impl RpcPeer for NdjsonPeer {
             .await
             .expect("write NDJSON request");
         self.writer.flush().await.expect("flush NDJSON request");
-        let line = self
-            .lines
-            .next_line()
-            .await
-            .expect("read NDJSON response")
-            .expect("NDJSON response before EOF");
-        let response: Value = serde_json::from_str(&line).expect("JSON-RPC NDJSON response");
-        assert_eq!(response["id"], id);
-        response
+        id
     }
 
     async fn next_message(&mut self) -> Value {
@@ -398,6 +436,13 @@ impl HttpPeer {
 #[async_trait]
 impl RpcPeer for HttpPeer {
     async fn request(&mut self, method: &str, params: Value) -> Value {
+        let id = self.send_request(method, params).await;
+        let response = self.receive().await;
+        assert_eq!(response["id"], id);
+        response
+    }
+
+    async fn send_request(&mut self, method: &str, params: Value) -> i64 {
         let id = self.next_id;
         self.next_id += 1;
         let message = RawJsonRpcMessage::request(method.to_owned(), params, RequestId::Number(id))
@@ -406,9 +451,7 @@ impl RpcPeer for HttpPeer {
             .tx
             .unbounded_send(TransportFrame::Single(message))
             .expect("send HTTP request");
-        let response = self.receive().await;
-        assert_eq!(response["id"], id);
-        response
+        id
     }
 
     async fn next_message(&mut self) -> Value {
@@ -448,12 +491,29 @@ impl RpcPeer for HttpPeer {
             .tx
             .unbounded_send(TransportFrame::Batch(batch))
             .expect("send HTTP batch");
-        let reply = self.receive().await;
-        let [response] = reply.as_array().expect("HTTP batch reply").as_slice() else {
-            panic!("HTTP batch must reply to exactly its one request: {reply}");
-        };
-        assert_eq!(response["id"], request_id);
-        response.clone()
+        // A permission re-offer arrives on the event stream, as its own frame
+        // or batched with other messages, before or alongside the batch reply.
+        let mut reoffers = Vec::new();
+        loop {
+            let frame = self.receive().await;
+            let messages = match frame.as_array() {
+                Some(messages) => messages.clone(),
+                None => vec![frame.clone()],
+            };
+            let mut replies = Vec::new();
+            for message in messages {
+                if message.get("method").is_some() {
+                    skip_permission_reoffer(&message, &mut reoffers);
+                } else {
+                    replies.push(message);
+                }
+            }
+            match replies.as_slice() {
+                [] => {}
+                [reply] if reply["id"] == request_id => return reply.clone(),
+                _ => panic!("HTTP batch must reply to exactly its one request: {frame}"),
+            }
+        }
     }
 
     async fn close(&mut self) {
@@ -503,6 +563,13 @@ impl WebSocketPeer {
 #[async_trait]
 impl RpcPeer for WebSocketPeer {
     async fn request(&mut self, method: &str, params: Value) -> Value {
+        let id = self.send_request(method, params).await;
+        let response = self.receive().await;
+        assert_eq!(response["id"], id);
+        response
+    }
+
+    async fn send_request(&mut self, method: &str, params: Value) -> i64 {
         let id = self.next_id;
         self.next_id += 1;
         let request = json!({
@@ -515,9 +582,7 @@ impl RpcPeer for WebSocketPeer {
             .send(WsMessage::Text(request.to_string().into()))
             .await
             .expect("send WebSocket request");
-        let response = self.receive().await;
-        assert_eq!(response["id"], id);
-        response
+        id
     }
 
     async fn next_message(&mut self) -> Value {
@@ -730,10 +795,12 @@ async fn exercise_permission<P: RpcPeer + Send>(
             .any(|option| option["optionId"] == "deny-once")
     );
 
+    // The unknown-id response carries the opposite choice, so if it were wrongly
+    // matched to the permission, the deny assertions below would fail.
     success(
         peer.respond_then_request(
             json!(format!("unknown-{}", Uuid::now_v7())),
-            json!({"outcome": {"outcome": "selected", "optionId": "deny-once"}}),
+            json!({"outcome": {"outcome": "selected", "optionId": "allow-once"}}),
             "_kiteframe/run/get",
             json!({"runId": run_id.as_uuid()}),
         )
@@ -784,7 +851,11 @@ async fn exercise_permission<P: RpcPeer + Send>(
     );
 
     // The reply to the request queued behind the duplicate proves the server
-    // has consumed the duplicate, so any effect it had is visible now.
+    // has read the duplicate. Reading the deny removed this id from the pending
+    // replies, so the reader drops the duplicate as an unknown id and nothing
+    // is dispatched. If it ever were dispatched, the permission is already
+    // resolved with the deny's key, so a resolution with another key would
+    // fail with an idempotency conflict and change nothing.
     success(
         peer.respond_then_request(
             permission["id"].clone(),
@@ -1462,8 +1533,10 @@ async fn permission_replays_after_errors_cancellation_and_reconnect() {
         .expect("initial permission request");
     first.respond_error(first_request["id"].clone()).await;
 
-    // A retry is offered only after the previous response has been handled,
-    // so check the durable request once the retry arrives.
+    // The in-flight entry is removed and the retry offered before a response
+    // is dispatched, but an error response (and, below, a `cancelled` outcome)
+    // never dispatches anything, so the request is still pending once the
+    // retry arrives.
     let second_request = tokio::time::timeout(Duration::from_secs(2), first.next_message())
         .await
         .expect("permission retry after error response");

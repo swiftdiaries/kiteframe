@@ -38,7 +38,9 @@ pub enum AcpTestBarrierPoint {
     EofBeforeShutdownClaim,
     BeforeAdapterShutdown,
     /// Records, without pausing, that a frame's write to the child's stdin
-    /// could not complete at once because the pipe is full.
+    /// returned `Pending`. That can happen before the pipe is full (a fresh
+    /// pipe may not be marked writable yet), so it proves only that the
+    /// writer task is parked inside the write, not why.
     WriteBlocked,
 }
 

@@ -1285,11 +1285,14 @@ async fn shutdown_timeout_kills_child_and_releases_blocked_writes() {
                 .await
         }));
     }
-    // The child sleeps without reading, so the stdin pipe fills and a probe
-    // write blocks; shutdown is queued behind it from then on.
+    // `WriteBlocked` only proves a probe write returned `Pending`. The writer
+    // is really stuck: all 32 probe tasks are spawned before this task first
+    // yields, so their frames are queued ahead of shutdown's close message;
+    // the child never reads stdin; and 32 frames of 60 KiB far exceed the
+    // pipe buffer (64 KiB by default on Linux).
     tokio::time::timeout(Duration::from_secs(5), blocked_write.wait_until_entered())
         .await
-        .expect("a probe write must block on the child's full stdin pipe");
+        .expect("a probe write must park in a write to the child's stdin");
     // The bound is the behavior under test: shutdown must give up after its
     // grace period (plus bounded kill and join cleanup) instead of waiting for
     // the blocked write or the child's 5 s sleep. 2 s is far above the 50 ms
