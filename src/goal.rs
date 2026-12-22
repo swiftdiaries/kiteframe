@@ -130,10 +130,6 @@ fn criterion_id(value: &str) -> bool {
     value.len() <= 64 && lower_segment(value)
 }
 
-pub(crate) fn evidence_type(value: &str) -> bool {
-    value.len() <= 128 && value.split('.').count() >= 2 && value.split('.').all(lower_segment)
-}
-
 impl GoalContract {
     pub fn validate(&self) -> Result<(), GoalContractError> {
         if self.version != 1 {
@@ -159,7 +155,7 @@ impl GoalContract {
             if !bounded_text(&criterion.statement, 2_048) {
                 return Err(GoalContractError::InvalidCriterionStatement);
             }
-            if !evidence_type(&criterion.evidence) {
+            if !kiteframe_dsl::names::evidence_type(&criterion.evidence) {
                 return Err(GoalContractError::InvalidEvidenceType(
                     criterion.evidence.clone(),
                 ));

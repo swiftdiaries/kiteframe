@@ -1,12 +1,12 @@
 use std::collections::BTreeMap;
 
-use kiteframe::dsl::{CompiledStatement, CompiledValue, Limits, compile};
 use kiteframe::engine::{FrameSnapshot, TransitionError, next_command};
 use kiteframe::{FrameCommand, SessionId, ToolCatalogSnapshot};
+use kiteframe_dsl::{CompiledStatement, CompiledValue, Limits, compile};
 use serde_json::json;
 use uuid::Uuid;
 
-fn workflow() -> kiteframe::dsl::CompiledDefinition {
+fn workflow() -> kiteframe_dsl::CompiledDefinition {
     let catalog = ToolCatalogSnapshot::new(SessionId::new(Uuid::nil()), Uuid::from_u128(1), [])
         .expect("empty catalog");
     compile(

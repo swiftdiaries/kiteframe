@@ -711,7 +711,6 @@ mod tests {
     };
 
     use async_trait::async_trait;
-    use kiteframe::dsl::{Limits, compile};
     use kiteframe::{
         AgentCommandId, AgentKernel, AgentRuntime, AgentRuntimeError, AgentSelector,
         CancelUserTask, ChannelRole, ClaimAgentCommand, ClosedSchema, ConnectorBinding,
@@ -727,6 +726,7 @@ mod tests {
         TaskTarget, ToolCatalogSnapshot, UserTaskId, WaitForEvent,
     };
     use kiteframe_ai::{ModelError, ModelResponse};
+    use kiteframe_dsl::{Limits, compile};
     use sqlx::postgres::PgPoolOptions;
     use time::{Duration as TimeDuration, OffsetDateTime};
     use tokio::sync::oneshot;
@@ -1362,7 +1362,7 @@ mod tests {
                 Self::Approval => KiteFrameState::WaitingForApproval {
                     command_key,
                     binding: "approved".to_owned(),
-                    answer_type: kiteframe::dsl::CompiledType::String,
+                    answer_type: kiteframe_dsl::CompiledType::String,
                 },
             }
         }
@@ -1411,7 +1411,7 @@ mod tests {
     impl AgentRuntime for FirstCommandRuntime {
         fn validate_agent(
             &self,
-            _definition: &kiteframe::dsl::CompiledDefinition,
+            _definition: &kiteframe_dsl::CompiledDefinition,
         ) -> Result<(), AgentRuntimeError> {
             Ok(())
         }

@@ -19,7 +19,7 @@ pub struct Application {
     controller: Arc<Controller>,
     mcp: Option<Arc<McpManager>>,
     session_retention: time::Duration,
-    definition_limits: crate::dsl::Limits,
+    definition_limits: kiteframe_dsl::Limits,
 }
 
 impl Application {
@@ -35,7 +35,7 @@ impl Application {
             controller,
             mcp: None,
             session_retention: time::Duration::days(30),
-            definition_limits: crate::dsl::Limits::default(),
+            definition_limits: kiteframe_dsl::Limits::default(),
         }
     }
 
@@ -210,17 +210,20 @@ impl Application {
         match command {
             ApplicationCommand::Publish(request) => {
                 let catalog = self.store.current_catalog(session_id.clone()).await?;
-                let compiled =
-                    crate::dsl::compile_source(&request.source, &catalog, &self.definition_limits)
-                        .map_err(|errors| {
-                            ProtocolError::Application(
-                                errors
-                                    .into_iter()
-                                    .map(|error| error.message)
-                                    .collect::<Vec<_>>()
-                                    .join("; "),
-                            )
-                        })?;
+                let compiled = kiteframe_dsl::compile_source(
+                    &request.source,
+                    &catalog,
+                    &self.definition_limits,
+                )
+                .map_err(|errors| {
+                    ProtocolError::Application(
+                        errors
+                            .into_iter()
+                            .map(|error| error.message)
+                            .collect::<Vec<_>>()
+                            .join("; "),
+                    )
+                })?;
                 if request
                     .expected_kind
                     .is_some_and(|expected| expected != compiled.definition_kind())
@@ -231,8 +234,8 @@ impl Application {
                     });
                 }
                 let compilation = match compiled {
-                    crate::dsl::CompiledSource::Definition(compilation) => *compilation,
-                    crate::dsl::CompiledSource::Agent(agent) => {
+                    kiteframe_dsl::CompiledSource::Definition(compilation) => *compilation,
+                    kiteframe_dsl::CompiledSource::Agent(agent) => {
                         return Ok(ApplicationResult::Published(
                             self.store.publish_agent(&agent).await?,
                         ));

@@ -3,7 +3,6 @@ use std::collections::BTreeMap;
 use serde_json::{Value, json};
 use thiserror::Error;
 
-use crate::dsl::DefinitionKind;
 use crate::{
     AcceptedSemanticEvent, AgentExecutionView, AgentTaskEvent, AnswerQuestion, AssignmentView,
     CancelRun, CancelUserTask, ConnectorEventReceipt, ContextPluginUnavailable, ContextPluginWait,
@@ -14,6 +13,7 @@ use crate::{
     RunEvent, RunId, RunView, SessionId, SessionPolicy, SessionView, StartAgent, StartAssignment,
     StartRun, SubmitUserTask, UserTaskId,
 };
+use kiteframe_dsl::DefinitionKind;
 
 pub const AGENT_RUNTIME_UNAVAILABLE: &str = "agent_runtime_unavailable";
 

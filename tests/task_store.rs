@@ -1,12 +1,12 @@
 use std::sync::Arc;
 
-use kiteframe::dsl::{
-    CompiledDefinition, CompiledSource, DefinitionKind, Limits, compile, compile_source,
-};
 use kiteframe::{
     AgentSelector, CreateSession, GoalContract, HarnessRole, IdempotencyKey, PostgresStore,
     PrincipalId, PublishedDefinition, SessionId, SessionView, StoreError, SubmitUserTask,
     SuccessCriterion, TaskPreferences, TaskTarget, UserTaskId,
+};
+use kiteframe_dsl::{
+    CompiledDefinition, CompiledSource, DefinitionKind, Limits, compile, compile_source,
 };
 use sqlx::PgPool;
 use time::{Duration, OffsetDateTime};

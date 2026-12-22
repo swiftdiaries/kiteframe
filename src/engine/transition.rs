@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::dsl::{CompiledDefinition, CompiledStatement, CompiledType, CompiledValue};
 use crate::{Bindings, ClosedSchema, FrameCommand, NewChild, Question};
+use kiteframe_dsl::{CompiledDefinition, CompiledStatement, CompiledType, CompiledValue};
 
 #[derive(Clone, Debug)]
 pub struct FrameSnapshot {

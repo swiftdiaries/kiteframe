@@ -4,13 +4,13 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use time::OffsetDateTime;
 
-use crate::dsl::{CompiledAgent, CompiledType};
 use crate::task::valid_agent_name;
 use crate::{
     AgentExecutionView, AgentLifecycleAuthorizer, AgentSelector, GoalContract, IdempotencyKey,
     OperationalStatus, PostgresStore, PrincipalId, SessionId, StoreError, SuccessCriterion,
     TaskLifecycle, UserTaskError, UserTaskId, canonical_sha256,
 };
+use kiteframe_dsl::{CompiledAgent, CompiledType};
 
 /// Owns the outer loop of assignments: agents declared without `->`.
 pub struct Controller {

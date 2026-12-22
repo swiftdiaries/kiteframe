@@ -1,8 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, RwLock};
 
-use crate::{Capability, CatalogEpochId, ClosedSchema, SessionId, canonical_sha256};
+use crate::{Capability, ClosedSchema, SessionId, canonical_sha256};
 use async_trait::async_trait;
+use kiteframe_dsl::CatalogEpochId;
 
 use super::{BoundTool, CatalogTool, EffectKind, RecoverySupport, ToolError, ToolResolver};
 
@@ -117,6 +118,31 @@ impl ToolCatalogSnapshot {
                 qualified_name: qualified_name.to_owned(),
             })
         }
+    }
+}
+
+impl kiteframe_dsl::ToolCatalog for ToolCatalogSnapshot {
+    fn epoch_id(&self) -> &CatalogEpochId {
+        &self.epoch_id
+    }
+
+    fn qualified_names(&self) -> Vec<&str> {
+        self.tools.keys().map(String::as_str).collect()
+    }
+
+    fn resolve_tool(&self, qualified_name: &str) -> Result<kiteframe_dsl::ResolvedTool, String> {
+        let digest = self
+            .tools
+            .get(qualified_name)
+            .ok_or_else(|| ToolError::UnknownTool(qualified_name.to_owned()).to_string())?
+            .descriptor_digest();
+        let tool = self
+            .resolve(qualified_name, digest)
+            .map_err(|error| error.to_string())?;
+        Ok(kiteframe_dsl::ResolvedTool {
+            descriptor_digest: tool.descriptor_digest().to_owned(),
+            descriptor: tool.normalized_descriptor(),
+        })
     }
 }
 

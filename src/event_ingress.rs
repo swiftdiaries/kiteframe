@@ -184,7 +184,7 @@ fn validate_provider_delivery_id(value: &str) -> Result<(), EventIngressError> {
 }
 
 fn validate_event_type(value: &str) -> Result<(), EventIngressError> {
-    if !crate::ingress::valid_semantic_name(value) {
+    if !kiteframe_dsl::names::semantic_name(value) {
         return Err(EventIngressError::Invalid(
             "eventType must be a lowercase dotted semantic name ending in .v<positive integer>"
                 .to_owned(),
@@ -300,7 +300,7 @@ mod tests {
         for event_type in ["github.pull-request.v1", "a.v1"] {
             let mut candidate = payload(json!({}));
             candidate["eventType"] = json!(event_type);
-            assert!(crate::ingress::valid_semantic_name(event_type));
+            assert!(kiteframe_dsl::names::semantic_name(event_type));
             assert!(
                 parse_connector_event(candidate).is_ok(),
                 "valid: {event_type}"
@@ -309,7 +309,7 @@ mod tests {
         for event_type in [".v1", "a..v1", "a.v01", "a.v4294967296"] {
             let mut candidate = payload(json!({}));
             candidate["eventType"] = json!(event_type);
-            assert!(!crate::ingress::valid_semantic_name(event_type));
+            assert!(!kiteframe_dsl::names::semantic_name(event_type));
             assert!(
                 parse_connector_event(candidate).is_err(),
                 "invalid: {event_type}"

@@ -1,12 +1,12 @@
 use std::collections::BTreeSet;
 
-use kiteframe::dsl::{
-    CompiledDefinition, CompiledStatement, CompiledValue, ContextMode, DefinitionKind, Limits,
-    ModelRole, compile, compile_report,
-};
 use kiteframe::{
     CatalogTool, ClosedSchema, EffectKind, RecoverySupport, SessionId, ToolCatalogSnapshot,
     canonical_sha256,
+};
+use kiteframe_dsl::{
+    CompiledDefinition, CompiledStatement, CompiledValue, ContextMode, DefinitionKind, Limits,
+    ModelRole, compile, compile_report,
 };
 use serde_json::json;
 use uuid::Uuid;

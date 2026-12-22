@@ -2,13 +2,13 @@ use std::collections::BTreeSet;
 use std::process::Stdio;
 use std::sync::Arc;
 
-use kiteframe::dsl::{Limits, compile};
 use kiteframe::{
     AcceptedUserTask, AgentSelector, CatalogTool, ClosedSchema, CreateSession, EffectKind,
     GoalContract, HarnessRole, IdempotencyKey, PostgresStore, PrincipalId, PublishedDefinition,
     RecoverySupport, SessionId, SessionView, StartRun, StoreError, SubmitUserTask,
     SuccessCriterion, TaskPreferences, TaskTarget, ToolCatalogSnapshot,
 };
+use kiteframe_dsl::{Limits, compile};
 use serde_json::json;
 use sqlx::{PgPool, postgres::PgPoolOptions};
 mod support;
@@ -708,7 +708,7 @@ async fn restart_reconstructs_principal_scoped_run_and_cursor_replay() {
     assert_eq!(restored_run.root_frame_id, run.root_frame_id);
     assert_eq!(
         restored_run.definition.kind,
-        kiteframe::dsl::DefinitionKind::Workflow,
+        kiteframe_dsl::DefinitionKind::Workflow,
     );
     let events = restarted
         .events_after(session.id.clone(), run.id, 0, 8)

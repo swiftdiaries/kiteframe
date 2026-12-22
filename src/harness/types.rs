@@ -9,7 +9,8 @@ use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::{AgentCommandId, HarnessRole, InvokeHarness, ModelRole, RuntimeHistoryItem};
+use crate::{AgentCommandId, HarnessRole, InvokeHarness, RuntimeHistoryItem};
+use kiteframe_dsl::ModelRole;
 
 pub const HARNESS_PROTOCOL_VERSION: u16 = 1;
 

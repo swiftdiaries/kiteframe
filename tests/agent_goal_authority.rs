@@ -5,7 +5,6 @@ use std::sync::{
     atomic::{AtomicUsize, Ordering},
 };
 
-use kiteframe::dsl::{Limits, compile};
 use kiteframe::{
     AgentCommandView, AgentExecutionView, AgentKernel, AgentLifecycleAction,
     AgentLifecycleAuthorizer, AgentPolicyDecision, AgentRuntime, AgentRuntimeError, AgentSelector,
@@ -17,6 +16,7 @@ use kiteframe::{
     TaskOwnerAuthorizer, TaskPreferences, TaskTarget, ToolCatalogSnapshot, UserTaskId,
     goal_edge_allowed,
 };
+use kiteframe_dsl::{Limits, compile};
 use serde_json::{Value, json};
 use sqlx::PgPool;
 use time::{Duration, OffsetDateTime};
@@ -58,7 +58,7 @@ impl RecordingRuntime {
 impl AgentRuntime for RecordingRuntime {
     fn validate_agent(
         &self,
-        definition: &kiteframe::dsl::CompiledDefinition,
+        definition: &kiteframe_dsl::CompiledDefinition,
     ) -> Result<(), AgentRuntimeError> {
         self.inner.validate_agent(definition)
     }
@@ -81,7 +81,7 @@ struct FailureAsCompletionRuntime {
 impl AgentRuntime for FailureAsCompletionRuntime {
     fn validate_agent(
         &self,
-        definition: &kiteframe::dsl::CompiledDefinition,
+        definition: &kiteframe_dsl::CompiledDefinition,
     ) -> Result<(), AgentRuntimeError> {
         self.inner.validate_agent(definition)
     }

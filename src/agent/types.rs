@@ -1,11 +1,11 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::dsl::ModelRole;
 use crate::{
     ClosedSchema, CriterionAssertion, EvidenceId, GoalContract, IdempotencyKey, SessionId,
     UserTaskId,
 };
+use kiteframe_dsl::ModelRole;
 
 use super::AgentRuntimeError;
 

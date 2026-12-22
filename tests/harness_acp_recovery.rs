@@ -378,8 +378,9 @@ mod fake_acp_boundaries {
     };
     use kiteframe::{
         AgentCommandId, ClosedSchema, GoalProjection, HarnessStructuralLimits, InvokeHarness,
-        ModelRole, PrimitiveValue,
+        PrimitiveValue,
     };
+    use kiteframe_dsl::ModelRole;
     use serde_json::{Value, json};
     use tokio::sync::Notify;
     use uuid::Uuid;
@@ -759,7 +760,6 @@ mod integrated_postgres_fake_restart {
     use std::path::PathBuf;
     use std::sync::Arc;
 
-    use kiteframe::dsl::{Limits, compile};
     use kiteframe::harness::{
         AcpCommand, AcpHarnessPlugin, AcpTestBarrier, AcpTestBarrierPoint, DenyAllHarnessApprovals,
         HarnessRegistry, HarnessRouteTable,
@@ -773,6 +773,7 @@ mod integrated_postgres_fake_restart {
         SuccessCriterion, TaskOwnerAuthorizer, TaskPreferences, TaskTarget, ToolCatalogSnapshot,
         UserTaskId,
     };
+    use kiteframe_dsl::{Limits, compile};
     use serde_json::Value;
     use sqlx::postgres::PgPoolOptions;
     use time::{Duration, OffsetDateTime};

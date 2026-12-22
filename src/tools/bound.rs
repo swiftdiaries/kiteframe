@@ -5,10 +5,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::{
-    CatalogEpochId, FrameId, HashError, IdempotencyKey, PolicyRevision, RunId, SchemaError,
-    SessionId,
-};
+use crate::{FrameId, HashError, IdempotencyKey, PolicyRevision, RunId, SchemaError, SessionId};
+use kiteframe_dsl::CatalogEpochId;
 
 use super::CatalogTool;
 

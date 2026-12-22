@@ -1758,6 +1758,7 @@ dependencies = [
  "futures",
  "http",
  "kiteframe-ai",
+ "kiteframe-dsl",
  "mcp-tools-sdk",
  "reqwest",
  "rmcp",
@@ -1787,6 +1788,17 @@ dependencies = [
  "reqwest",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "kiteframe-dsl"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "serde_json_canonicalizer",
+ "sha2",
+ "uuid",
 ]
 
 [[package]]

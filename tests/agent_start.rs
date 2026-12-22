@@ -3,7 +3,6 @@
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
 
-use kiteframe::dsl::{CompiledDefinition, CompiledSource, Limits, compile, compile_source};
 use kiteframe::{
     AcceptedUserTask, AgentExecutionView, AgentKernel, AgentLifecycleAction,
     AgentLifecycleAuthorizer, AgentPolicyDecision, AgentRuntime, AgentRuntimeError, AgentSelector,
@@ -17,6 +16,7 @@ use kiteframe::{
     SuccessCriterion, TaskLifecycle, TaskOwnerAuthorizer, TaskPreferences, TaskTarget,
     ToolCatalogSnapshot, UserTaskId,
 };
+use kiteframe_dsl::{CompiledDefinition, CompiledSource, Limits, compile, compile_source};
 use serde_json::json;
 use sqlx::PgPool;
 use time::{Duration, OffsetDateTime};

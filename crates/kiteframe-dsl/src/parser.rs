@@ -1345,7 +1345,7 @@ impl Parser {
                 return None;
             };
             self.advance();
-            if !crate::ingress::valid_semantic_name(&event_type) {
+            if !crate::names::semantic_name(&event_type) {
                 self.error(
                     "invalid_agent_event",
                     "event name must be a versioned semantic event string",

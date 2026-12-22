@@ -1,8 +1,5 @@
 use std::collections::BTreeSet;
 
-use kiteframe::dsl::{
-    CompiledDefinition, CompiledType, ContextMode, DefinitionKind, Limits, ModelRole, compile,
-};
 use kiteframe::{
     AcceptedUserTask, AgentExecutionView, AgentRuntime, AgentRuntimeError, AgentSelector,
     CatalogTool, ClosedSchema, CompleteGoal, EffectKind, EvidenceId, GoalContract, GoalPhase,
@@ -12,6 +9,9 @@ use kiteframe::{
     RuntimeHandle, RuntimeHistoryItem, RuntimeHistoryKind, RuntimeStart, RuntimeStateSnapshot,
     SessionId, SubmitUserTask, SuccessCriterion, TaskLifecycle, TaskPreferences, TaskTarget,
     ToolCatalogSnapshot, UserTaskId, validate_transition,
+};
+use kiteframe_dsl::{
+    CompiledDefinition, CompiledType, ContextMode, DefinitionKind, Limits, ModelRole, compile,
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -2058,7 +2058,7 @@ fn validation_requires_each_task_tool_to_match_a_frozen_definition_member() {
     let mut mismatched_member = fixture.definition.clone();
     mismatched_member.tool_bindings[0].descriptor_digest =
         replacement.descriptor_digest().to_owned();
-    mismatched_member.tool_bindings[0].descriptor = replacement;
+    mismatched_member.tool_bindings[0].descriptor = replacement.normalized_descriptor();
 
     for hostile in [absent_from_definition, mismatched_member] {
         assert!(matches!(

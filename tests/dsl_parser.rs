@@ -1,4 +1,4 @@
-use kiteframe::dsl::{
+use kiteframe_dsl::{
     DefinitionAst, DiagnosticSeverity, ParseLimits, StatementAst, TypeAst, ValueRefAst, parse,
     parse_report,
 };

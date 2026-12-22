@@ -1,11 +1,11 @@
 use std::collections::BTreeSet;
 
-use kiteframe::dsl::{
-    CompiledStatement, ContextMode, DefinitionKind, DiagnosticSeverity, Limits, compile,
-    compile_report,
-};
 use kiteframe::{
     CatalogTool, ClosedSchema, EffectKind, RecoverySupport, SessionId, ToolCatalogSnapshot,
+};
+use kiteframe_dsl::{
+    CompiledStatement, ContextMode, DefinitionKind, DiagnosticSeverity, Limits, compile,
+    compile_report,
 };
 use serde_json::json;
 use uuid::Uuid;
@@ -99,7 +99,10 @@ fn compiles_the_support_workflow_with_strict_completion_and_immutable_bindings()
             .tool_bindings
             .iter()
             .all(|binding| binding.catalog_epoch_id == *catalog.epoch_id()
-                && binding.descriptor_digest == binding.descriptor.descriptor_digest())
+                && binding.descriptor_digest
+                    == catalog.tools()[&binding.qualified_name].descriptor_digest()
+                && binding.descriptor
+                    == catalog.tools()[&binding.qualified_name].normalized_descriptor())
     );
 
     let triage = compiled.tasks.get("triage").expect("triage is compiled");

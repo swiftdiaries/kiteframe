@@ -2,7 +2,8 @@ use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{ModelRole, canonical_sha256};
+use crate::canonical_sha256;
+use kiteframe_dsl::ModelRole;
 
 use super::types::{
     HARNESS_PROTOCOL_VERSION, HarnessCapabilities, HarnessCapability, HarnessFailure,

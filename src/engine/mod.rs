@@ -706,7 +706,7 @@ fn permission_resolution_key(
 /// `complete_task` lists the declared outcomes in its schema.
 fn model_request(
     completion: &crate::ClosedSchema,
-    task: &crate::dsl::CompiledTask,
+    task: &kiteframe_dsl::CompiledTask,
     bindings: &Value,
     history: Vec<Value>,
     run_tools: Vec<crate::RunToolBinding>,
@@ -759,7 +759,11 @@ fn current_task_history(history: Vec<Value>) -> Vec<Value> {
 /// optional fields as null, so the schema check judges only what that outcome
 /// declares. A non-null field from another outcome, and any field no outcome
 /// declares, is kept, and the check rejects it.
-fn chosen_outcome_fields(task: &crate::dsl::CompiledTask, outcome: &str, fields: &Value) -> Value {
+fn chosen_outcome_fields(
+    task: &kiteframe_dsl::CompiledTask,
+    outcome: &str,
+    fields: &Value,
+) -> Value {
     let (Some(declared), Some(sent)) = (task.completion.outcomes.get(outcome), fields.as_object())
     else {
         return fields.clone();
@@ -779,7 +783,7 @@ fn chosen_outcome_fields(task: &crate::dsl::CompiledTask, outcome: &str, fields:
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect::<serde_json::Map<_, _>>();
     for (name, ty) in declared {
-        if matches!(ty, crate::dsl::CompiledType::Optional(_)) && !chosen.contains_key(name) {
+        if matches!(ty, kiteframe_dsl::CompiledType::Optional(_)) && !chosen.contains_key(name) {
             chosen.insert(name.clone(), Value::Null);
         }
     }
@@ -828,14 +832,14 @@ fn action_from_item(item: &Value) -> Option<ModelAction> {
 #[cfg(test)]
 mod tests {
     use crate::agent::completion_result_schema;
-    use crate::dsl::{Limits, compile};
     use crate::harness::validate_schema_completion;
     use crate::{SessionId, ToolCatalogSnapshot};
     use kiteframe_ai::ModelRequest;
+    use kiteframe_dsl::{Limits, compile};
     use serde_json::{Value, json};
     use uuid::Uuid;
 
-    fn workflow() -> crate::dsl::CompiledDefinition {
+    fn workflow() -> kiteframe_dsl::CompiledDefinition {
         let catalog = ToolCatalogSnapshot::new(SessionId::new(Uuid::nil()), Uuid::from_u128(4), [])
             .expect("catalog");
         compile(
@@ -853,7 +857,7 @@ task t(question: string) -> string {
         .expect("compile")
     }
 
-    fn request(workflow: &crate::dsl::CompiledDefinition, history: Vec<Value>) -> ModelRequest {
+    fn request(workflow: &kiteframe_dsl::CompiledDefinition, history: Vec<Value>) -> ModelRequest {
         let task = &workflow.tasks["t"];
         let completion =
             completion_result_schema(&task.completion, workflow).expect("completion schema");
@@ -867,7 +871,7 @@ task t(question: string) -> string {
     }
 
     /// Runs a completion through the same steps `run_model_turn` takes.
-    fn accepts(workflow: &crate::dsl::CompiledDefinition, outcome: &str, fields: Value) -> bool {
+    fn accepts(workflow: &kiteframe_dsl::CompiledDefinition, outcome: &str, fields: Value) -> bool {
         let task = &workflow.tasks["t"];
         let completion =
             completion_result_schema(&task.completion, workflow).expect("completion schema");

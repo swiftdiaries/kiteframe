@@ -4,7 +4,6 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use kiteframe::dsl::{Limits, compile};
 use kiteframe::harness::{
     DenyAllHarnessApprovals, HarnessInvocationId, HarnessProfile, HarnessRegistry,
     builtin_harness_profile,
@@ -25,6 +24,7 @@ use kiteframe::{
     WaitForEvent, canonical_sha256,
 };
 use kiteframe_ai::{ModelClient, ModelError, ModelRequest, ModelResponse};
+use kiteframe_dsl::{Limits, compile};
 use serde_json::{Value, json};
 use sqlx::postgres::PgPoolOptions;
 use sqlx::{PgPool, Row};

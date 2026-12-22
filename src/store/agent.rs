@@ -3,17 +3,18 @@ use sqlx::{Postgres, Row, Transaction, postgres::PgRow};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 use crate::agent::principal_resumed_event_id;
-use crate::dsl::{CompiledAgent, CompiledDefinition, CompiledToolBinding, DefinitionKind};
 use crate::{
-    AgentCommandId, AgentExecutionView, AgentStartCommit, BlockGoal, CancelUserTask,
-    CatalogEpochId, CatalogTool, ClaimAgentCommand, CompleteAgentCommand, CompleteGoal, EvidenceId,
-    EvidenceRecord, EvidenceSourceIdentity, FailAgentCommand, GoalBlocker, GoalContract, GoalPhase,
-    IdempotencyKey, KernelCommand, KernelCommandPayload, KiteAgentRuntime, KiteFrameState,
-    KiteRuntimeState, OperationalStatus, PauseUserTask, PolicyRevision, PrincipalId,
-    ResumeUserTask, RuntimeCeilings, RuntimeCommandKey, RuntimeDisposition, RuntimeEvent,
-    RuntimeStateSnapshot, RuntimeTransition, SessionId, StartAgent, TaskLifecycle, UserTaskId,
-    canonical_sha256, goal_edge_allowed, validate_transition,
+    AgentCommandId, AgentExecutionView, AgentStartCommit, BlockGoal, CancelUserTask, CatalogTool,
+    ClaimAgentCommand, CompleteAgentCommand, CompleteGoal, EvidenceId, EvidenceRecord,
+    EvidenceSourceIdentity, FailAgentCommand, GoalBlocker, GoalContract, GoalPhase, IdempotencyKey,
+    KernelCommand, KernelCommandPayload, KiteAgentRuntime, KiteFrameState, KiteRuntimeState,
+    OperationalStatus, PauseUserTask, PolicyRevision, PrincipalId, ResumeUserTask, RuntimeCeilings,
+    RuntimeCommandKey, RuntimeDisposition, RuntimeEvent, RuntimeStateSnapshot, RuntimeTransition,
+    SessionId, StartAgent, TaskLifecycle, UserTaskId, canonical_sha256, goal_edge_allowed,
+    validate_transition,
 };
+use kiteframe_dsl::CatalogEpochId;
+use kiteframe_dsl::{CompiledAgent, CompiledDefinition, CompiledToolBinding, DefinitionKind};
 
 use super::{
     AgentCommandContext, AgentCommandState, AgentCommandView, AgentRecoveryReport, AgentStartSeed,
@@ -3763,7 +3764,7 @@ fn compiled_tool_bindings(value: &Value) -> Result<Vec<CompiledToolBinding>, Sto
                 qualified_name: stored.qualified_name,
                 catalog_epoch_id: stored.catalog_epoch_id,
                 descriptor_digest: stored.descriptor_digest,
-                descriptor,
+                descriptor: stored.descriptor,
             })
         })
         .collect()
@@ -3969,11 +3970,11 @@ fn snapshot_integrity_error() -> StoreError {
 #[cfg(test)]
 mod reconciliation_tests {
     use super::*;
-    use crate::dsl::CompiledType;
     use crate::{
         AgentCommandId, ClosedSchema, KiteFrameId, KiteFrameSnapshot, RequestApproval,
         RuntimeStateSnapshot, WaitForEvent,
     };
+    use kiteframe_dsl::CompiledType;
     use serde_json::json;
     use uuid::Uuid;
 
