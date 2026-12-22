@@ -12,12 +12,10 @@ mod session_close;
 
 pub(crate) use agent::HARNESS_DISPATCHER_CLAIMANT;
 pub use models::{
-    AcceptedUserTask, ActiveExecution, AgentCommandContext, AgentCommandState, AgentCommandView,
-    AgentRecoveryReport, AgentStartCommit, AgentStartSeed, AgentTaskEvent, AgentTaskEventKind,
-    Bindings, CreateSession, FrameCommand, HarnessInvocationEventRecord, HarnessInvocationState,
-    HarnessInvocationView, HarnessPluginRegistration, ModelAttempt, NewChild, NewPermissionRequest,
-    PendingPermission, PolicyUpdate, PrepareHarnessInvocation, PublishedDefinition, Question,
-    RecoverableToolCall, RunEvent, RunState, RunToolBinding, RunView, RunnableFrame, SessionView,
-    StartRun, StoreError, StoreLimits, SuspensionFrame, ToolCallIntent,
+    ActiveExecution, Bindings, CreateSession, FrameCommand, HarnessInvocationEventRecord,
+    HarnessPluginRegistration, ModelAttempt, NewChild, NewPermissionRequest, PendingPermission,
+    PolicyUpdate, PrepareHarnessInvocation, Question, RecoverableToolCall, RunEvent, RunState,
+    RunToolBinding, RunView, RunnableFrame, SessionView, StartRun, StoreError, StoreLimits,
+    SuspensionFrame, ToolCallIntent,
 };
 pub use postgres::PostgresStore;

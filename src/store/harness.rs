@@ -2,16 +2,16 @@ use serde_json::Value;
 use sqlx::{Postgres, Row, Transaction, postgres::PgRow};
 
 use crate::harness::{
-    HarnessEventEnvelope, HarnessInvocationId, HarnessProfileId, HarnessTransport,
-    canonical_builtin_unavailable_terminal_payload, canonical_outcome_unknown_terminal_payload,
-    canonical_pre_accept_exhaustion_payload, terminal_idempotency_key,
+    HarnessEventEnvelope, HarnessInvocationId, HarnessInvocationState, HarnessInvocationView,
+    HarnessProfileId, HarnessTransport, canonical_builtin_unavailable_terminal_payload,
+    canonical_outcome_unknown_terminal_payload, canonical_pre_accept_exhaustion_payload,
+    terminal_idempotency_key,
 };
 use crate::{AgentCommandId, RuntimeEvent, UserTaskId, canonical_sha256};
 
 use super::{
-    HarnessInvocationEventRecord, HarnessInvocationState, HarnessInvocationView,
-    HarnessPluginRegistration, PostgresStore, PrepareHarnessInvocation, StoreError,
-    models::harness_event_from_value,
+    HarnessInvocationEventRecord, HarnessPluginRegistration, PostgresStore,
+    PrepareHarnessInvocation, StoreError, models::harness_event_from_value,
 };
 
 const DEFAULT_MAX_PRE_ACCEPT_ATTEMPTS: u64 = 3;
@@ -1266,7 +1266,9 @@ fn registration_from_row(row: &PgRow) -> Result<HarnessPluginRegistration, Store
 }
 
 fn harness_invocation_from_row(row: &PgRow) -> Result<HarnessInvocationView, StoreError> {
-    let state = HarnessInvocationState::parse(row.get("state"))?;
+    let state = HarnessInvocationState::parse(row.get("state")).ok_or_else(|| {
+        StoreError::InvalidData("harness invocation state is malformed".to_owned())
+    })?;
     let terminal: bool = row.get("terminal");
     let terminal_request_digest: Option<String> = row.get("terminal_request_digest");
     let terminal_payload: Option<Value> = row.get("terminal_payload");
@@ -1623,8 +1625,10 @@ mod tests {
         terminal_state_matches_command_winner, validate_command_revision_replay,
         validate_harness_pre_accept_exhaustion_receipt, validate_invocation_identity_replay,
     };
-    use crate::harness::{HarnessInvocationId, HarnessProfileId};
-    use crate::store::{HarnessInvocationState, HarnessInvocationView, PrepareHarnessInvocation};
+    use crate::harness::{
+        HarnessInvocationId, HarnessInvocationState, HarnessInvocationView, HarnessProfileId,
+    };
+    use crate::store::PrepareHarnessInvocation;
     use crate::{AgentCommandId, EvidenceId, RuntimeCommandKey, RuntimeEvent, StoreError};
 
     #[test]

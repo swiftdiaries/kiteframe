@@ -312,7 +312,7 @@ impl HarnessAcceptanceBarrier for PostgresHarnessAcceptanceBarrier {
             .mark_harness_prompt_accepted(&self.invocation_id, self.expected_attempt)
             .await
             .map_err(|error| HarnessFailure::new("harness_outcome_unknown", error.to_string()))?;
-        if invocation.state == crate::store::HarnessInvocationState::Cancelled {
+        if invocation.state == super::HarnessInvocationState::Cancelled {
             return Err(HarnessFailure::new(
                 "harness_cancelled",
                 "harness command was cancelled before prompt acceptance",

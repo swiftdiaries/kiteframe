@@ -3,14 +3,12 @@ use sqlx::{PgPool, Row, postgres::PgPoolOptions};
 
 use crate::dsl::{CompiledAgent, CompiledDefinition, DefinitionKind};
 use crate::{
-    CatalogEpochId, CatalogTool, GoalContract, PolicyRevision, PrincipalId, SessionId,
-    SubmitUserTask, TaskPreferences, TaskTarget, ToolCatalogSnapshot, UserTaskId, canonical_sha256,
+    AcceptedUserTask, CatalogEpochId, CatalogTool, GoalContract, PolicyRevision, PrincipalId,
+    PublishedDefinition, SessionId, SubmitUserTask, TaskPreferences, TaskTarget,
+    ToolCatalogSnapshot, UserTaskId, canonical_sha256,
 };
 
-use super::{
-    AcceptedUserTask, CreateSession, PolicyUpdate, PublishedDefinition, RunState, RunView,
-    SessionView, StartRun, StoreError,
-};
+use super::{CreateSession, PolicyUpdate, RunState, RunView, SessionView, StartRun, StoreError};
 
 pub struct PostgresStore {
     pool: PgPool,

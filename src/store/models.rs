@@ -3,16 +3,13 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use thiserror::Error;
 
-use crate::dsl::{CompiledDefinition, DefinitionKind};
 use crate::harness::{
     HARNESS_PROTOCOL_VERSION, HarnessInvocationEvent, HarnessInvocationId, HarnessProfileId,
     HarnessTransport,
 };
 use crate::{
-    AgentCommandId, AgentExecutionView, AgentPolicyDecision, CatalogEpochId, FrameId, GoalContract,
-    IdempotencyKey, KernelCommandPayload, PolicyRevision, PrincipalId, RunId, RuntimeCeilings,
-    RuntimeCommandKey, RuntimeTransition, SessionId, StartAgent, TaskPreferences, TaskTarget,
-    UserTaskId, canonical_sha256,
+    AgentCommandId, CatalogEpochId, FrameId, IdempotencyKey, PolicyRevision, PrincipalId,
+    PublishedDefinition, RunId, RuntimeCeilings, SessionId, canonical_sha256,
 };
 
 #[derive(Clone, Debug)]
@@ -50,69 +47,6 @@ pub struct HarnessPluginRegistration {
     pub source_revision: String,
     pub transport: HarnessTransport,
     pub enabled: bool,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum HarnessInvocationState {
-    Prepared,
-    Started,
-    Accepted,
-    Completed,
-    Cancelled,
-    Failed,
-    OutcomeUnknown,
-}
-
-impl HarnessInvocationState {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Prepared => "prepared",
-            Self::Started => "started",
-            Self::Accepted => "accepted",
-            Self::Completed => "completed",
-            Self::Cancelled => "cancelled",
-            Self::Failed => "failed",
-            Self::OutcomeUnknown => "outcome_unknown",
-        }
-    }
-
-    pub fn parse(value: &str) -> Result<Self, StoreError> {
-        match value {
-            "prepared" => Ok(Self::Prepared),
-            "started" => Ok(Self::Started),
-            "accepted" => Ok(Self::Accepted),
-            "completed" => Ok(Self::Completed),
-            "cancelled" => Ok(Self::Cancelled),
-            "failed" => Ok(Self::Failed),
-            "outcome_unknown" => Ok(Self::OutcomeUnknown),
-            _ => Err(StoreError::InvalidData(
-                "harness invocation state is malformed".to_owned(),
-            )),
-        }
-    }
-
-    pub const fn is_terminal(self) -> bool {
-        matches!(
-            self,
-            Self::Completed | Self::Cancelled | Self::Failed | Self::OutcomeUnknown
-        )
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct HarnessInvocationView {
-    pub invocation_id: HarnessInvocationId,
-    pub command_id: AgentCommandId,
-    pub command_revision: u64,
-    pub profile_id: HarnessProfileId,
-    pub profile_digest: String,
-    pub payload_digest: String,
-    pub state: HarnessInvocationState,
-    pub attempt: u64,
-    pub prompt_accepted: bool,
-    pub terminal: bool,
-    pub terminal_request_digest: Option<String>,
-    pub terminal_payload: Option<serde_json::Value>,
 }
 
 pub struct PrepareHarnessInvocation<'a> {
@@ -190,120 +124,6 @@ pub(crate) fn harness_event_from_value(value: Value) -> Result<HarnessInvocation
         .map_err(|_| StoreError::InvalidData("harness invocation event is malformed".to_owned()))
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum AgentCommandState {
-    Pending,
-    Claimed,
-    Completed,
-    Failed,
-    Cancelled,
-}
-
-#[derive(Clone, Debug)]
-pub struct AgentCommandView {
-    pub id: AgentCommandId,
-    pub task_id: UserTaskId,
-    pub key: RuntimeCommandKey,
-    pub ordinal: u16,
-    pub schema_version: u16,
-    pub payload: KernelCommandPayload,
-    pub payload_digest: String,
-    pub state: AgentCommandState,
-    pub revision: u64,
-    pub claimant: Option<String>,
-}
-
-#[derive(Clone, Debug)]
-pub struct AgentCommandContext {
-    pub execution: AgentExecutionView,
-    pub definition: CompiledDefinition,
-    pub command: AgentCommandView,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct AgentRecoveryReport {
-    pub pending: u64,
-    pub claimed: u64,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum AgentTaskEventKind {
-    AgentStarted,
-    CommandClaimed,
-    RuntimeTransitionCommitted,
-    RuntimeCommandUnavailable,
-    GoalCompleted,
-    GoalBlocked,
-    TaskPaused,
-    TaskResumed,
-    TaskCancelled,
-    TaskFailed,
-    TaskSucceeded,
-}
-
-impl AgentTaskEventKind {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::AgentStarted => "agent.started",
-            Self::CommandClaimed => "command.claimed",
-            Self::RuntimeTransitionCommitted => "runtime.transition_committed",
-            Self::RuntimeCommandUnavailable => "runtime.command_unavailable",
-            Self::GoalCompleted => "goal.completed",
-            Self::GoalBlocked => "goal.blocked",
-            Self::TaskPaused => "task.paused",
-            Self::TaskResumed => "task.resumed",
-            Self::TaskCancelled => "task.cancelled",
-            Self::TaskFailed => "task.failed",
-            Self::TaskSucceeded => "task.succeeded",
-        }
-    }
-
-    pub fn parse(value: &str) -> Result<Self, StoreError> {
-        match value {
-            "agent.started" => Ok(Self::AgentStarted),
-            "command.claimed" => Ok(Self::CommandClaimed),
-            "runtime.transition_committed" => Ok(Self::RuntimeTransitionCommitted),
-            "runtime.command_unavailable" => Ok(Self::RuntimeCommandUnavailable),
-            "goal.completed" => Ok(Self::GoalCompleted),
-            "goal.blocked" => Ok(Self::GoalBlocked),
-            "task.paused" => Ok(Self::TaskPaused),
-            "task.resumed" => Ok(Self::TaskResumed),
-            "task.cancelled" => Ok(Self::TaskCancelled),
-            "task.failed" => Ok(Self::TaskFailed),
-            "task.succeeded" => Ok(Self::TaskSucceeded),
-            _ => Err(StoreError::InvalidData(
-                "agent task event kind is malformed".to_owned(),
-            )),
-        }
-    }
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct AgentTaskEvent {
-    pub sequence: u64,
-    pub kind: AgentTaskEventKind,
-    pub metadata: serde_json::Value,
-    pub task_revision: u64,
-    pub goal_revision: u64,
-    pub created_at: time::OffsetDateTime,
-}
-
-#[derive(Clone, Debug)]
-pub struct AgentStartSeed {
-    pub execution: AgentExecutionView,
-    pub definition: CompiledDefinition,
-}
-
-pub struct AgentStartCommit<'a> {
-    pub principal: &'a PrincipalId,
-    pub request: &'a StartAgent,
-    pub frozen_definition_id: uuid::Uuid,
-    pub frozen_definition_hash: &'a str,
-    pub policy: &'a AgentPolicyDecision,
-    pub transition: &'a RuntimeTransition,
-    pub ceilings: &'a RuntimeCeilings,
-}
-
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SessionView {
     pub id: SessionId,
@@ -321,29 +141,6 @@ pub struct PolicyUpdate {
     pub idempotency_key: String,
     pub typed_source: Value,
     pub compiled_cedar: String,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct PublishedDefinition {
-    pub id: uuid::Uuid,
-    pub kind: DefinitionKind,
-    pub name: String,
-    pub version: u32,
-    pub definition_hash: String,
-}
-
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct AcceptedUserTask {
-    pub id: UserTaskId,
-    pub session_id: SessionId,
-    pub principal: PrincipalId,
-    pub definition: PublishedDefinition,
-    pub target: TaskTarget,
-    pub preferences: TaskPreferences,
-    pub goal: GoalContract,
-    pub goal_digest: String,
-    pub revision: u64,
-    pub created_at: time::OffsetDateTime,
 }
 
 #[derive(Clone, Debug, Deserialize)]

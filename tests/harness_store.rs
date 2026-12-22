@@ -5,12 +5,9 @@ use kiteframe::{
     AgentCommandId, CreateSession, PostgresStore, PrincipalId, SessionId, StoreError, UserTaskId,
     harness::{
         HarnessApprovalDecision, HarnessEventEnvelope, HarnessInvocationEvent, HarnessInvocationId,
-        HarnessProfileId, HarnessTransport,
+        HarnessInvocationState, HarnessInvocationView, HarnessProfileId, HarnessTransport,
     },
-    store::{
-        HarnessInvocationEventRecord, HarnessInvocationState, HarnessInvocationView,
-        HarnessPluginRegistration, PrepareHarnessInvocation,
-    },
+    store::{HarnessInvocationEventRecord, HarnessPluginRegistration, PrepareHarnessInvocation},
 };
 use serde_json::json;
 use sqlx::{PgPool, postgres::PgPoolOptions};
