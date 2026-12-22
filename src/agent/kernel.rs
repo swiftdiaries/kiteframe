@@ -1,11 +1,13 @@
 use std::sync::Arc;
 
+use crate::harness::{HarnessApprovalBroker, HarnessRegistry, HarnessRouteTable, HarnessTransport};
 use crate::{
-    AcceptedUserTask, AgentCommandContext, AgentCommandState, AgentExecutionView,
-    AgentRecoveryReport, CancelUserTask, CompleteAgentCommand, FailAgentCommand, GoalPhase,
-    KernelCommand, KernelCommandPayload, OperationalStatus, PauseUserTask, PolicyRevision,
-    PostgresStore, PrincipalId, ResumeUserTask, RuntimeCeilings, RuntimeEvent, RuntimeTransition,
-    StartAgent, StoreError, TaskLifecycle, validate_transition,
+    AcceptedUserTask, AgentCommandContext, AgentCommandDispatcher, AgentCommandState,
+    AgentExecutionView, AgentRecoveryReport, CancelUserTask, CompleteAgentCommand,
+    DenyContextArtifactContentLoader, FailAgentCommand, GoalPhase, KernelCommand,
+    KernelCommandPayload, OperationalStatus, PauseUserTask, PolicyRevision, PostgresStore,
+    PrincipalId, ResumeUserTask, RuntimeCeilings, RuntimeEvent, RuntimeTransition, StartAgent,
+    StoreError, TaskLifecycle, validate_transition,
 };
 
 use super::{
@@ -429,6 +431,38 @@ impl AgentKernel {
         request: CancelUserTask,
     ) -> Result<AgentExecutionView, StoreError> {
         self.store.cancel_user_task(principal, request).await
+    }
+
+    #[must_use]
+    pub fn with_harness_registry(
+        self: Arc<Self>,
+        registry: Arc<HarnessRegistry>,
+        approvals: Arc<dyn HarnessApprovalBroker>,
+    ) -> AgentCommandDispatcher {
+        let builtin = registry
+            .sole_profile_id_for_transport(HarnessTransport::Builtin)
+            .expect("one built-in harness profile must be registered");
+        self.with_harness_registry_routes(
+            registry,
+            approvals,
+            HarnessRouteTable::new(builtin.clone(), builtin),
+        )
+    }
+
+    #[must_use]
+    pub fn with_harness_registry_routes(
+        self: Arc<Self>,
+        registry: Arc<HarnessRegistry>,
+        approvals: Arc<dyn HarnessApprovalBroker>,
+        routes: HarnessRouteTable,
+    ) -> AgentCommandDispatcher {
+        AgentCommandDispatcher::new(
+            self,
+            registry,
+            approvals,
+            routes,
+            Arc::new(DenyContextArtifactContentLoader),
+        )
     }
 }
 
