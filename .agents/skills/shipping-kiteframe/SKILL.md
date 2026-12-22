@@ -36,7 +36,7 @@ Gate: no reproduced finding is left unfixed. Findings you judge out of scope go 
 
 Both scripts need a clean worktree, because the harness embeds `KITEFRAME_SOURCE_REVISION` as its provenance, and that commit must name exactly the tree that was built. They print their progress; run them with shell_command and follow with shell_command_status.
 
-1. Run `.agents/skills/shipping-kiteframe/scripts/verify.sh`. It runs CI's Rust job here: fmt, clippy, the full test suite, the Slice 4 release gate, and the Python and TypeScript clients against the compiled harness, each database step on its own isolated PostgreSQL 16 database. It also fails when a live client test was skipped or never defined.
+1. Run `.agents/skills/shipping-kiteframe/scripts/verify.sh`. It runs `tools/check full`, which is CI's Rust job: fmt, clippy, the full test suite, the Slice 4 release gate, and the Python and TypeScript clients against the compiled harness, each database step on its own isolated PostgreSQL 16 database. It also fails when a live client test was skipped or never defined.
 2. Run `.agents/skills/shipping-kiteframe/scripts/deploy.sh`. It builds the release harness with `--locked`, as `.amp/box.yaml` does, runs it as the supervised orb service `kiteframe-harness` in remote ACP mode behind a portal, and smoke-tests the live server: health, readiness, an unauthenticated request that must be refused, and the TypeScript remote integration suite. It checks that the process serving the port is the binary it just built, and prints the portal URL. It deploys only to the orb; Ship never runs `amp boxes deploy`.
 
 When the change adds behavior a client or operator can reach, also exercise that behavior against the deployed harness, not only through the suites.

@@ -179,21 +179,22 @@ build against the completed boundary without depending on these future seams.
 
 ## Development verification
 
-Configure `DATABASE_URL` in the ignored worktree-local `.env`, install the
-locked client dependencies, and run the complete checks from the repository
-root. Some tests start the harness binary, so the build also needs
-`KITEFRAME_SOURCE_REVISION` (see [Local stdio](#local-stdio)). A test build
-from uncommitted changes still uses `HEAD`; never ship that binary.
+Run the checks from the repository root. `tools/check` runs fmt, clippy,
+unit tests, the test files your branch changed, and the checks for any client
+you touched. `tools/check full` runs everything CI runs, each database step
+against its own isolated PostgreSQL 16 database. Both read `DATABASE_URL`
+from the ignored worktree-local `.env` when it exists; it must point at a
+PostgreSQL 16 server where the user can create databases.
 
 ```console
-set -a; source .env; set +a
-export KITEFRAME_SOURCE_REVISION="$(git rev-parse HEAD)"
-cargo fmt --all -- --check
-cargo clippy --all-targets --all-features -- -D warnings
-cargo test --all-features
-cd clients/python && uv run ruff check . && uv run pyright && uv run pytest
-cd ../typescript && bun run typecheck && bun test && bun run build
+tools/check                     # while iterating
+tools/check task_store          # also run named test targets
+tools/check full                # before opening a pull request
 ```
+
+Some tests start the harness binary, so `tools/check` sets
+`KITEFRAME_SOURCE_REVISION` to `HEAD` (see [Local stdio](#local-stdio)). A
+test build from uncommitted changes still uses `HEAD`; never ship that binary.
 
 ## License
 
