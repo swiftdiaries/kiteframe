@@ -14,8 +14,8 @@ use harness_conformance::{
     RecordingTerminalJournal, assert_normative_harness,
 };
 use kiteframe::harness::{
-    AcpCommand, AcpHarnessPlugin, AcpLimits, AcpStdioClient, AcpTestBarrier, AcpTestBarrierPoint,
-    HarnessAcceptanceBarrier, HarnessApprovalBroker, HarnessApprovalDecision,
+    AcpCommand, AcpError, AcpHarnessPlugin, AcpLimits, AcpStdioClient, AcpTestBarrier,
+    AcpTestBarrierPoint, HarnessAcceptanceBarrier, HarnessApprovalBroker, HarnessApprovalDecision,
     HarnessApprovalRequest, HarnessCapability, HarnessEventEnvelope, HarnessEventSink,
     HarnessFailure, HarnessInvocationId, HarnessInvocationRequest, HarnessProfile,
     HarnessProfileId, HarnessRegistry, HarnessTerminal, HarnessTransport,
@@ -1247,8 +1247,13 @@ async fn shutdown_timeout_kills_child_and_releases_blocked_writes() {
     let script = write_script(&json!([{"sleepMillis":5000}]));
     let workspace = std::env::temp_dir().join(format!("kiteframe-acp-{}", Uuid::now_v7()));
     std::fs::create_dir_all(&workspace).unwrap();
+    let blocked_write = Arc::new(AcpTestBarrier::new(
+        "probe",
+        AcpTestBarrierPoint::WriteBlocked,
+    ));
+    let shutdown_grace = Duration::from_millis(50);
     let client = Arc::new(
-        AcpStdioClient::spawn(
+        AcpStdioClient::spawn_with_test_barrier(
             &AcpCommand {
                 program: PathBuf::from(env!("CARGO_BIN_EXE_kiteframe-fake-acp")),
                 args: vec![],
@@ -1257,13 +1262,14 @@ async fn shutdown_timeout_kills_child_and_releases_blocked_writes() {
             &workspace,
             AcpLimits {
                 max_frame_bytes: 64 * 1024,
-                shutdown_grace: Duration::from_millis(50),
+                shutdown_grace,
                 max_pre_accept_attempts: 1,
             },
             &BTreeMap::from([(
                 OsString::from("KITEFRAME_FAKE_ACP_SCRIPT"),
                 script.as_os_str().to_owned(),
             )]),
+            blocked_write.clone(),
         )
         .await
         .unwrap(),
@@ -1279,14 +1285,32 @@ async fn shutdown_timeout_kills_child_and_releases_blocked_writes() {
                 .await
         }));
     }
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    // The child sleeps without reading, so the stdin pipe fills and a probe
+    // write blocks; shutdown is queued behind it from then on.
+    tokio::time::timeout(Duration::from_secs(5), blocked_write.wait_until_entered())
+        .await
+        .expect("a probe write must block on the child's full stdin pipe");
+    // The bound is the behavior under test: shutdown must give up after its
+    // grace period (plus bounded kill and join cleanup) instead of waiting for
+    // the blocked write or the child's 5 s sleep. 2 s is far above the 50 ms
+    // grace and far below the child's sleep.
     let started = tokio::time::Instant::now();
-    assert!(client.shutdown().await.is_err());
-    assert!(started.elapsed() < Duration::from_millis(500));
+    let shutdown = client.shutdown().await;
+    let elapsed = started.elapsed();
+    assert!(
+        matches!(shutdown, Err(AcpError::Limit(_))),
+        "shutdown must fail on its grace timeout: {shutdown:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "shutdown took {elapsed:?} with a {shutdown_grace:?} grace"
+    );
     for write in writes {
-        let _ = tokio::time::timeout(Duration::from_millis(500), write)
+        let result = tokio::time::timeout(Duration::from_secs(2), write)
             .await
-            .expect("blocked writer task must be joined or released");
+            .expect("blocked writer task must be released by shutdown")
+            .expect("join writer task");
+        assert!(result.is_err(), "a write must not succeed: {result:?}");
     }
     let _ = std::fs::remove_dir_all(workspace);
 }

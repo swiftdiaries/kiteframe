@@ -37,6 +37,9 @@ pub enum AcpTestBarrierPoint {
     BeforeAcceptance,
     EofBeforeShutdownClaim,
     BeforeAdapterShutdown,
+    /// Records, without pausing, that a frame's write to the child's stdin
+    /// could not complete at once because the pipe is full.
+    WriteBlocked,
 }
 
 #[cfg(feature = "test-support")]
@@ -148,6 +151,17 @@ impl AcpTestBarrier {
         while !self.released.load(Ordering::Acquire) {
             self.release_notify.notified().await;
         }
+    }
+
+    fn record_write_blocked(&self, method: &str) {
+        if !self.active.load(Ordering::Acquire)
+            || self.method != method
+            || self.point != AcpTestBarrierPoint::WriteBlocked
+        {
+            return;
+        }
+        self.entered.store(true, Ordering::Release);
+        self.entered_notify.notify_waiters();
     }
 
     pub(crate) async fn pause_before_adapter_shutdown(&self) {
@@ -979,6 +993,21 @@ async fn writer_task(
                     continue;
                 }
                 let result = async {
+                    #[cfg(feature = "test-support")]
+                    {
+                        let mut write = std::pin::pin!(stdin.write_all(&bytes));
+                        std::future::poll_fn(|context| {
+                            let poll = write.as_mut().poll(context);
+                            if poll.is_pending()
+                                && let Some(barrier) = &test_barrier
+                            {
+                                barrier.record_write_blocked(&method);
+                            }
+                            poll
+                        })
+                        .await?;
+                    }
+                    #[cfg(not(feature = "test-support"))]
                     stdin.write_all(&bytes).await?;
                     stdin.flush().await
                 }

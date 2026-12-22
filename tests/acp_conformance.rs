@@ -1177,6 +1177,31 @@ fn one_connection_cannot_switch_protocol_versions() {
     ));
 }
 
+/// Waits until another backend is waiting on a lock held by one of
+/// `holders`, and returns that backend's pid.
+async fn wait_for_lock_waiter(pool: &sqlx::PgPool, holders: &[i32], what: &str) -> i32 {
+    let find_waiter = || {
+        sqlx::query_scalar::<_, i32>(
+            "SELECT pid FROM pg_stat_activity \
+             WHERE wait_event_type = 'Lock' AND NOT pid = ANY($1) \
+               AND pg_blocking_pids(pid) && $1 \
+             ORDER BY pid LIMIT 1",
+        )
+        .bind(holders)
+        .fetch_optional(pool)
+    };
+    let waiter = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if let Some(pid) = find_waiter().await.expect("inspect lock waiters") {
+                break pid;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    waiter.unwrap_or_else(|_| panic!("{what}; no backend waited on a lock held by {holders:?}"))
+}
+
 #[tokio::test]
 async fn dispatcher_owns_durable_session_lifecycle_and_principal_binding() {
     use std::sync::Arc;
@@ -1188,6 +1213,7 @@ async fn dispatcher_owns_durable_session_lifecycle_and_principal_binding() {
         PublishDefinition, ResumeSession,
     };
     use kiteframe_ai::{ModelClient, ModelError, ModelRequest, ModelResponse};
+    use sqlx::Row;
 
     struct UnusedModel;
 
@@ -1500,35 +1526,52 @@ async fn dispatcher_owns_durable_session_lifecycle_and_principal_binding() {
     );
 
     let mut run_blocker = store.pool().begin().await.expect("run blocker transaction");
+    let blocker_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *run_blocker)
+        .await
+        .expect("run blocker backend");
     sqlx::query("SELECT id FROM runs WHERE id = $1 FOR UPDATE")
         .bind(*run.id.as_uuid())
         .execute(&mut *run_blocker)
         .await
         .expect("block run lock");
+    let cancel_key = format!("concurrent-cancel-{}", Uuid::now_v7());
     let cancel = store.cancel_run(
         run.id.clone(),
         run.revision,
         Some("operator request".to_owned()),
-        format!("concurrent-cancel-{}", Uuid::now_v7()),
+        cancel_key.clone(),
     );
-    let close_after_cancel_starts = async {
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        application
-            .dispatch(
-                &alice_context,
-                ApplicationCommand::CloseSession(CloseSession {
-                    session_id: created.view.id.clone(),
-                }),
+    // Order the race on PostgreSQL's own lock queue: cancel waits on the held
+    // run lock, then close waits behind it, and only then is the lock released.
+    let close_after_cancel_waits = async {
+        let cancel_pid = wait_for_lock_waiter(
+            store.pool(),
+            &[blocker_pid],
+            "cancel must wait on the held run lock",
+        )
+        .await;
+        let close = application.dispatch(
+            &alice_context,
+            ApplicationCommand::CloseSession(CloseSession {
+                session_id: created.view.id.clone(),
+            }),
+        );
+        let release_after_close_waits = async {
+            wait_for_lock_waiter(
+                store.pool(),
+                &[blocker_pid, cancel_pid],
+                "close must wait on the run lock behind cancel",
             )
-            .await
+            .await;
+            run_blocker.commit().await.expect("release run lock");
+        };
+        let (close_result, ()) = tokio::join!(close, release_after_close_waits);
+        close_result
     };
-    let release_run = async {
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-        run_blocker.commit().await.expect("release run lock");
-    };
-    let (cancel_result, close_result, ()) =
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            tokio::join!(cancel, close_after_cancel_starts, release_run)
+    let (cancel_result, close_result) =
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            tokio::join!(cancel, close_after_cancel_waits)
         })
         .await
         .expect("store cancel and session close must not deadlock");
@@ -1537,6 +1580,27 @@ async fn dispatcher_owns_durable_session_lifecycle_and_principal_binding() {
         matches!(close_result, Ok(ApplicationResult::Closed)),
         "close failed: {close_result:?}"
     );
+    // Cancel was first in the lock queue, so its cancellation is the one
+    // committed, and close cancels nothing twice.
+    let cancellation = sqlx::query(
+        "SELECT cancellation_idempotency_key, cancellation_reason, \
+                (SELECT COUNT(*) FROM events e WHERE e.run_id = r.id AND e.kind = 'run.cancelled') \
+                    AS cancelled_events \
+         FROM runs r WHERE r.id = $1",
+    )
+    .bind(*run.id.as_uuid())
+    .fetch_one(store.pool())
+    .await
+    .expect("run cancellation");
+    assert_eq!(
+        cancellation.get::<Option<String>, _>("cancellation_idempotency_key"),
+        Some(cancel_key)
+    );
+    assert_eq!(
+        cancellation.get::<Option<Value>, _>("cancellation_reason"),
+        Some(json!("operator request"))
+    );
+    assert_eq!(cancellation.get::<i64, _>("cancelled_events"), 1);
     assert_eq!(
         store
             .get_run(created.view.id.clone(), run.id.clone())
