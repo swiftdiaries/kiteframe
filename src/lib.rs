@@ -18,6 +18,7 @@ pub mod mcp;
 pub mod policy;
 pub mod protocol;
 pub mod schema;
+pub mod server;
 #[allow(deprecated)]
 pub mod store;
 pub mod task;

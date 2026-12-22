@@ -8,6 +8,7 @@ mod event_wait;
 mod harness;
 mod models;
 mod postgres;
+mod process_lock;
 mod session_close;
 
 pub(crate) use agent::HARNESS_DISPATCHER_CLAIMANT;
