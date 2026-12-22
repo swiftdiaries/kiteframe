@@ -316,6 +316,33 @@ impl HarnessChild {
         response["result"].clone()
     }
 
+    /// Polls `_kiteframe/run/get` until the run completes, using request ids
+    /// from `first_request_id` upward. Fails at once on another terminal state.
+    async fn wait_for_completed_run(
+        &mut self,
+        first_request_id: u64,
+        run_id: &serde_json::Value,
+    ) -> serde_json::Value {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        let mut request_id = first_request_id;
+        loop {
+            let state = self
+                .request(request_id, "_kiteframe/run/get", json!({"runId":run_id}))
+                .await;
+            match state["state"].as_str() {
+                Some("completed") => return state,
+                Some("failed" | "cancelled") => panic!("run {run_id} did not complete: {state}"),
+                _ => {}
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "run {run_id} did not complete within 10 s; last state: {state}"
+            );
+            request_id += 1;
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
     async fn close(mut self) {
         self.stdin.shutdown().await.expect("close child stdin");
         drop(self.stdin);
@@ -462,19 +489,8 @@ async fn stdio_harness_child_completes_a_real_model_workflow_and_replays_events(
         )
         .await;
     let run_id = run["id"].clone();
-    let mut completed = None;
-    for request_id in 5..=40 {
-        let state = child
-            .request(request_id, "_kiteframe/run/get", json!({"runId":run_id}))
-            .await;
-        if state["state"] == "completed" {
-            completed = Some(state);
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-    let completed = completed.expect("model workflow completed");
-    assert_eq!(completed["state"], "completed");
+    // Poll ids start well above the fixed ids this test sends afterwards.
+    let completed = child.wait_for_completed_run(1_000, &run_id).await;
     assert_eq!(completed["output"], "done");
     assert_eq!(completed["failure"], serde_json::Value::Null);
     let replay = child
@@ -571,18 +587,7 @@ async fn stdio_harness_child_discovers_and_invokes_a_real_mcp_tool() {
         )
         .await;
     let run_id = run["id"].clone();
-    let mut completed = false;
-    for request_id in 5..=40 {
-        let state = child
-            .request(request_id, "_kiteframe/run/get", json!({"runId":run_id}))
-            .await;
-        if state["state"] == "completed" {
-            completed = true;
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-    assert!(completed, "MCP workflow completed");
+    child.wait_for_completed_run(1_000, &run_id).await;
     let invocations = std::fs::read_to_string(&log_path).expect("MCP invocation log");
     assert_eq!(invocations.lines().collect::<Vec<_>>(), ["tools/call"]);
     child.close().await;
