@@ -52,9 +52,12 @@ train people to approve without reading.
 An agent can post something wrong, or something a hostile pull request talked
 it into, with no person in between. A comment can also disclose what the run
 read, such as logs or an error payload, and that cannot be undone. The harm is
-bounded by the four types, by the agent's `limits`, and by stop. Each unattended
-action still has one record that names the rule that allowed it and the
-connector version that declared its reach.
+bounded by the four types, by the agent's `limits`, and by stop.
+
+ADR 0003 gives every external change one record of who approved it and which
+rule allowed it. An unattended action has no approver. Its one record names the
+rule that allowed it and the connector version that declared its reach, and
+says that no person approved it.
 
 The person's check moves from each action to the definition. Whoever may publish
 a `.kite` file decides what its agent does unattended, so the `may` block must
