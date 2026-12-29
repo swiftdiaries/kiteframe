@@ -18,8 +18,8 @@ use kiteframe::protocol::transport::{AcpService, BearerAuthenticator, RemoteServ
 use kiteframe::store::HarnessPluginRegistration;
 use kiteframe::{
     AgentCommandDispatcher, Application, AuthenticatedConnection, BuiltinHarnessPlugin,
-    ContextResultDispatcher, Engine, EngineConfig, EventWaitDispatcher, HarnessConfig, HarnessMode,
-    McpLimits, McpManager, PersistedAuthorizer, PostgresStore, TransportKind,
+    ContextResultDispatcher, Controller, Engine, EngineConfig, EventWaitDispatcher, HarnessConfig,
+    HarnessMode, McpLimits, McpManager, PersistedAuthorizer, PostgresStore, TransportKind,
 };
 use kiteframe_ai::{ModelClient, ModelRequest};
 use tokio::sync::watch;
@@ -326,6 +326,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .into_iter()
                         .map(|binding| (binding.secret, binding.principal)),
                 )?);
+                let controller = application.controller();
                 let remote = RemoteService::with_v2_and_limit(
                     application,
                     authenticator,
@@ -334,7 +335,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     config.acp_v2_enabled,
                     max_remote_connections,
                 );
-                run_remote(bind, remote, engine, agent_dispatcher).await?;
+                run_remote(bind, remote, engine, agent_dispatcher, controller).await?;
             }
         }
         Ok::<(), Box<dyn std::error::Error>>(())
@@ -495,6 +496,7 @@ async fn run_stdio(
     v2_runtime_enabled: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let controller = application.controller();
     let service = AcpService::new(
         application,
         engine.store.clone(),
@@ -505,7 +507,12 @@ async fn run_stdio(
         v2_runtime_enabled,
     );
     let mut serving = Box::pin(service.clone().connect_to(Stdio::new()));
-    let mut scheduling = Box::pin(run_scheduler(engine, agent_dispatcher, shutdown_rx));
+    let mut scheduling = Box::pin(run_scheduler(
+        engine,
+        agent_dispatcher,
+        controller,
+        shutdown_rx,
+    ));
 
     tokio::select! {
         result = &mut serving => {
@@ -552,6 +559,7 @@ async fn run_remote(
     remote: RemoteService,
     engine: Arc<Engine>,
     agent_dispatcher: Arc<AgentCommandDispatcher>,
+    controller: Arc<Controller>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let local_address = listener.local_addr()?;
@@ -565,7 +573,12 @@ async fn run_remote(
             })
             .await
     });
-    let mut scheduling = Box::pin(run_scheduler(engine, agent_dispatcher, shutdown_rx));
+    let mut scheduling = Box::pin(run_scheduler(
+        engine,
+        agent_dispatcher,
+        controller,
+        shutdown_rx,
+    ));
     remote.mark_ready();
     tracing::info!(bind = %local_address, "remote ACP service ready");
 
@@ -638,6 +651,8 @@ enum SchedulerError {
     #[error(transparent)]
     Engine(#[from] kiteframe::EngineError),
     #[error(transparent)]
+    Assignment(#[from] kiteframe::StoreError),
+    #[error(transparent)]
     Harness(#[from] kiteframe::HarnessDispatcherError),
 }
 
@@ -650,6 +665,7 @@ impl SchedulerError {
 async fn run_scheduler(
     engine: Arc<Engine>,
     agent_dispatcher: Arc<AgentCommandDispatcher>,
+    controller: Arc<Controller>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<(), SchedulerError> {
     loop {
@@ -668,7 +684,10 @@ async fn run_scheduler(
                 let agents = agent_dispatcher
                     .tick_agent_commands(engine.config.scheduler_batch_size)
                     .await?;
-                Ok::<usize, SchedulerError>(legacy + agents)
+                let assignments = controller
+                    .tick(engine.config.scheduler_batch_size)
+                    .await?;
+                Ok::<usize, SchedulerError>(legacy + agents + assignments.woke + assignments.expired)
             } => match result {
                 Ok(applied) => applied,
                 Err(error) if error.is_fatal() => return Err(error),
@@ -1160,7 +1179,12 @@ mod tests {
                 .with_harness_registry(harness_registry, Arc::new(DenyAllHarnessApprovals)),
         );
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let scheduler = tokio::spawn(run_scheduler(engine, dispatcher, shutdown_rx));
+        let scheduler = tokio::spawn(run_scheduler(
+            engine,
+            dispatcher,
+            application.controller(),
+            shutdown_rx,
+        ));
 
         tokio::time::timeout(Duration::from_secs(3), entered_rx)
             .await
@@ -1274,7 +1298,12 @@ mod tests {
 
         let error = tokio::time::timeout(
             Duration::from_secs(3),
-            run_scheduler(engine, dispatcher, shutdown_rx),
+            run_scheduler(
+                engine.clone(),
+                dispatcher,
+                Application::new(store.clone(), engine).controller(),
+                shutdown_rx,
+            ),
         )
         .await
         .expect("fatal reconciliation failure stops the scheduler")
@@ -1769,6 +1798,7 @@ mod tests {
         let scheduler = tokio::spawn(run_scheduler(
             fixture.engine.clone(),
             fixture.dispatcher.clone(),
+            Application::new(fixture.engine.store.clone(), fixture.engine.clone()).controller(),
             shutdown_rx,
         ));
 

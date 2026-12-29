@@ -2,16 +2,20 @@ use serde_json::{Value, json};
 use sqlx::{Postgres, Row, Transaction};
 
 use crate::controller::{
-    AssignmentView, ConditionView, ObservationView, Phase, StartAssignment, Verdict, goal_contract,
-    validate_input,
+    AssignmentView, ConditionView, ObservationView, Phase, StartAssignment, TickReport, Verdict,
+    goal_contract, validate_input,
 };
 use crate::dsl::CompiledAgent;
 use crate::{
-    AcceptedUserTask, AgentLifecycleAction, AgentLifecycleAuthorizer, PolicyRevision, PrincipalId,
-    PublishedDefinition, SessionId, TaskPreferences, TaskTarget, UserTaskId,
+    AcceptedUserTask, AgentLifecycleAction, AgentLifecycleAuthorizer, OperationalStatus,
+    PolicyRevision, PrincipalId, PublishedDefinition, SessionId, TaskLifecycle, TaskPreferences,
+    TaskTarget, UserTaskId,
 };
 
-use super::agent::{agent_execution_from_row, append_agent_task_event, valid_reason_code};
+use super::agent::{
+    agent_execution_from_row, append_agent_task_event, operational_status, task_lifecycle,
+    valid_reason_code,
+};
 use super::connector::current_context_routes;
 use super::postgres::definition_from_row;
 use super::{AgentTaskEventKind, PostgresStore, StoreError};
@@ -189,7 +193,218 @@ impl PostgresStore {
             conditions,
         })
     }
+
+    /// Claims due assignments in one transaction. Every time comes from the database clock.
+    ///
+    /// Statement order is the lock order: user tasks by id (skipping locked ones), their goal
+    /// states, then their wake rows. The wake rows are read again, due condition included,
+    /// after the locks are held: the first statement may have joined a wake row that another
+    /// tick advanced and committed before this one locked the task, and without the re-read
+    /// that wake would start a second generation.
+    pub(crate) async fn tick_assignments(&self, limit: i64) -> Result<TickReport, StoreError> {
+        if limit <= 0 {
+            return Ok(TickReport::default());
+        }
+        let mut tx = self.pool().begin().await?;
+        let task_ids: Vec<uuid::Uuid> = sqlx::query_scalar(
+            "SELECT t.id FROM user_tasks t JOIN assignment_wakes w ON w.task_id = t.id \
+             WHERE t.state = 'running' AND least(w.next_wake_at, w.deadline_at) <= now() \
+             ORDER BY t.id LIMIT $1 FOR UPDATE OF t SKIP LOCKED",
+        )
+        .bind(limit)
+        .fetch_all(&mut *tx)
+        .await?;
+        if task_ids.is_empty() {
+            tx.commit().await?;
+            return Ok(TickReport::default());
+        }
+        sqlx::query(
+            "SELECT task_id FROM goal_states WHERE task_id = ANY($1) ORDER BY task_id FOR UPDATE",
+        )
+        .bind(&task_ids)
+        .fetch_all(&mut *tx)
+        .await?;
+        let due = sqlx::query(
+            "SELECT w.task_id, w.generation, w.deadline_at <= now() AS expired, \
+                    t.operational_status, t.revision, g.revision AS goal_revision, \
+                    (SELECT jsonb_array_length(c.success_criteria) FROM goal_contracts c \
+                      WHERE c.task_id = w.task_id) \
+                    - (SELECT count(*) FROM observations o \
+                        WHERE o.task_id = w.task_id AND o.generation = w.generation) AS missing \
+             FROM assignment_wakes w \
+             JOIN user_tasks t ON t.id = w.task_id \
+             JOIN goal_states g ON g.task_id = w.task_id \
+             WHERE w.task_id = ANY($1) AND t.state = 'running' \
+               AND least(w.next_wake_at, w.deadline_at) <= now() \
+             ORDER BY w.task_id FOR UPDATE OF w",
+        )
+        .bind(&task_ids)
+        .fetch_all(&mut *tx)
+        .await?;
+
+        let mut report = TickReport::default();
+        for row in &due {
+            let task_id = UserTaskId::new(row.get("task_id"));
+            let generation: i64 = row.get("generation");
+            let task_revision = nonnegative(row.get("revision"), "user task revision")?
+                .checked_add(1)
+                .ok_or_else(|| StoreError::InvalidData("user task revision is malformed".into()))?;
+            let goal_revision = nonnegative(row.get("goal_revision"), "goal revision")?;
+            // Only an Observing assignment has an open generation whose requests a wake or an
+            // expiry abandons; a Sleeping one has judged or never opened its generation.
+            let abandoned = match operational_status(&row.get::<String, _>("operational_status"))? {
+                OperationalStatus::WaitingForContext => {
+                    nonnegative(row.get::<i64, _>("missing"), "missing observation count")?
+                }
+                OperationalStatus::WaitingForEvent => 0,
+                OperationalStatus::NotStarted
+                | OperationalStatus::Runnable
+                | OperationalStatus::WaitingForHarness
+                | OperationalStatus::WaitingForApproval
+                | OperationalStatus::Paused
+                | OperationalStatus::Blocked
+                | OperationalStatus::Finished => {
+                    return Err(StoreError::InvalidData(
+                        "a running assignment is neither sleeping nor observing".to_owned(),
+                    ));
+                }
+            };
+            if row.get::<bool, _>("expired") {
+                sqlx::query(
+                    "UPDATE user_tasks SET state = 'failed', operational_status = 'finished', \
+                     revision = $1, failure = $2, finished_at = CURRENT_TIMESTAMP, \
+                     updated_at = CURRENT_TIMESTAMP WHERE id = $3",
+                )
+                .bind(to_i64(task_revision, "user task revision")?)
+                .bind(json!({"code": ELAPSED_LIMIT_REACHED}))
+                .bind(task_id.as_uuid())
+                .execute(&mut *tx)
+                .await?;
+                append_agent_task_event(
+                    &mut tx,
+                    &task_id,
+                    AgentTaskEventKind::AssignmentExpired,
+                    json!({
+                        "code": ELAPSED_LIMIT_REACHED,
+                        "generation": generation,
+                        "abandoned": abandoned,
+                    }),
+                    task_revision,
+                    goal_revision,
+                )
+                .await?;
+                report.expired += 1;
+                continue;
+            }
+            let advanced: Option<i64> = sqlx::query_scalar(
+                "UPDATE assignment_wakes SET generation = generation + 1, \
+                 next_wake_at = least(now() + every_seconds * interval '1 second', deadline_at) \
+                 WHERE task_id = $1 AND generation = $2 RETURNING generation",
+            )
+            .bind(task_id.as_uuid())
+            .bind(generation)
+            .fetch_optional(&mut *tx)
+            .await?;
+            // The wake row is locked and was just read, so a miss means the lock order broke.
+            let Some(next_generation) = advanced else {
+                return Err(StoreError::InvalidData(
+                    "assignment generation changed under its row lock".to_owned(),
+                ));
+            };
+            sqlx::query(
+                "UPDATE user_tasks SET operational_status = 'waiting_for_context', \
+                 revision = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2",
+            )
+            .bind(to_i64(task_revision, "user task revision")?)
+            .bind(task_id.as_uuid())
+            .execute(&mut *tx)
+            .await?;
+            append_agent_task_event(
+                &mut tx,
+                &task_id,
+                AgentTaskEventKind::ControllerWoke,
+                json!({"generation": next_generation, "abandoned": abandoned}),
+                task_revision,
+                goal_revision,
+            )
+            .await?;
+            report.woke += 1;
+        }
+        tx.commit().await?;
+        Ok(report)
+    }
+
+    /// Stops an assignment by id alone. The task row is locked without its session, so a stop
+    /// never waits on session state; lock order is task, goal state, then wake row, as in the
+    /// tick. A stranger and an unknown id get the same `UserTaskNotFound` and change nothing.
+    pub(crate) async fn stop_assignment(
+        &self,
+        principal: &PrincipalId,
+        task_id: &UserTaskId,
+    ) -> Result<AssignmentView, StoreError> {
+        let mut tx = self.pool().begin().await?;
+        // The principal is in the locking statement, so a stranger's stop never locks, or waits
+        // on, someone else's task.
+        let task = sqlx::query(
+            "SELECT session_id, state, revision FROM user_tasks \
+             WHERE id = $1 AND principal = $2 FOR UPDATE",
+        )
+        .bind(task_id.as_uuid())
+        .bind(principal.as_str())
+        .fetch_optional(&mut *tx)
+        .await?
+        .ok_or(StoreError::UserTaskNotFound)?;
+        let session_id = SessionId::new(task.get("session_id"));
+        let goal_revision: i64 =
+            sqlx::query_scalar("SELECT revision FROM goal_states WHERE task_id = $1 FOR UPDATE")
+                .bind(task_id.as_uuid())
+                .fetch_optional(&mut *tx)
+                .await?
+                .ok_or_else(|| StoreError::InvalidData("goal state is absent".to_owned()))?;
+        // A task without a wake row is not an assignment; this method does not reveal it.
+        sqlx::query("SELECT task_id FROM assignment_wakes WHERE task_id = $1 FOR UPDATE")
+            .bind(task_id.as_uuid())
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(StoreError::UserTaskNotFound)?;
+        match task_lifecycle(&task.get::<String, _>("state"))? {
+            TaskLifecycle::Accepted | TaskLifecycle::Running => {
+                let task_revision = nonnegative(task.get("revision"), "user task revision")?
+                    .checked_add(1)
+                    .ok_or_else(|| {
+                        StoreError::InvalidData("user task revision is malformed".into())
+                    })?;
+                sqlx::query(
+                    "UPDATE user_tasks SET state = 'cancelled', operational_status = 'finished', \
+                     revision = $1, cancellation_reason = $2, finished_at = CURRENT_TIMESTAMP, \
+                     updated_at = CURRENT_TIMESTAMP WHERE id = $3",
+                )
+                .bind(to_i64(task_revision, "user task revision")?)
+                .bind(ASSIGNMENT_STOPPED)
+                .bind(task_id.as_uuid())
+                .execute(&mut *tx)
+                .await?;
+                append_agent_task_event(
+                    &mut tx,
+                    task_id,
+                    AgentTaskEventKind::TaskCancelled,
+                    json!({"reason": ASSIGNMENT_STOPPED}),
+                    task_revision,
+                    nonnegative(goal_revision, "goal revision")?,
+                )
+                .await?;
+            }
+            TaskLifecycle::Succeeded | TaskLifecycle::Failed | TaskLifecycle::Cancelled => {}
+        }
+        tx.commit().await?;
+        self.get_assignment(principal, &session_id, task_id).await
+    }
 }
+
+/// Stored in `user_tasks.failure` and the `assignment.expired` event when the deadline passes.
+const ELAPSED_LIMIT_REACHED: &str = "elapsed_limit_reached";
+/// Stored in `user_tasks.cancellation_reason` and the `task.cancelled` event by a stop.
+const ASSIGNMENT_STOPPED: &str = "assignment stopped";
 
 async fn lock_active_session(
     tx: &mut Transaction<'_, Postgres>,

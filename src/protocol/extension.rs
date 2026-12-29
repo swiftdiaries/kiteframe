@@ -9,8 +9,9 @@ use crate::{
 
 use super::{
     AgentEventCursor, ApplicationCommand, EventCursor, GetAgentExecution, GetAssignment, GetRun,
-    GetUserTask, ProtocolError, PublishDefinition, UpdateSessionPolicy, decode_connector_event,
-    decode_connector_registration, decode_context_plugin_unavailable, decode_context_resolution,
+    GetUserTask, ProtocolError, PublishDefinition, StopAssignment, UpdateSessionPolicy,
+    decode_connector_event, decode_connector_registration, decode_context_plugin_unavailable,
+    decode_context_resolution,
 };
 
 pub(super) fn decode_extension(
@@ -34,6 +35,7 @@ pub(super) fn decode_extension(
         "_kiteframe/task/events" => decode(params).map(AgentEventCursorDto::into_command),
         "_kiteframe/assignment/start" => decode(params).map(ApplicationCommand::StartAssignment),
         "_kiteframe/assignment/get" => decode(params).map(GetAssignmentDto::into_command),
+        "_kiteframe/assignment/stop" => decode(params).map(StopAssignmentDto::into_command),
         "_kiteframe/run/start" => decode(params).map(StartDto::into_command),
         "_kiteframe/run/get" => decode(params).map(GetDto::into_command),
         "_kiteframe/run/answer" => decode(params).map(AnswerDto::into_command),
@@ -86,6 +88,23 @@ impl GetAssignmentDto {
     fn into_command(self) -> ApplicationCommand {
         ApplicationCommand::GetAssignment(GetAssignment {
             session_id: self.session_id,
+            task_id: self.task_id,
+        })
+    }
+}
+
+/// Takes no session and no revision: a stop authorizes by principal and must win any race.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StopAssignmentDto {
+    task_id: UserTaskId,
+    #[serde(default, rename = "_meta")]
+    _meta: Meta,
+}
+
+impl StopAssignmentDto {
+    fn into_command(self) -> ApplicationCommand {
+        ApplicationCommand::StopAssignment(StopAssignment {
             task_id: self.task_id,
         })
     }

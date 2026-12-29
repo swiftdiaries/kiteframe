@@ -48,7 +48,8 @@ pub use context_result::{ContextResultDispatcher, ContextResultRecoveryReport};
 #[doc(hidden)]
 pub use context_result::{ContextResultDispatcherTestFault, ContextResultDispatcherTestFaultPoint};
 pub use controller::{
-    AssignmentView, ConditionView, Controller, ObservationView, Phase, StartAssignment, Verdict,
+    AssignmentView, ConditionView, Controller, ObservationView, Phase, StartAssignment, TickReport,
+    Verdict,
 };
 pub use domain::{
     Capability, CatalogEpochId, FrameId, IdempotencyKey, PermissionRequestId, PolicyRevision,
@@ -111,7 +112,8 @@ pub use protocol::{
     CloseSession, EventCursor, GetAgentExecution, GetAssignment, GetRun, GetUserTask,
     NegotiatedProtocol, NewSession, PermissionResponseContext, ProtocolAdapter, ProtocolConnection,
     ProtocolError, ProtocolNegotiation, PublishDefinition, ResumeSession,
-    StaticBearerAuthenticator, TransportKind, UpdateSessionPolicy, V1Adapter, serve_ndjson,
+    StaticBearerAuthenticator, StopAssignment, TransportKind, UpdateSessionPolicy, V1Adapter,
+    serve_ndjson,
 };
 pub use schema::{ClosedSchema, PrimitiveValue, SchemaError};
 pub use store::{

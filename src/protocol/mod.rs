@@ -16,7 +16,7 @@ pub use types::{
     ApplicationResult, ApplicationSession, CloseSession, EventCursor, GetAgentExecution,
     GetAssignment, GetRun, GetUserTask, NegotiatedProtocol, NewSession, PermissionResponseContext,
     ProtocolAdapter, ProtocolError, ProtocolNegotiation, PublishDefinition, ResumeSession,
-    UpdateSessionPolicy,
+    StopAssignment, UpdateSessionPolicy,
 };
 pub(crate) use types::{
     command_session, decode_connector_event, decode_connector_registration,
