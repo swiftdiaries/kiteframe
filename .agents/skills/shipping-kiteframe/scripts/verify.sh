@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Runs CI's Rust job on this orb against the checked-out commit: formatting,
 # lint, the full test suite, the Slice 4 release gate, and the Python and
-# TypeScript clients against the compiled harness. Every database-backed step
+# TypeScript clients against the compiled harness, and the connectors' lint,
+# type check and tests. Every database-backed step
 # gets its own isolated PostgreSQL 16 database, dropped on exit.
 #
 # Usage: verify.sh   (from the repository root, with a clean worktree)
@@ -71,11 +72,14 @@ export KITEFRAME_HARNESS_PATH="$PWD/target/debug/kiteframe-harness"
 isolated_db python
 py_log="$(mktemp)"
 KITEFRAME_INTEGRATION_DATABASE_URL="$ISOLATED_URL" uv run --project clients/python pytest -v -rs clients/python/tests | tee "$py_log"
-# A skipped live test is not evidence; prove the live harness test passed.
-grep -q 'test_local_client_initializes_a_real_harness_when_integration_inputs_are_configured PASSED' "$py_log" ||
+# Live tests fail rather than skip without their inputs; still prove one ran and passed.
+grep -q 'test_live_harness.py::test_a_started_watch_pr_sleeps_and_reads_back_typed PASSED' "$py_log" ||
   { echo "verify: the Python live harness test did not run and pass" >&2; exit 1; }
 rm -f "$py_log"
 (cd clients/python && uv run ruff check src tests scripts && uv run pyright)
+
+step "connectors"
+(cd connectors && uv sync --locked && uv run ruff check . && uv run pyright && uv run pytest -q)
 
 step "TypeScript client against the compiled harness"
 isolated_db typescript

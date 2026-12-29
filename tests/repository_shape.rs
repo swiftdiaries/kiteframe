@@ -594,6 +594,32 @@ fn ci_structural_guard_rejects_decoy_comment_and_non_rust_job() {
 }
 
 #[test]
+fn ci_structural_guard_requires_every_connector_check() {
+    let workflow = std::fs::read_to_string(".github/workflows/ci.yml").unwrap();
+    let without_job = workflow.replacen("  connectors:\n", "  decoy:\n", 1);
+    assert!(assert_ci_isolation(&parse_ci_workflow(&without_job).unwrap()).is_err());
+    for step in [
+        "Lint connectors",
+        "Type-check connectors",
+        "Test connectors",
+    ] {
+        let renamed = workflow.replacen(&format!("- name: {step}\n"), "- name: Decoy step\n", 1);
+        assert_ne!(renamed, workflow, "{step} is in ci.yml");
+        assert!(
+            assert_ci_isolation(&parse_ci_workflow(&renamed).unwrap()).is_err(),
+            "removing {step} passes the guard"
+        );
+    }
+    let outside = workflow.replacen(
+        "run: uv run pytest -q\n        working-directory: connectors",
+        "run: uv run pytest -q\n        working-directory: clients/python",
+        1,
+    );
+    assert_ne!(outside, workflow);
+    assert!(assert_ci_isolation(&parse_ci_workflow(&outside).unwrap()).is_err());
+}
+
+#[test]
 fn ci_structural_guard_rejects_typescript_database_fallback() {
     let workflow = std::fs::read_to_string(".github/workflows/ci.yml").unwrap();
     for (isolated, fallback) in [
@@ -956,6 +982,26 @@ fn assert_ci_isolation(workflow: &CiWorkflow) -> Result<(), String> {
         || pyright.run.as_deref() != Some("uv run pyright")
     {
         return Err("Pyright does not run from the Python client directory".to_owned());
+    }
+
+    let connector_steps = &workflow
+        .jobs
+        .get("connectors")
+        .ok_or("missing connectors job")?
+        .steps;
+    for (name, command) in [
+        ("Install connector dependencies", "uv sync --locked"),
+        ("Lint connectors", "uv run ruff check ."),
+        ("Type-check connectors", "uv run pyright"),
+        ("Test connectors", "uv run pytest -q"),
+    ] {
+        let step = required_step(connector_steps, name)?;
+        if step.working_directory.as_deref() != Some("connectors")
+            || step.run.as_deref().map(str::trim) != Some(command)
+            || step.condition.is_some()
+        {
+            return Err(format!("{name} does not run `{command}` in connectors/"));
+        }
     }
     Ok(())
 }

@@ -55,7 +55,8 @@ for a private repository (from the check-runs page). Grant no write permission.
 
 The tests use hand-written responses and never reach the network. Behaviour against the
 live GitHub API is unproven, in particular what `GET /branches/{branch}` returns to a token
-that cannot read branch protection. CI does not run these tests yet.
+that cannot read branch protection. CI's `connectors` job and the ship verification script run
+these three checks.
 
 ```sh
 uv run ruff check .

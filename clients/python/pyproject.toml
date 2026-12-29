@@ -28,6 +28,7 @@ features = ["acp-v2"]
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 pythonpath = ["src"]
+markers = ["live: needs the compiled harness and PostgreSQL; fails without them"]
 
 [tool.pyright]
 include = ["src", "tests", "scripts"]

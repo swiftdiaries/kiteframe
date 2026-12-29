@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import math
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal, TypeAlias, cast
@@ -26,6 +28,8 @@ RunState: TypeAlias = Literal[
     "failed",
     "cancelled",
 ]
+AssignmentPhase: TypeAlias = Literal["sleeping", "observing", "met", "stopped", "expired"]
+Verdict: TypeAlias = Literal["satisfied", "unsatisfied"]
 
 
 class KiteframeError(RuntimeError):
@@ -55,6 +59,28 @@ class RpcError(KiteframeError):
         self.code = code
         self.data = data
         super().__init__(f"JSON-RPC {code}: {message}")
+
+
+class ApplicationError(RpcError):
+    """The harness refused a request with a stable code, such as ``persistent_agent_required``."""
+
+    def __init__(self, code: int, message: str, data: object, kiteframe_code: str) -> None:
+        self.kiteframe_code = kiteframe_code
+        super().__init__(code, f"{message} ({kiteframe_code})", data)
+
+
+class IdempotencyConflictError(ApplicationError):
+    """A request reused an idempotency key with different content."""
+
+
+def rpc_error(code: int, message: str, data: object | None) -> RpcError:
+    """Builds the most specific error for a JSON-RPC error response."""
+    kiteframe_code = data.get("kiteframe_code") if isinstance(data, Mapping) else None
+    if not isinstance(kiteframe_code, str):
+        return RpcError(code, message, data)
+    if kiteframe_code == "idempotency_conflict":
+        return IdempotencyConflictError(code, message, data, kiteframe_code)
+    return ApplicationError(code, message, data, kiteframe_code)
 
 
 @dataclass(frozen=True)
@@ -236,6 +262,114 @@ class Run:
             output=value["output"],
             failure=value["failure"],
         )
+
+
+@dataclass(frozen=True)
+class Observation:
+    """A connector's latest verdict on one condition."""
+
+    id: UUID
+    generation: int
+    verdict: Verdict
+    facts: Any
+    observed_at: datetime
+
+    @classmethod
+    def from_json(cls, value: Mapping[str, Any]) -> Observation:
+        return cls(
+            id=UUID(str(value["id"])),
+            generation=int(value["generation"]),
+            verdict=cast(Verdict, value["verdict"]),
+            facts=value["facts"],
+            observed_at=_parse_timestamp(value["observedAt"]),
+        )
+
+
+@dataclass(frozen=True)
+class AssignmentCondition:
+    """One line of the agent's goal block, such as ``merged``."""
+
+    name: str
+    evidence_type: str
+    last_observation: Observation | None
+
+    @classmethod
+    def from_json(cls, value: Mapping[str, Any]) -> AssignmentCondition:
+        observation = value["lastObservation"]
+        return cls(
+            name=str(value["condition"]),
+            evidence_type=str(value["evidenceType"]),
+            last_observation=None if observation is None else Observation.from_json(observation),
+        )
+
+
+@dataclass(frozen=True)
+class Assignment:
+    """An agent declared without ``->``, watched until its goal conditions are met."""
+
+    id: UUID
+    agent_name: str
+    agent_version: int
+    input: Mapping[str, Any]
+    phase: AssignmentPhase
+    generation: int
+    """Counts wakes; each wake observes every condition again."""
+    next_wake_at: datetime
+    deadline_at: datetime
+    conditions: tuple[AssignmentCondition, ...]
+    created_at: datetime
+
+    @classmethod
+    def from_json(cls, value: Mapping[str, Any]) -> Assignment:
+        execution = value["execution"]
+        agent = execution["agent"]
+        target = execution["target"]
+        if target.get("type") != "agent_input":
+            raise TransportError("assignment target must be the agent input")
+        return cls(
+            id=UUID(str(execution["id"])),
+            agent_name=str(agent["name"]),
+            agent_version=int(agent["version"]),
+            input=MappingProxyType(dict(target["input"])),
+            phase=cast(AssignmentPhase, value["phase"]),
+            generation=int(value["generation"]),
+            next_wake_at=_parse_timestamp(value["nextWakeAt"]),
+            deadline_at=_parse_timestamp(value["deadlineAt"]),
+            conditions=tuple(
+                AssignmentCondition.from_json(condition) for condition in value["conditions"]
+            ),
+            created_at=_parse_timestamp(execution["createdAt"]),
+        )
+
+
+# The harness writes timestamps with Rust's `time` Display, such as
+# `2026-12-29 9:05:03.5 +05:30:00`: the hour is not padded, the fraction has 1 to 9 digits,
+# and the offset has seconds.
+_TIMESTAMP = re.compile(
+    r"^(\d{4})-(\d{2})-(\d{2}) (\d{1,2}):(\d{2}):(\d{2})\.(\d{1,9}) "
+    r"([+-])(\d{2}):(\d{2}):(\d{2})$"
+)
+
+
+def _parse_timestamp(value: object) -> datetime:
+    match = _TIMESTAMP.match(str(value))
+    if match is None:
+        raise TransportError(f"timestamp is malformed: {value!r}")
+    year, month, day, hour, minute, second = (int(part) for part in match.group(1, 2, 3, 4, 5, 6))
+    sign = -1 if match.group(8) == "-" else 1
+    offset = timedelta(
+        hours=int(match.group(9)), minutes=int(match.group(10)), seconds=int(match.group(11))
+    )
+    return datetime(
+        year,
+        month,
+        day,
+        hour,
+        minute,
+        second,
+        int(match.group(7)[:6].ljust(6, "0")),
+        tzinfo=timezone(sign * offset),
+    )
 
 
 @dataclass(frozen=True)
