@@ -9,10 +9,12 @@ use std::time::Duration as StdDuration;
 
 use async_trait::async_trait;
 use kiteframe::{
-    Application, ApplicationCommand, ApplicationContext, ApplicationResult, AssignmentView,
-    CloseSession, Controller, CreateSession, Engine, EngineConfig, InProcessToolRegistry,
-    ListAssignments, OperationalStatus, PersistedAuthorizer, Phase, PostgresStore, PrincipalId,
-    ProtocolError, PublishDefinition, TaskLifecycle, UserTaskId, V1Adapter,
+    AcceptedUserTask, AgentLifecycleAction, AgentLifecycleAuthorizer, AgentPolicyDecision,
+    AgentSelector, Application, ApplicationCommand, ApplicationContext, ApplicationResult,
+    AssignmentView, CloseSession, Controller, CreateSession, Engine, EngineConfig, IdempotencyKey,
+    InProcessToolRegistry, ListAssignments, OperationalStatus, PersistedAuthorizer, Phase,
+    PostgresStore, PrincipalId, ProtocolError, PublishDefinition, StartAssignment, TaskLifecycle,
+    TaskOwnerAuthorizer, UserTaskId, V1Adapter,
 };
 use kiteframe_ai::{ModelClient, ModelError, ModelRequest, ModelResponse};
 use serde_json::{Value, json};
@@ -1251,4 +1253,85 @@ async fn a_stranger_lists_nothing_and_reads_like_an_unknown_assignment() {
         assert_eq!(stable_code(&foreign), stable_code(&unknown));
     }
     assert_eq!(world.get(&owner, task_id).await, view);
+}
+
+/// Holds a start inside its policy check until the test lets it go.
+struct HeldAuthorizer {
+    inner: TaskOwnerAuthorizer,
+    held: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+#[async_trait]
+impl AgentLifecycleAuthorizer for HeldAuthorizer {
+    async fn authorize(
+        &self,
+        principal: &PrincipalId,
+        task: &AcceptedUserTask,
+        action: AgentLifecycleAction,
+    ) -> Result<AgentPolicyDecision, kiteframe::StoreError> {
+        self.held.notify_one();
+        self.release.notified().await;
+        self.inner.authorize(principal, task, action).await
+    }
+}
+
+// ticket 2, ac-4: an assignment's id is minted before its policy check, so a start that waits
+// there holds a smaller id than a start that finishes first. The list follows start order.
+#[tokio::test]
+async fn list_follows_start_order_when_ids_do_not() {
+    let _serial = serial().await;
+    let world = World::new().await;
+    let owner = world.person("list-order").await;
+    let agent = world.routed(&owner).await;
+    let held = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let slow = Controller::new(
+        world.store.clone(),
+        Arc::new(HeldAuthorizer {
+            inner: TaskOwnerAuthorizer::new(world.store.clone()),
+            held: held.clone(),
+            release: release.clone(),
+        }),
+    );
+    let request = |key: &str| StartAssignment {
+        session_id: owner.session_id.clone().unwrap(),
+        agent: AgentSelector {
+            name: agent.clone(),
+            version: None,
+        },
+        input: json!({"repository": "acme/payments", "pull_request": 142}),
+        idempotency_key: IdempotencyKey::new(key).unwrap(),
+    };
+    let principal = owner.connection_principal.clone();
+    let slow_request = request("slow");
+    let slow_start = async move { slow.start(&principal, slow_request).await };
+    let fast_start = async {
+        held.notified().await;
+        let fast = world.start(&owner, &agent, "fast").await;
+        release.notify_one();
+        fast
+    };
+    let (slow, fast) = tokio::join!(slow_start, fast_start);
+    let slow = slow.expect("held start").execution.task.id;
+    let fast = fast.execution.task.id;
+    assert!(
+        slow.as_uuid() < fast.as_uuid(),
+        "the held start minted its id first"
+    );
+
+    let listed = world
+        .list(&owner, json!({"limit": 100}))
+        .await
+        .expect("list")
+        .into_iter()
+        .map(|view| view.execution.task.id)
+        .collect::<Vec<_>>();
+    assert_eq!(listed, [slow.clone(), fast.clone()]);
+    let after_slow = world
+        .list(&owner, json!({"limit": 100, "before": slow.as_uuid()}))
+        .await
+        .expect("page after the newest");
+    assert_eq!(after_slow.len(), 1);
+    assert_eq!(after_slow[0].execution.task.id, fast);
 }

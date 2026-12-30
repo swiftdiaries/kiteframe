@@ -161,13 +161,18 @@ impl PostgresStore {
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             .execute(&mut *tx)
             .await?;
-        // Assignment ids are UUIDv7, so id order is start order.
+        // Order by the stored start time, with the id breaking ties. Ids are minted before the
+        // policy check, so they alone do not give start order. A `before` id that is not the
+        // principal's assignment matches no row, so the page is empty.
         let task_ids: Vec<uuid::Uuid> = sqlx::query_scalar(
             "SELECT t.id FROM user_tasks t JOIN assignment_wakes w ON w.task_id = t.id \
-             WHERE t.principal = $1 AND ($2::UUID IS NULL OR t.id < $2) \
+             WHERE t.principal = $1 \
+               AND ($2::UUID IS NULL OR (t.created_at, t.id) < \
+                    (SELECT c.created_at, c.id FROM user_tasks c \
+                     WHERE c.id = $2 AND c.principal = $1)) \
                AND ($3::TEXT IS NULL OR t.state = $3) \
                AND ($4::TEXT IS NULL OR t.operational_status = $4) \
-             ORDER BY t.id DESC LIMIT $5",
+             ORDER BY t.created_at DESC, t.id DESC LIMIT $5",
         )
         .bind(principal.as_str())
         .bind(request.before.as_ref().map(UserTaskId::as_uuid))
