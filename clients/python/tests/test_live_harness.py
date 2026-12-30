@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import AsyncIterator
+from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
 from uuid import uuid4
@@ -14,6 +15,7 @@ import pytest
 import kiteframe.client as client_module
 from kiteframe import (
     ApplicationError,
+    Assignment,
     HarnessConfig,
     IdempotencyConflictError,
     Kiteframe,
@@ -127,6 +129,24 @@ async def _routed_watch_pr(client: Kiteframe) -> str:
     return agent
 
 
+def _assert_unchanged_or_first_wake(read: Assignment, started: Assignment) -> None:
+    """The harness's scheduler wakes a due assignment within about 50 ms, so a later read
+    sees the assignment as started or after its first wake, which opens generation 1 and
+    moves the next wake 15 minutes (`wake every 15m`) past the wake."""
+    if read.generation == 0:
+        assert read == started
+        return
+    woken = replace(
+        started,
+        phase="observing",
+        generation=1,
+        next_wake_at=read.next_wake_at,
+    )
+    assert read == woken
+    wake_delay = read.next_wake_at - started.created_at
+    assert timedelta(minutes=15) <= wake_delay < timedelta(minutes=16)
+
+
 async def test_local_client_initializes_a_real_harness(client: Kiteframe) -> None:
     assert client.protocol_version == 1
     assert client.session_id
@@ -149,7 +169,7 @@ async def test_a_started_watch_pr_sleeps_and_reads_back_typed(client: Kiteframe)
     assert started.next_wake_at == started.created_at
     assert started.deadline_at - started.created_at == timedelta(days=7)
 
-    assert await client.get_assignment(started.id) == started
+    _assert_unchanged_or_first_wake(await client.get_assignment(started.id), started)
 
 
 async def test_an_exact_replay_returns_the_assignment_and_a_changed_one_conflicts(
@@ -158,7 +178,8 @@ async def test_an_exact_replay_returns_the_assignment_and_a_changed_one_conflict
     agent = await _routed_watch_pr(client)
     first = await client.start_assignment(agent, PULL_REQUEST, idempotency_key="replay")
 
-    assert await client.start_assignment(agent, PULL_REQUEST, idempotency_key="replay") == first
+    replay = await client.start_assignment(agent, PULL_REQUEST, idempotency_key="replay")
+    _assert_unchanged_or_first_wake(replay, first)
 
     with pytest.raises(IdempotencyConflictError) as conflict:
         await client.start_assignment(
