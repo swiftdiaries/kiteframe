@@ -269,7 +269,7 @@ class Kiteframe:
     async def get_assignment(self, assignment_id: UUID) -> Assignment:
         result = await self._transport.request(
             "_kiteframe/assignment/get",
-            {"sessionId": str(self.session_id), "taskId": str(assignment_id)},
+            {"taskId": str(assignment_id)},
         )
         return Assignment.from_json(result)
 
