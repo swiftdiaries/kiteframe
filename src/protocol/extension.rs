@@ -3,8 +3,8 @@ use serde_json::Value;
 
 use crate::dsl::DefinitionKind;
 use crate::{
-    AnswerQuestion, CancelRun, IdempotencyKey, PolicyRevision, RetryRecovery, RunId, SessionId,
-    SessionPolicy, StartRun, UserTaskId,
+    AnswerQuestion, CancelRun, IdempotencyKey, ListAssignments, Phase, PolicyRevision,
+    RetryRecovery, RunId, SessionId, SessionPolicy, StartRun, UserTaskId,
 };
 
 use super::{
@@ -35,6 +35,7 @@ pub(super) fn decode_extension(
         "_kiteframe/task/events" => decode(params).map(AgentEventCursorDto::into_command),
         "_kiteframe/assignment/start" => decode(params).map(ApplicationCommand::StartAssignment),
         "_kiteframe/assignment/get" => decode(params).map(GetAssignmentDto::into_command),
+        "_kiteframe/assignment/list" => decode(params).map(ListAssignmentsDto::into_command),
         "_kiteframe/assignment/stop" => decode(params).map(StopAssignmentDto::into_command),
         "_kiteframe/run/start" => decode(params).map(StartDto::into_command),
         "_kiteframe/run/get" => decode(params).map(GetDto::into_command),
@@ -75,10 +76,11 @@ impl GetAgentExecutionDto {
     }
 }
 
+/// Takes no session: an assignment belongs to its principal, not to the session that
+/// started it.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct GetAssignmentDto {
-    session_id: SessionId,
     task_id: UserTaskId,
     #[serde(default, rename = "_meta")]
     _meta: Meta,
@@ -87,8 +89,29 @@ struct GetAssignmentDto {
 impl GetAssignmentDto {
     fn into_command(self) -> ApplicationCommand {
         ApplicationCommand::GetAssignment(GetAssignment {
-            session_id: self.session_id,
             task_id: self.task_id,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ListAssignmentsDto {
+    #[serde(default)]
+    phase: Option<Phase>,
+    #[serde(default)]
+    before: Option<UserTaskId>,
+    limit: u32,
+    #[serde(default, rename = "_meta")]
+    _meta: Meta,
+}
+
+impl ListAssignmentsDto {
+    fn into_command(self) -> ApplicationCommand {
+        ApplicationCommand::ListAssignments(ListAssignments {
+            phase: self.phase,
+            before: self.before,
+            limit: self.limit,
         })
     }
 }

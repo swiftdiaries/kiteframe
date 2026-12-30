@@ -7,8 +7,8 @@ use crate::dsl::DefinitionKind;
 use crate::{
     AcceptedSemanticEvent, AgentExecutionView, AgentTaskEvent, AnswerQuestion, AssignmentView,
     CancelRun, CancelUserTask, ConnectorEventReceipt, ContextPluginUnavailable, ContextPluginWait,
-    IdempotencyKey, McpServerConfig, PauseUserTask, PermissionChoice, PermissionRequestId,
-    PolicyRevision, PrincipalId, PublishedDefinition, ReceiveConnectorEvent,
+    IdempotencyKey, ListAssignments, McpServerConfig, PauseUserTask, PermissionChoice,
+    PermissionRequestId, PolicyRevision, PrincipalId, PublishedDefinition, ReceiveConnectorEvent,
     RegisterConnectorConfiguration, RegisteredConnectorConfiguration, RejectedSemanticEvent,
     ResolveContext, ResolvePermission, ResolvedContextArtifact, ResumeUserTask, RetryRecovery,
     RunEvent, RunId, RunView, SessionId, SessionPolicy, SessionView, StartAgent, StartAssignment,
@@ -100,9 +100,9 @@ pub struct GetAgentExecution {
     pub task_id: UserTaskId,
 }
 
+/// Names an assignment by id alone, so it reaches the assignment from any session or none.
 #[derive(Clone, Debug)]
 pub struct GetAssignment {
-    pub session_id: SessionId,
     pub task_id: UserTaskId,
 }
 
@@ -205,6 +205,7 @@ pub enum ApplicationCommand {
     ReplayAgentEvents(AgentEventCursor),
     StartAssignment(StartAssignment),
     GetAssignment(GetAssignment),
+    ListAssignments(ListAssignments),
     StopAssignment(StopAssignment),
     Start(StartRun),
     Get(GetRun),
@@ -230,6 +231,7 @@ pub enum ApplicationResult {
     AgentExecution(AgentExecutionView),
     AgentEvents(Vec<AgentTaskEvent>),
     Assignment(AssignmentView),
+    Assignments(Vec<AssignmentView>),
     Run(RunView),
     PolicyUpdated { revision: PolicyRevision },
     Events(Vec<RunEvent>),
@@ -479,9 +481,10 @@ pub(crate) fn command_session(command: &ApplicationCommand) -> Option<&SessionId
         ApplicationCommand::CancelTask(request) => Some(&request.session_id),
         ApplicationCommand::ReplayAgentEvents(request) => Some(&request.session_id),
         ApplicationCommand::StartAssignment(request) => Some(&request.session_id),
-        ApplicationCommand::GetAssignment(request) => Some(&request.session_id),
         ApplicationCommand::NewSession(_)
         | ApplicationCommand::ListSessions
+        | ApplicationCommand::GetAssignment(_)
+        | ApplicationCommand::ListAssignments(_)
         | ApplicationCommand::StopAssignment(_)
         | ApplicationCommand::Publish(_)
         | ApplicationCommand::UpdatePolicy(_)
@@ -492,6 +495,27 @@ pub(crate) fn command_session(command: &ApplicationCommand) -> Option<&SessionId
         | ApplicationCommand::ResolveContext(_)
         | ApplicationCommand::ContextPluginUnavailable(_) => None,
     }
+}
+
+fn encode_assignment(assignment: AssignmentView) -> Value {
+    json!({
+        "execution": encode_agent_execution(assignment.execution),
+        "phase": assignment.phase,
+        "generation": assignment.generation,
+        "nextWakeAt": assignment.next_wake_at.to_string(),
+        "deadlineAt": assignment.deadline_at.to_string(),
+        "conditions": assignment.conditions.into_iter().map(|condition| json!({
+            "condition": condition.condition,
+            "evidenceType": condition.evidence_type,
+            "lastObservation": condition.last_observation.map(|observation| json!({
+                "id": observation.id,
+                "generation": observation.generation,
+                "verdict": observation.verdict,
+                "facts": observation.facts,
+                "observedAt": observation.observed_at.to_string(),
+            })),
+        })).collect::<Vec<_>>(),
+    })
 }
 
 pub(crate) fn encode_application_result(result: ApplicationResult) -> Result<Value, ProtocolError> {
@@ -541,23 +565,9 @@ fn encode_application_result_with_kind(
             "createdAt": task.created_at.to_string(),
         }),
         ApplicationResult::AgentExecution(execution) => encode_agent_execution(execution),
-        ApplicationResult::Assignment(assignment) => json!({
-            "execution": encode_agent_execution(assignment.execution),
-            "phase": assignment.phase,
-            "generation": assignment.generation,
-            "nextWakeAt": assignment.next_wake_at.to_string(),
-            "deadlineAt": assignment.deadline_at.to_string(),
-            "conditions": assignment.conditions.into_iter().map(|condition| json!({
-                "condition": condition.condition,
-                "evidenceType": condition.evidence_type,
-                "lastObservation": condition.last_observation.map(|observation| json!({
-                    "id": observation.id,
-                    "generation": observation.generation,
-                    "verdict": observation.verdict,
-                    "facts": observation.facts,
-                    "observedAt": observation.observed_at.to_string(),
-                })),
-            })).collect::<Vec<_>>(),
+        ApplicationResult::Assignment(assignment) => encode_assignment(assignment),
+        ApplicationResult::Assignments(assignments) => json!({
+            "assignments": assignments.into_iter().map(encode_assignment).collect::<Vec<_>>(),
         }),
         ApplicationResult::AgentEvents(events) => json!({
             "events": events.into_iter().map(|event| json!({

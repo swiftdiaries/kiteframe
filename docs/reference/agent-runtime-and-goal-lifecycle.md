@@ -39,7 +39,9 @@ pub enum GoalPhase { Active, Paused, Blocked, Complete }
 the immutable accepted goal has not changed to `Complete` through a validated
 `CompleteGoal` or to `Blocked` through a validated `BlockGoal`. Therefore user
 or session cancellation yields the valid state tuple `(cancelled, finished,
-active)`: execution is terminal and cannot resume, while the goal remains
+active)`. Session close cancels every active task of the session except an
+assignment (a task with an assignment wake), which belongs to its principal
+and keeps running after the session that started it closes: execution is terminal and cannot resume, while the goal remains
 unresolved. Cancellation never creates evidence or grants goal authority.
 
 `AgentExecutionView` is the runtime's read-only input. It contains the accepted
@@ -335,12 +337,28 @@ _kiteframe/task/pause
 _kiteframe/task/resume
 _kiteframe/task/cancel
 _kiteframe/task/events
+_kiteframe/assignment/start
+_kiteframe/assignment/get
+_kiteframe/assignment/list
+_kiteframe/assignment/stop
 ```
 
 The authenticated connection owns both principal and session authorization;
 wire payloads cannot supply a principal or select another connection's
 session. Start/pause/resume/cancel require the task owner, exact task and goal
 revisions, and idempotency. Get and ordered event replay are session scoped.
+
+Assignments are the exception. `_kiteframe/assignment/start` still requires
+an active session of the principal and records it as the assignment's origin.
+`_kiteframe/assignment/get`, `_kiteframe/assignment/list`, and
+`_kiteframe/assignment/stop` take no session: they authorize by principal
+alone, so they work from any session of the principal or none, including after
+the starting session closed or its retention passed. Another principal's
+assignment reads as `user_task_not_found`, like an unknown id, and never
+appears in its list. `assignment/list` returns the principal's assignments
+newest first, filters by an optional `phase`, pages with a `before` id, and
+rejects a `limit` outside 1-100. A list page reads every assignment in one
+repeatable-read snapshot.
 Event cursors reject negative `after` values and limits outside 1-1,000.
 
 The execution read model keeps task lifecycle, operational status, and goal

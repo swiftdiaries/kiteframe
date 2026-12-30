@@ -25,9 +25,13 @@ impl PostgresStore {
 
         // Global aggregate order: session, user tasks by id, goal states by
         // task id, then the legacy run/frame aggregates.
+        //
+        // An assignment, the only task with a wake row, belongs to its principal and outlives
+        // the session that started it, so closing the session neither locks nor cancels it.
         let active_tasks = sqlx::query(
-            "SELECT id, revision FROM user_tasks \
+            "SELECT id, revision FROM user_tasks t \
              WHERE session_id = $1 AND state NOT IN ('succeeded', 'failed', 'cancelled') \
+               AND NOT EXISTS (SELECT 1 FROM assignment_wakes w WHERE w.task_id = t.id) \
              ORDER BY id FOR UPDATE",
         )
         .bind(*session_id.as_uuid())
