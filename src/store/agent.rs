@@ -100,7 +100,7 @@ impl PostgresStore {
         session_id: SessionId,
         task_id: UserTaskId,
     ) -> Result<AgentExecutionView, StoreError> {
-        let row = self.agent_row(&session_id, &task_id).await?;
+        let row = self.agent_row(self.pool(), &session_id, &task_id).await?;
         agent_execution_from_row(&row, self.agent_runtime_ceilings())
     }
 
@@ -118,7 +118,7 @@ impl PostgresStore {
         session_id: SessionId,
         task_id: UserTaskId,
     ) -> Result<AgentStartSeed, StoreError> {
-        let row = self.agent_row(&session_id, &task_id).await?;
+        let row = self.agent_row(self.pool(), &session_id, &task_id).await?;
         Ok(AgentStartSeed {
             execution: agent_execution_from_row(&row, self.agent_runtime_ceilings())?,
             definition: definition_from_agent_row(&row)?,
@@ -666,7 +666,7 @@ impl PostgresStore {
         task_id: UserTaskId,
         command_id: AgentCommandId,
     ) -> Result<AgentCommandContext, StoreError> {
-        let row = self.agent_row(&session_id, &task_id).await?;
+        let row = self.agent_row(self.pool(), &session_id, &task_id).await?;
         let command = sqlx::query(
             "SELECT id, task_id, runtime_key, ordinal, schema_version, command_kind, \
                     payload, payload_digest, state, revision, claimant, \
@@ -2058,8 +2058,9 @@ impl PostgresStore {
         rows.iter().map(agent_task_event_from_row).collect()
     }
 
-    pub(super) async fn agent_row(
+    pub(super) async fn agent_row<'e>(
         &self,
+        executor: impl sqlx::PgExecutor<'e>,
         session_id: &SessionId,
         task_id: &UserTaskId,
     ) -> Result<PgRow, StoreError> {
@@ -2094,7 +2095,7 @@ impl PostgresStore {
         )
         .bind(session_id.as_uuid())
         .bind(task_id.as_uuid())
-        .fetch_optional(self.pool())
+        .fetch_optional(executor)
         .await?
         .ok_or(StoreError::UserTaskNotFound)
     }
