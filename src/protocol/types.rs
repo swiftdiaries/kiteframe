@@ -106,6 +106,12 @@ pub struct GetAssignment {
     pub task_id: UserTaskId,
 }
 
+/// Names an assignment by id alone, so it reaches the assignment from any session or none.
+#[derive(Clone, Debug)]
+pub struct StopAssignment {
+    pub task_id: UserTaskId,
+}
+
 #[derive(Clone, Debug)]
 pub struct AgentEventCursor {
     pub session_id: SessionId,
@@ -199,6 +205,7 @@ pub enum ApplicationCommand {
     ReplayAgentEvents(AgentEventCursor),
     StartAssignment(StartAssignment),
     GetAssignment(GetAssignment),
+    StopAssignment(StopAssignment),
     Start(StartRun),
     Get(GetRun),
     Answer(AnswerQuestion),
@@ -475,6 +482,7 @@ pub(crate) fn command_session(command: &ApplicationCommand) -> Option<&SessionId
         ApplicationCommand::GetAssignment(request) => Some(&request.session_id),
         ApplicationCommand::NewSession(_)
         | ApplicationCommand::ListSessions
+        | ApplicationCommand::StopAssignment(_)
         | ApplicationCommand::Publish(_)
         | ApplicationCommand::UpdatePolicy(_)
         | ApplicationCommand::Get(_)

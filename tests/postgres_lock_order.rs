@@ -44,7 +44,7 @@ fn frozen_runtime_reference_pins_global_postgres_lock_order() {
 
     assert!(
         normalized.contains(
-            "session -> user task -> goal state -> frozen definition -> runtime snapshot -> all command rows"
+            "session -> user task -> goal state -> frozen definition -> assignment wake -> runtime snapshot -> all command rows"
         ),
         "runtime reference must preserve the global agent lock order",
     );
