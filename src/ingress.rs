@@ -1081,7 +1081,7 @@ fn validate_digest(name: &str, value: &str) -> Result<(), IngressError> {
         .ok_or_else(|| IngressError::Invalid(format!("{name} must be a lowercase SHA-256 digest")))
 }
 
-fn forbid_sensitive_metadata_keys(value: &Value) -> Result<(), IngressError> {
+pub(crate) fn forbid_sensitive_metadata_keys(value: &Value) -> Result<(), IngressError> {
     match value {
         Value::Array(values) => {
             for value in values {

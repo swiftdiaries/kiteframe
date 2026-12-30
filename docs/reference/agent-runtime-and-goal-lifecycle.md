@@ -252,9 +252,9 @@ Every event exposes `event_id()`. All except `PrincipalResumed` expose a
 Lifecycle mutation is one kernel transaction. When a mutation needs these
 rows, implementations preserve the global relative order: session -> user task
 -> goal state -> frozen definition -> assignment wake -> runtime snapshot -> all
-command rows. The assignment tick and `assignment/stop` lock user task, goal
-state, then assignment wake without the session; the tick takes user tasks in
-`id` order and skips locked ones.
+command rows. The assignment tick, `assignment/stop` and `observation/record`
+lock user task, goal state, then assignment wake without the session; the tick
+takes user tasks in `id` order and skips locked ones.
 Command rows are acquired or inserted in stable `AgentCommandId` UUID (`id`)
 order; `RuntimeCommandKey` is not a database row-lock key. Evidence rows are
 acquired or inserted in `EvidenceId` order. Revisions and idempotency are

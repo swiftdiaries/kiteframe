@@ -606,16 +606,10 @@ async fn insert_assignment(
     Ok(())
 }
 
-fn observation_from_row(row: &sqlx::postgres::PgRow) -> Result<ObservationView, StoreError> {
-    let verdict = match row.get::<String, _>("verdict").as_str() {
-        "satisfied" => Verdict::Satisfied,
-        "unsatisfied" => Verdict::Unsatisfied,
-        _ => {
-            return Err(StoreError::InvalidData(
-                "observation verdict is malformed".to_owned(),
-            ));
-        }
-    };
+pub(super) fn observation_from_row(
+    row: &sqlx::postgres::PgRow,
+) -> Result<ObservationView, StoreError> {
+    let verdict = Verdict::parse(&row.get::<String, _>("verdict"))?;
     Ok(ObservationView {
         id: row.get("id"),
         generation: nonnegative(row.get("generation"), "observation generation")?,
@@ -625,10 +619,10 @@ fn observation_from_row(row: &sqlx::postgres::PgRow) -> Result<ObservationView, 
     })
 }
 
-fn nonnegative(value: i64, what: &str) -> Result<u64, StoreError> {
+pub(super) fn nonnegative(value: i64, what: &str) -> Result<u64, StoreError> {
     u64::try_from(value).map_err(|_| StoreError::InvalidData(format!("{what} is malformed")))
 }
 
-fn to_i64(value: u64, what: &str) -> Result<i64, StoreError> {
+pub(super) fn to_i64(value: u64, what: &str) -> Result<i64, StoreError> {
     i64::try_from(value).map_err(|_| StoreError::InvalidData(format!("{what} is malformed")))
 }

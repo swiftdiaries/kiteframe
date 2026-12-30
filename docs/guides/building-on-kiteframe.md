@@ -58,6 +58,8 @@ _kiteframe/task/events
 _kiteframe/assignment/start
 _kiteframe/assignment/get
 _kiteframe/assignment/stop
+_kiteframe/observation/list
+_kiteframe/observation/record
 _kiteframe/connector/register
 _kiteframe/connector/event
 _kiteframe/context/resolve

@@ -207,6 +207,23 @@ impl Application {
                     .map(ApplicationResult::Assignment)
                     .map_err(ProtocolError::from_task_store);
             }
+            // A connector host observes for its principal, not for a session.
+            ApplicationCommand::ListObservations => {
+                return self
+                    .controller
+                    .observation_requests(&context.connection_principal)
+                    .await
+                    .map(ApplicationResult::ObservationRequests)
+                    .map_err(ProtocolError::from_observation_store);
+            }
+            ApplicationCommand::RecordObservation(request) => {
+                return self
+                    .controller
+                    .record(&context.connection_principal, request.clone())
+                    .await
+                    .map(ApplicationResult::Assignment)
+                    .map_err(ProtocolError::from_observation_store);
+            }
             _ => {}
         }
 
@@ -433,7 +450,9 @@ impl Application {
             | ApplicationCommand::ReceiveConnectorEvent(_)
             | ApplicationCommand::ResolveContext(_)
             | ApplicationCommand::ContextPluginUnavailable(_)
-            | ApplicationCommand::StopAssignment(_) => {
+            | ApplicationCommand::StopAssignment(_)
+            | ApplicationCommand::ListObservations
+            | ApplicationCommand::RecordObservation(_) => {
                 unreachable!("session lifecycle commands are handled before session binding")
             }
         }

@@ -7,6 +7,7 @@ mod event_ingress;
 mod event_wait;
 mod harness;
 mod models;
+mod observation;
 mod postgres;
 mod session_close;
 

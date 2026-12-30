@@ -48,8 +48,8 @@ pub use context_result::{ContextResultDispatcher, ContextResultRecoveryReport};
 #[doc(hidden)]
 pub use context_result::{ContextResultDispatcherTestFault, ContextResultDispatcherTestFaultPoint};
 pub use controller::{
-    AssignmentView, ConditionView, Controller, ObservationView, Phase, StartAssignment, TickReport,
-    Verdict,
+    AssignmentView, ConditionView, Controller, DEFAULT_MAX_OBSERVATION_SPREAD, ObservationRequest,
+    ObservationView, Phase, RecordObservation, StartAssignment, TickReport, Verdict,
 };
 pub use domain::{
     Capability, CatalogEpochId, FrameId, IdempotencyKey, PermissionRequestId, PolicyRevision,

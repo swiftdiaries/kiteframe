@@ -7,12 +7,12 @@ use crate::dsl::DefinitionKind;
 use crate::{
     AcceptedSemanticEvent, AgentExecutionView, AgentTaskEvent, AnswerQuestion, AssignmentView,
     CancelRun, CancelUserTask, ConnectorEventReceipt, ContextPluginUnavailable, ContextPluginWait,
-    IdempotencyKey, McpServerConfig, PauseUserTask, PermissionChoice, PermissionRequestId,
-    PolicyRevision, PrincipalId, PublishedDefinition, ReceiveConnectorEvent,
-    RegisterConnectorConfiguration, RegisteredConnectorConfiguration, RejectedSemanticEvent,
-    ResolveContext, ResolvePermission, ResolvedContextArtifact, ResumeUserTask, RetryRecovery,
-    RunEvent, RunId, RunView, SessionId, SessionPolicy, SessionView, StartAgent, StartAssignment,
-    StartRun, SubmitUserTask, UserTaskId,
+    IdempotencyKey, McpServerConfig, ObservationRequest, PauseUserTask, PermissionChoice,
+    PermissionRequestId, PolicyRevision, PrincipalId, PublishedDefinition, ReceiveConnectorEvent,
+    RecordObservation, RegisterConnectorConfiguration, RegisteredConnectorConfiguration,
+    RejectedSemanticEvent, ResolveContext, ResolvePermission, ResolvedContextArtifact,
+    ResumeUserTask, RetryRecovery, RunEvent, RunId, RunView, SessionId, SessionPolicy, SessionView,
+    StartAgent, StartAssignment, StartRun, SubmitUserTask, UserTaskId,
 };
 
 pub const AGENT_RUNTIME_UNAVAILABLE: &str = "agent_runtime_unavailable";
@@ -206,6 +206,8 @@ pub enum ApplicationCommand {
     StartAssignment(StartAssignment),
     GetAssignment(GetAssignment),
     StopAssignment(StopAssignment),
+    ListObservations,
+    RecordObservation(RecordObservation),
     Start(StartRun),
     Get(GetRun),
     Answer(AnswerQuestion),
@@ -230,6 +232,7 @@ pub enum ApplicationResult {
     AgentExecution(AgentExecutionView),
     AgentEvents(Vec<AgentTaskEvent>),
     Assignment(AssignmentView),
+    ObservationRequests(Vec<ObservationRequest>),
     Run(RunView),
     PolicyUpdated { revision: PolicyRevision },
     Events(Vec<RunEvent>),
@@ -371,6 +374,23 @@ impl ProtocolError {
         }
     }
 
+    /// Observation methods name the principal, idempotency and generation refusals, because a
+    /// connector host acts on each differently.
+    pub(crate) fn from_observation_store(error: crate::StoreError) -> Self {
+        let code = match error {
+            crate::StoreError::PrincipalMismatch => "principal_mismatch",
+            crate::StoreError::UserTaskNotFound => "user_task_not_found",
+            crate::StoreError::IdempotencyConflict => "idempotency_conflict",
+            crate::StoreError::StaleGeneration { .. } => "stale_generation",
+            crate::StoreError::ObservationClosed => "observation_closed",
+            error => return error.into(),
+        };
+        Self::StableApplication {
+            code,
+            message: "observation request failed".to_owned(),
+        }
+    }
+
     pub(crate) fn from_connector_store(error: crate::StoreError) -> Self {
         match error {
             crate::StoreError::IdempotencyConflict => Self::StableApplication {
@@ -483,6 +503,8 @@ pub(crate) fn command_session(command: &ApplicationCommand) -> Option<&SessionId
         ApplicationCommand::NewSession(_)
         | ApplicationCommand::ListSessions
         | ApplicationCommand::StopAssignment(_)
+        | ApplicationCommand::ListObservations
+        | ApplicationCommand::RecordObservation(_)
         | ApplicationCommand::Publish(_)
         | ApplicationCommand::UpdatePolicy(_)
         | ApplicationCommand::Get(_)
@@ -557,6 +579,18 @@ fn encode_application_result_with_kind(
                     "facts": observation.facts,
                     "observedAt": observation.observed_at.to_string(),
                 })),
+            })).collect::<Vec<_>>(),
+        }),
+        ApplicationResult::ObservationRequests(requests) => json!({
+            "requests": requests.into_iter().map(|request| json!({
+                "taskId": request.task_id.as_uuid(),
+                "generation": request.generation,
+                "condition": request.condition,
+                "evidenceType": request.evidence_type,
+                "subject": request.subject,
+                "connectorId": request.connector_id.as_str(),
+                "configurationVersion": request.configuration_version,
+                "contextRoleId": request.context_role_id,
             })).collect::<Vec<_>>(),
         }),
         ApplicationResult::AgentEvents(events) => json!({
