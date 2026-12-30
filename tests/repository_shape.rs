@@ -599,6 +599,7 @@ fn ci_structural_guard_requires_every_connector_check() {
     let without_job = workflow.replacen("  connectors:\n", "  decoy:\n", 1);
     assert!(assert_ci_isolation(&parse_ci_workflow(&without_job).unwrap()).is_err());
     for step in [
+        "Install connector dependencies",
         "Lint connectors",
         "Type-check connectors",
         "Test connectors",
@@ -617,6 +618,39 @@ fn ci_structural_guard_requires_every_connector_check() {
     );
     assert_ne!(outside, workflow);
     assert!(assert_ci_isolation(&parse_ci_workflow(&outside).unwrap()).is_err());
+
+    let job = "  connectors:\n    runs-on: ubuntu-latest\n";
+    let test_step = "      - name: Test connectors\n";
+    for (anchor, insertion) in [
+        (job, "    if: false\n"),
+        (job, "    continue-on-error: true\n"),
+        (test_step, "        if: false\n"),
+        (test_step, "        continue-on-error: true\n"),
+        (
+            test_step,
+            "        env:\n          PYTEST_ADDOPTS: --collect-only\n",
+        ),
+    ] {
+        let disabled = workflow.replacen(anchor, &format!("{anchor}{insertion}"), 1);
+        assert_ne!(disabled, workflow, "{anchor} is in ci.yml");
+        assert!(
+            assert_ci_isolation(&parse_ci_workflow(&disabled).unwrap()).is_err(),
+            "adding {insertion:?} passes the guard"
+        );
+    }
+}
+
+#[test]
+fn ci_structural_guard_requires_the_live_python_tests_to_run() {
+    let workflow = std::fs::read_to_string(".github/workflows/ci.yml").unwrap();
+    let live = "uv run --project clients/python --no-sync pytest -q clients/python/tests\n";
+    let deselected = workflow.replacen(
+        live,
+        "uv run --project clients/python --no-sync pytest -q -m \"not live\" clients/python/tests\n",
+        1,
+    );
+    assert_ne!(deselected, workflow);
+    assert!(assert_ci_isolation(&parse_ci_workflow(&deselected).unwrap()).is_err());
 }
 
 #[test]
@@ -693,6 +727,12 @@ struct CiWorkflow {
 #[derive(Debug, Deserialize)]
 struct CiJob {
     steps: Vec<CiStep>,
+    #[serde(rename = "if")]
+    condition: Option<String>,
+    #[serde(rename = "continue-on-error")]
+    continue_on_error: Option<yaml_serde::Value>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -706,6 +746,8 @@ struct CiStep {
     condition: Option<String>,
     #[serde(rename = "working-directory")]
     working_directory: Option<String>,
+    #[serde(rename = "continue-on-error")]
+    continue_on_error: Option<yaml_serde::Value>,
 }
 
 fn parse_ci_workflow(workflow: &str) -> Result<CiWorkflow, yaml_serde::Error> {
@@ -830,6 +872,15 @@ fn assert_ci_isolation(workflow: &CiWorkflow) -> Result<(), String> {
     {
         return Err("Python smoke does not consume the isolated database output".to_owned());
     }
+    // The python job deselects the live tests, so this step is the only one that runs them.
+    assert_run_lines(
+        smoke,
+        &[
+            "cargo build --bin kiteframe-harness",
+            "uv sync --project clients/python --no-install-project",
+            "uv run --project clients/python --no-sync pytest -q clients/python/tests",
+        ],
+    )?;
     assert_step(
         cleanup,
         None,
@@ -984,11 +1035,17 @@ fn assert_ci_isolation(workflow: &CiWorkflow) -> Result<(), String> {
         return Err("Pyright does not run from the Python client directory".to_owned());
     }
 
-    let connector_steps = &workflow
+    let connectors = workflow
         .jobs
         .get("connectors")
-        .ok_or("missing connectors job")?
-        .steps;
+        .ok_or("missing connectors job")?;
+    if connectors.condition.is_some()
+        || connectors.continue_on_error.is_some()
+        || !connectors.env.is_empty()
+    {
+        return Err("the connectors job must run unconditionally and fail CI".to_owned());
+    }
+    let connector_steps = &connectors.steps;
     for (name, command) in [
         ("Install connector dependencies", "uv sync --locked"),
         ("Lint connectors", "uv run ruff check ."),
@@ -999,6 +1056,8 @@ fn assert_ci_isolation(workflow: &CiWorkflow) -> Result<(), String> {
         if step.working_directory.as_deref() != Some("connectors")
             || step.run.as_deref().map(str::trim) != Some(command)
             || step.condition.is_some()
+            || step.continue_on_error.is_some()
+            || !step.env.is_empty()
         {
             return Err(format!("{name} does not run `{command}` in connectors/"));
         }
