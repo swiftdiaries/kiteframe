@@ -1,9 +1,9 @@
 use serde_json::{Value, json};
-use sqlx::{Postgres, Row, Transaction};
+use sqlx::{PgConnection, Postgres, Row, Transaction};
 
 use crate::controller::{
-    AssignmentView, ConditionView, ObservationView, Phase, StartAssignment, TickReport, Verdict,
-    goal_contract, validate_input,
+    AssignmentView, ConditionView, ListAssignments, ObservationView, Phase, StartAssignment,
+    TickReport, Verdict, goal_contract, validate_input,
 };
 use crate::dsl::CompiledAgent;
 use crate::{
@@ -13,8 +13,8 @@ use crate::{
 };
 
 use super::agent::{
-    agent_execution_from_row, append_agent_task_event, operational_status, task_lifecycle,
-    valid_reason_code,
+    AGENT_ROW_SELECT, agent_execution_from_row, append_agent_task_event, operational_status,
+    task_lifecycle, valid_reason_code,
 };
 use super::connector::current_context_routes;
 use super::postgres::definition_from_row;
@@ -33,9 +33,7 @@ impl PostgresStore {
         lock_active_session(&mut tx, &request.session_id, principal).await?;
         if let Some(task_id) = replayed_assignment(&mut tx, request).await? {
             tx.commit().await?;
-            return self
-                .get_assignment(principal, &request.session_id, &task_id)
-                .await;
+            return self.get_assignment(principal, &task_id).await;
         }
         let (definition, agent) = resolve_assignment_agent(&mut tx, &request.agent).await?;
         tx.commit().await?;
@@ -89,9 +87,7 @@ impl PostgresStore {
             lock_active_session(&mut tx, &request.session_id, principal).await?;
         if let Some(task_id) = replayed_assignment(&mut tx, request).await? {
             tx.commit().await?;
-            return self
-                .get_assignment(principal, &request.session_id, &task_id)
-                .await;
+            return self.get_assignment(principal, &task_id).await;
         }
         if policy.policy_revision != session_policy_revision {
             return Err(StoreError::PolicyRevisionConflict);
@@ -135,26 +131,84 @@ impl PostgresStore {
         )
         .await?;
         tx.commit().await?;
-        self.get_assignment(principal, &request.session_id, &candidate.id)
-            .await
+        self.get_assignment(principal, &candidate.id).await
     }
 
+    /// Reads the principal's assignment by id alone, from any session or none. A stranger and
+    /// an unknown id get the same `UserTaskNotFound`.
     pub(crate) async fn get_assignment(
         &self,
         principal: &PrincipalId,
-        session_id: &SessionId,
         task_id: &UserTaskId,
     ) -> Result<AssignmentView, StoreError> {
-        let row = self.agent_row(session_id, task_id).await?;
-        let execution = agent_execution_from_row(&row, self.agent_runtime_ceilings())?;
-        if &execution.task.principal != principal {
-            return Err(StoreError::PrincipalMismatch);
+        let mut connection = self.pool().acquire().await?;
+        self.read_assignment(&mut connection, principal, task_id)
+            .await
+    }
+
+    /// One page of the principal's assignments, newest first. Every read runs in one
+    /// repeatable-read snapshot, so the page never mixes states from before and after a tick.
+    pub(crate) async fn list_assignments(
+        &self,
+        principal: &PrincipalId,
+        request: &ListAssignments,
+    ) -> Result<Vec<AssignmentView>, StoreError> {
+        let (state, operational_status) = match request.phase.map(stored_phase) {
+            Some((state, status)) => (Some(state), status),
+            None => (None, None),
+        };
+        let mut tx = self.pool().begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        // Assignment ids are UUIDv7, so id order is start order.
+        let task_ids: Vec<uuid::Uuid> = sqlx::query_scalar(
+            "SELECT t.id FROM user_tasks t JOIN assignment_wakes w ON w.task_id = t.id \
+             WHERE t.principal = $1 AND ($2::UUID IS NULL OR t.id < $2) \
+               AND ($3::TEXT IS NULL OR t.state = $3) \
+               AND ($4::TEXT IS NULL OR t.operational_status = $4) \
+             ORDER BY t.id DESC LIMIT $5",
+        )
+        .bind(principal.as_str())
+        .bind(request.before.as_ref().map(UserTaskId::as_uuid))
+        .bind(state)
+        .bind(operational_status)
+        .bind(i64::from(request.limit))
+        .fetch_all(&mut *tx)
+        .await?;
+        let mut page = Vec::with_capacity(task_ids.len());
+        for task_id in task_ids {
+            page.push(
+                self.read_assignment(&mut tx, principal, &UserTaskId::new(task_id))
+                    .await?,
+            );
         }
+        tx.commit().await?;
+        Ok(page)
+    }
+
+    async fn read_assignment(
+        &self,
+        connection: &mut PgConnection,
+        principal: &PrincipalId,
+        task_id: &UserTaskId,
+    ) -> Result<AssignmentView, StoreError> {
+        // The principal is in the statement, so a stranger's read finds nothing to tell apart
+        // from an unknown id.
+        let row = sqlx::query(&format!(
+            "{AGENT_ROW_SELECT} WHERE t.id = $1 AND t.principal = $2"
+        ))
+        .bind(task_id.as_uuid())
+        .bind(principal.as_str())
+        .fetch_optional(&mut *connection)
+        .await?
+        .ok_or(StoreError::UserTaskNotFound)?;
+        let execution = agent_execution_from_row(&row, self.agent_runtime_ceilings())?;
         let wake = sqlx::query(
             "SELECT deadline_at, next_wake_at, generation FROM assignment_wakes WHERE task_id = $1",
         )
         .bind(task_id.as_uuid())
-        .fetch_optional(self.pool())
+        .fetch_optional(&mut *connection)
         .await?
         .ok_or(StoreError::UserTaskNotFound)?;
         let agent: CompiledAgent = serde_json::from_value(row.get("compiled_definition"))
@@ -165,7 +219,7 @@ impl PostgresStore {
              ORDER BY condition, generation DESC, observed_at DESC",
         )
         .bind(task_id.as_uuid())
-        .fetch_all(self.pool())
+        .fetch_all(&mut *connection)
         .await?
         .into_iter()
         .map(|row| {
@@ -283,7 +337,7 @@ impl PostgresStore {
         // The principal is in the locking statement, so a stranger's stop never locks, or waits
         // on, someone else's task.
         let task = sqlx::query(
-            "SELECT session_id, state, revision FROM user_tasks \
+            "SELECT state, revision FROM user_tasks \
              WHERE id = $1 AND principal = $2 FOR UPDATE",
         )
         .bind(task_id.as_uuid())
@@ -291,7 +345,6 @@ impl PostgresStore {
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(StoreError::UserTaskNotFound)?;
-        let session_id = SessionId::new(task.get("session_id"));
         let goal_revision: i64 =
             sqlx::query_scalar("SELECT revision FROM goal_states WHERE task_id = $1 FOR UPDATE")
                 .bind(task_id.as_uuid())
@@ -334,7 +387,7 @@ impl PostgresStore {
             TaskLifecycle::Succeeded | TaskLifecycle::Failed | TaskLifecycle::Cancelled => {}
         }
         tx.commit().await?;
-        self.get_assignment(principal, &session_id, task_id).await
+        self.get_assignment(principal, task_id).await
     }
 }
 
@@ -445,6 +498,18 @@ async fn claim_due_assignment(
 const ELAPSED_LIMIT_REACHED: &str = "elapsed_limit_reached";
 /// Stored in `user_tasks.cancellation_reason` and the `task.cancelled` event by a stop.
 const ASSIGNMENT_STOPPED: &str = "assignment stopped";
+
+/// The stored `user_tasks.state` and, for a running phase, `operational_status` of a phase:
+/// the inverse of `Phase::from_stored`.
+fn stored_phase(phase: Phase) -> (&'static str, Option<&'static str>) {
+    match phase {
+        Phase::Sleeping => ("running", Some("waiting_for_event")),
+        Phase::Observing => ("running", Some("waiting_for_context")),
+        Phase::Met => ("succeeded", None),
+        Phase::Stopped => ("cancelled", None),
+        Phase::Expired => ("failed", None),
+    }
+}
 
 async fn lock_active_session(
     tx: &mut Transaction<'_, Postgres>,

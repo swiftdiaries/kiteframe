@@ -37,15 +37,31 @@ impl Controller {
             .await
     }
 
+    /// Reads the principal's assignment by id alone, so it reaches the assignment from any
+    /// session or none, after the session that started it closed or expired. Another
+    /// principal's assignment is reported as `UserTaskNotFound`, like an unknown one.
     pub async fn get(
         &self,
         principal: &PrincipalId,
-        session_id: SessionId,
         task_id: UserTaskId,
     ) -> Result<AssignmentView, StoreError> {
-        self.store
-            .get_assignment(principal, &session_id, &task_id)
-            .await
+        self.store.get_assignment(principal, &task_id).await
+    }
+
+    /// One page of the principal's assignments, newest first. Pass the last id of a page as
+    /// `before` to read the next one.
+    pub async fn list(
+        &self,
+        principal: &PrincipalId,
+        request: ListAssignments,
+    ) -> Result<Vec<AssignmentView>, StoreError> {
+        if !(1..=ListAssignments::MAX_LIMIT).contains(&request.limit) {
+            return Err(StoreError::InvalidUserTask(format!(
+                "limit must be between 1 and {}",
+                ListAssignments::MAX_LIMIT
+            )));
+        }
+        self.store.list_assignments(principal, &request).await
     }
 
     /// Claims up to `limit` running assignments whose wake or deadline is due by the database
@@ -79,6 +95,21 @@ pub struct TickReport {
     pub woke: usize,
     /// Assignments that reached their deadline and failed with `elapsed_limit_reached`.
     pub expired: usize,
+}
+
+/// A page request for `Controller::list`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ListAssignments {
+    /// Only assignments in this phase; all phases when absent.
+    pub phase: Option<Phase>,
+    /// Only assignments started before this one.
+    pub before: Option<UserTaskId>,
+    /// From 1 to `MAX_LIMIT`.
+    pub limit: u32,
+}
+
+impl ListAssignments {
+    pub const MAX_LIMIT: u32 = 100;
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

@@ -2063,35 +2063,9 @@ impl PostgresStore {
         session_id: &SessionId,
         task_id: &UserTaskId,
     ) -> Result<PgRow, StoreError> {
-        sqlx::query(
-            "SELECT t.id AS task_id, t.session_id, t.principal, t.request_digest, \
-                    t.target, t.preferences, t.state AS task_state, t.operational_status, \
-                    t.revision, t.created_at, \
-                    d.id AS definition_id, d.definition_kind, d.name AS definition_name, \
-                    d.version AS definition_version, d.definition_hash, d.compiled_definition, \
-                    g.task_id AS goal_task_id, g.contract_version, g.objective, \
-                    g.success_criteria, g.constraints, g.blocked_when, g.contract_digest, \
-                    gs.phase AS goal_phase, gs.revision AS goal_revision, \
-                    gs.current_blocker_id, \
-                    b.blocked_when_index, b.reason_code AS blocker_reason_code, \
-                    b.explanation AS blocker_explanation, b.evidence_ids AS blocker_evidence_ids, \
-                    b.unlock_conditions AS blocker_unlock_conditions, \
-                    b.goal_revision AS blocker_goal_revision, \
-                    rs.task_revision AS runtime_task_revision, \
-                    rs.schema_version AS runtime_schema_version, rs.runtime_id, \
-                    rs.disposition AS runtime_disposition, rs.payload AS runtime_payload, \
-                    rs.ceiling_bytes AS runtime_ceiling_bytes, \
-                    rs.canonical_bytes AS runtime_canonical_bytes, \
-                    rs.snapshot_digest AS runtime_snapshot_digest \
-             FROM user_tasks t \
-             JOIN workflow_definitions d ON d.id = t.definition_id \
-             LEFT JOIN goal_contracts g ON g.task_id = t.id \
-             LEFT JOIN goal_states gs ON gs.task_id = t.id \
-             LEFT JOIN goal_blockers b \
-               ON b.task_id = gs.task_id AND b.id = gs.current_blocker_id \
-             LEFT JOIN agent_runtime_snapshots rs ON rs.task_id = t.id \
-             WHERE t.session_id = $1 AND t.id = $2",
-        )
+        sqlx::query(&format!(
+            "{AGENT_ROW_SELECT} WHERE t.session_id = $1 AND t.id = $2"
+        ))
         .bind(session_id.as_uuid())
         .bind(task_id.as_uuid())
         .fetch_optional(self.pool())
@@ -3708,6 +3682,35 @@ pub(super) fn require_scripted_agent(dsl_version: &Value) -> Result<(), StoreErr
         )),
     }
 }
+
+/// Every column `agent_execution_from_row` reads, joined from a task's aggregates. Callers
+/// append the `WHERE` clause.
+pub(super) const AGENT_ROW_SELECT: &str = "SELECT t.id AS task_id, t.session_id, t.principal, t.request_digest, \
+                    t.target, t.preferences, t.state AS task_state, t.operational_status, \
+                    t.revision, t.created_at, \
+                    d.id AS definition_id, d.definition_kind, d.name AS definition_name, \
+                    d.version AS definition_version, d.definition_hash, d.compiled_definition, \
+                    g.task_id AS goal_task_id, g.contract_version, g.objective, \
+                    g.success_criteria, g.constraints, g.blocked_when, g.contract_digest, \
+                    gs.phase AS goal_phase, gs.revision AS goal_revision, \
+                    gs.current_blocker_id, \
+                    b.blocked_when_index, b.reason_code AS blocker_reason_code, \
+                    b.explanation AS blocker_explanation, b.evidence_ids AS blocker_evidence_ids, \
+                    b.unlock_conditions AS blocker_unlock_conditions, \
+                    b.goal_revision AS blocker_goal_revision, \
+                    rs.task_revision AS runtime_task_revision, \
+                    rs.schema_version AS runtime_schema_version, rs.runtime_id, \
+                    rs.disposition AS runtime_disposition, rs.payload AS runtime_payload, \
+                    rs.ceiling_bytes AS runtime_ceiling_bytes, \
+                    rs.canonical_bytes AS runtime_canonical_bytes, \
+                    rs.snapshot_digest AS runtime_snapshot_digest \
+             FROM user_tasks t \
+             JOIN workflow_definitions d ON d.id = t.definition_id \
+             LEFT JOIN goal_contracts g ON g.task_id = t.id \
+             LEFT JOIN goal_states gs ON gs.task_id = t.id \
+             LEFT JOIN goal_blockers b \
+               ON b.task_id = gs.task_id AND b.id = gs.current_blocker_id \
+             LEFT JOIN agent_runtime_snapshots rs ON rs.task_id = t.id";
 
 pub(super) fn definition_from_agent_row(row: &PgRow) -> Result<CompiledDefinition, StoreError> {
     if definition_kind(&row.get::<String, _>("definition_kind"))? != DefinitionKind::Agent {

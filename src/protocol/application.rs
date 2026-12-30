@@ -197,8 +197,24 @@ impl Application {
                     .map(ApplicationResult::ContextPluginWait)
                     .map_err(ProtocolError::from_connector_store);
             }
-            // Authorized by principal alone, so an assignment stays stoppable without an
-            // active session.
+            // An assignment belongs to its principal, not to the session that started it, so
+            // these are authorized by principal alone and work without an active session.
+            ApplicationCommand::GetAssignment(request) => {
+                return self
+                    .controller
+                    .get(&context.connection_principal, request.task_id.clone())
+                    .await
+                    .map(ApplicationResult::Assignment)
+                    .map_err(ProtocolError::from_task_store);
+            }
+            ApplicationCommand::ListAssignments(request) => {
+                return self
+                    .controller
+                    .list(&context.connection_principal, request.clone())
+                    .await
+                    .map(ApplicationResult::Assignments)
+                    .map_err(ProtocolError::from_task_store);
+            }
             ApplicationCommand::StopAssignment(request) => {
                 return self
                     .controller
@@ -318,16 +334,6 @@ impl Application {
                 .await
                 .map(ApplicationResult::Assignment)
                 .map_err(ProtocolError::from_task_store),
-            ApplicationCommand::GetAssignment(request) => self
-                .controller
-                .get(
-                    &context.connection_principal,
-                    request.session_id,
-                    request.task_id,
-                )
-                .await
-                .map(ApplicationResult::Assignment)
-                .map_err(ProtocolError::from_task_store),
             ApplicationCommand::ReplayAgentEvents(cursor) => {
                 let mut after = u64::try_from(cursor.after).map_err(|_| {
                     ProtocolError::InvalidPayload(
@@ -433,6 +439,8 @@ impl Application {
             | ApplicationCommand::ReceiveConnectorEvent(_)
             | ApplicationCommand::ResolveContext(_)
             | ApplicationCommand::ContextPluginUnavailable(_)
+            | ApplicationCommand::GetAssignment(_)
+            | ApplicationCommand::ListAssignments(_)
             | ApplicationCommand::StopAssignment(_) => {
                 unreachable!("session lifecycle commands are handled before session binding")
             }

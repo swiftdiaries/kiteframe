@@ -10,9 +10,9 @@ use std::time::Duration as StdDuration;
 use async_trait::async_trait;
 use kiteframe::{
     Application, ApplicationCommand, ApplicationContext, ApplicationResult, AssignmentView,
-    Controller, CreateSession, Engine, EngineConfig, InProcessToolRegistry, OperationalStatus,
-    PersistedAuthorizer, Phase, PostgresStore, PrincipalId, ProtocolError, PublishDefinition,
-    TaskLifecycle, UserTaskId, V1Adapter,
+    CloseSession, Controller, CreateSession, Engine, EngineConfig, InProcessToolRegistry,
+    ListAssignments, OperationalStatus, PersistedAuthorizer, Phase, PostgresStore, PrincipalId,
+    ProtocolError, PublishDefinition, TaskLifecycle, UserTaskId, V1Adapter,
 };
 use kiteframe_ai::{ModelClient, ModelError, ModelRequest, ModelResponse};
 use serde_json::{Value, json};
@@ -133,13 +133,23 @@ impl World {
     /// owner registers, and starts it. The first wake is due at start.
     async fn started(&self) -> (ApplicationContext, AssignmentView) {
         let owner = self.person("wake-owner").await;
+        let agent = self.routed(&owner).await;
+        let view = self.start(&owner, &agent, "start").await;
+        assert_eq!(view.phase, Phase::Sleeping);
+        assert_eq!(view.generation, 0);
+        (owner, view)
+    }
+
+    /// Publishes `watch_pr` under a fresh name and routes its three conditions to a connector
+    /// the owner registers. Returns the agent's name.
+    async fn routed(&self, owner: &ApplicationContext) -> String {
         let agent = format!("watch_pr_{}", Uuid::now_v7().simple());
         let source = std::fs::read_to_string("examples/watch_pr.kite")
             .unwrap()
             .replacen("agent watch_pr(", &format!("agent {agent}("), 1);
         self.application
             .dispatch(
-                &owner,
+                owner,
                 ApplicationCommand::Publish(PublishDefinition {
                     expected_kind: None,
                     source,
@@ -171,7 +181,7 @@ impl World {
             })
             .collect::<Vec<_>>();
         self.call(
-            &owner,
+            owner,
             "_kiteframe/connector/register",
             json!({
                 "connectorId": format!("github-reader-{}", Uuid::now_v7().simple()),
@@ -196,38 +206,88 @@ impl World {
         )
         .await
         .expect("register connector");
-        let view = assignment(
+        agent
+    }
+
+    async fn start(&self, owner: &ApplicationContext, agent: &str, key: &str) -> AssignmentView {
+        assignment(
             self.call(
-                &owner,
+                owner,
                 "_kiteframe/assignment/start",
                 json!({
                     "sessionId": owner.session_id.as_ref().unwrap().as_uuid(),
                     "agent": {"name": agent},
                     "input": {"repository": "acme/payments", "pull_request": 142},
-                    "idempotencyKey": "start",
+                    "idempotencyKey": key,
                 }),
             )
             .await
             .expect("start"),
-        );
-        assert_eq!(view.phase, Phase::Sleeping);
-        assert_eq!(view.generation, 0);
-        (owner, view)
+        )
     }
 
     async fn get(&self, owner: &ApplicationContext, task_id: &UserTaskId) -> AssignmentView {
-        assignment(
-            self.call(
-                owner,
-                "_kiteframe/assignment/get",
-                json!({
-                    "sessionId": owner.session_id.as_ref().unwrap().as_uuid(),
-                    "taskId": task_id.as_uuid(),
+        self.read(owner, task_id).await.expect("get")
+    }
+
+    /// Sends the assignment id alone: `assignment/get` takes no session.
+    async fn read(
+        &self,
+        context: &ApplicationContext,
+        task_id: &UserTaskId,
+    ) -> Result<AssignmentView, ProtocolError> {
+        self.call(
+            context,
+            "_kiteframe/assignment/get",
+            json!({"taskId": task_id.as_uuid()}),
+        )
+        .await
+        .map(assignment)
+    }
+
+    async fn list(
+        &self,
+        context: &ApplicationContext,
+        params: Value,
+    ) -> Result<Vec<AssignmentView>, ProtocolError> {
+        match self
+            .call(context, "_kiteframe/assignment/list", params)
+            .await?
+        {
+            ApplicationResult::Assignments(views) => Ok(views),
+            _ => panic!("expected a list of assignments"),
+        }
+    }
+
+    /// A new session of the same principal.
+    async fn another_session(&self, owner: &ApplicationContext) -> ApplicationContext {
+        let session = self
+            .store
+            .create_session(CreateSession {
+                principal: owner.connection_principal.clone(),
+                working_directory: "/controller-wakes".to_owned(),
+                retention_until: OffsetDateTime::now_utc() + Duration::days(1),
+            })
+            .await
+            .expect("session");
+        ApplicationContext {
+            connection_principal: owner.connection_principal.clone(),
+            session_id: Some(session.id),
+        }
+    }
+
+    async fn close(&self, context: &ApplicationContext) {
+        let result = self
+            .application
+            .dispatch(
+                context,
+                ApplicationCommand::CloseSession(CloseSession {
+                    session_id: context.session_id.clone().unwrap(),
                 }),
             )
             .await
-            .expect("get"),
-        )
+            .expect("close session");
+        assert!(matches!(result, ApplicationResult::Closed));
     }
 
     async fn stop(
@@ -893,4 +953,302 @@ async fn a_new_application_keeps_waking_an_assignment_an_earlier_one_started() {
     later.set_wake(&task_id, "next_wake_at = now()").await;
     later.tick_until_idle().await;
     assert_eq!(later.get(&owner, &task_id).await.generation, 2);
+}
+
+// Ticket 2: an assignment belongs to its principal, not to the session that started it.
+
+// ticket 2, ac-1
+#[tokio::test]
+async fn closing_the_starting_session_leaves_the_assignment_running_and_waking() {
+    let _serial = serial().await;
+    let world = World::new().await;
+    let (owner, view) = world.started().await;
+    let task_id = &view.execution.task.id;
+    let before = world.durable_state(task_id).await;
+
+    world.close(&owner).await;
+
+    assert_eq!(world.durable_state(task_id).await, before);
+    assert_eq!(kinds(&world.events(task_id).await), ["agent.started"]);
+    let later = world.another_session(&owner).await;
+    assert_eq!(world.get(&later, task_id).await, view);
+
+    world.tick_until_idle().await;
+    let read = world.get(&later, task_id).await;
+    assert_eq!((read.phase, read.generation), (Phase::Observing, 1));
+    world.set_wake(task_id, "next_wake_at = now()").await;
+    world.tick_until_idle().await;
+    assert_eq!(world.get(&later, task_id).await.generation, 2);
+    assert_eq!(
+        kinds(&world.events(task_id).await),
+        ["agent.started", "controller.woke", "controller.woke"]
+    );
+}
+
+// ticket 2, ac-2: the same close still cancels the session's old-form task.
+#[tokio::test]
+async fn closing_a_session_cancels_its_old_form_task_and_spares_its_assignment() {
+    let _serial = serial().await;
+    let world = World::new().await;
+    let (owner, view) = world.started().await;
+    let task_id = &view.execution.task.id;
+    let babysit = format!("babysit_pr_{}", Uuid::now_v7().simple());
+    world
+        .application
+        .dispatch(
+            &owner,
+            ApplicationCommand::Publish(PublishDefinition {
+                expected_kind: None,
+                source: format!(
+                    r#"agent {babysit}(repository: string, pull_request: integer) -> string {{
+  entry inspect(repository = repository, pull_request = pull_request)
+  limits {{
+    steps: 100
+    model_turns_per_task: 10
+    tool_calls_per_response: 4
+    parallel_branches: 4
+    response_item_bytes: 16384
+    active_execution_seconds: 60
+    elapsed_seconds: 600
+  }}
+  task inspect(repository: string, pull_request: integer) -> string {{
+    model reasoning
+    prompt """Inspect the pull request."""
+    tools []
+    on ok(answer: string) {{ done answer }}
+  }}
+}}"#
+                ),
+            }),
+        )
+        .await
+        .expect("publish babysit_pr");
+    let mut submit: Value =
+        serde_json::from_str(include_str!("fixtures/task/babysit_pr.submit.json")).unwrap();
+    submit["sessionId"] = json!(owner.session_id.as_ref().unwrap().as_uuid());
+    submit["agent"] = json!({"name": babysit});
+    let ApplicationResult::Task(old_form) = world
+        .call(&owner, "_kiteframe/task/submit", submit)
+        .await
+        .expect("submit an old-form task")
+    else {
+        panic!("expected an accepted task");
+    };
+    let before = world.durable_state(task_id).await;
+
+    world.close(&owner).await;
+
+    let old_state = world.durable_state(&old_form.id).await;
+    assert_eq!(old_state["task"]["state"], json!("cancelled"));
+    assert_eq!(
+        old_state["task"]["cancellation_reason"],
+        json!("session closed")
+    );
+    let old_events = world.events(&old_form.id).await;
+    assert_eq!(
+        kinds(&old_events).last(),
+        Some(&"task.cancelled"),
+        "{old_events:?}"
+    );
+    assert_eq!(
+        old_events.last().unwrap().metadata,
+        json!({"reason": "session closed"})
+    );
+    assert_eq!(world.durable_state(task_id).await, before);
+}
+
+// ticket 2, ac-3
+#[tokio::test]
+async fn get_and_stop_reach_an_assignment_after_its_session_closes_and_expires() {
+    let _serial = serial().await;
+    let world = World::new().await;
+    let (owner, view) = world.started().await;
+    let task_id = &view.execution.task.id;
+    let other = world.another_session(&owner).await;
+    let sessionless = ApplicationContext {
+        connection_principal: owner.connection_principal.clone(),
+        session_id: None,
+    };
+    assert_eq!(world.get(&other, task_id).await, view);
+    assert_eq!(world.get(&sessionless, task_id).await, view);
+
+    world.close(&owner).await;
+    assert_eq!(world.get(&owner, task_id).await, view);
+    assert_eq!(world.get(&other, task_id).await, view);
+
+    sqlx::query("UPDATE sessions SET retention_until = now() - interval '1 day' WHERE id = $1")
+        .bind(owner.session_id.as_ref().unwrap().as_uuid())
+        .execute(world.pool())
+        .await
+        .unwrap();
+    // The starting session no longer binds any session-scoped method.
+    world
+        .call(
+            &owner,
+            "_kiteframe/agent/get",
+            json!({
+                "sessionId": owner.session_id.as_ref().unwrap().as_uuid(),
+                "taskId": task_id.as_uuid(),
+            }),
+        )
+        .await
+        .expect_err("a closed, expired session binds nothing");
+    assert_eq!(world.get(&owner, task_id).await, view);
+    assert_eq!(world.get(&sessionless, task_id).await, view);
+
+    let stopped = world.stop(&owner, task_id).await.expect("stop");
+    assert_eq!(stopped.phase, Phase::Stopped);
+    assert_eq!(world.get(&sessionless, task_id).await, stopped);
+    assert_eq!(world.get(&other, task_id).await, stopped);
+}
+
+// ticket 2, ac-4
+#[tokio::test]
+async fn list_pages_the_principals_assignments_newest_first_by_phase() {
+    let _serial = serial().await;
+    let world = World::new().await;
+    let owner = world.person("list-owner").await;
+    let agent = world.routed(&owner).await;
+    let mut started = Vec::new();
+    for key in ["met", "stopped", "expired", "observing"] {
+        started.push(world.start(&owner, &agent, key).await.execution.task.id);
+    }
+    let [met, stopped, expired, observing] = <[UserTaskId; 4]>::try_from(started).unwrap();
+    world.tick_until_idle().await;
+    world.stop(&owner, &stopped).await.expect("stop");
+    world.set_wake(&expired, "deadline_at = now()").await;
+    world.tick_until_idle().await;
+    // Judging belongs to a later ticket; write Met as it will be stored.
+    sqlx::query(
+        "UPDATE user_tasks SET state = 'succeeded', operational_status = 'finished', \
+         revision = revision + 1, finished_at = now() WHERE id = $1",
+    )
+    .bind(met.as_uuid())
+    .execute(world.pool())
+    .await
+    .unwrap();
+    let sleeping = world
+        .start(&owner, &agent, "sleeping")
+        .await
+        .execution
+        .task
+        .id;
+    let newest_first = [&sleeping, &observing, &expired, &stopped, &met];
+    let ids = |views: &[AssignmentView]| {
+        views
+            .iter()
+            .map(|view| view.execution.task.id.clone())
+            .collect::<Vec<_>>()
+    };
+
+    let all = world
+        .list(&owner, json!({"limit": 100}))
+        .await
+        .expect("list");
+    assert_eq!(ids(&all), newest_first.map(Clone::clone));
+    for view in &all {
+        assert_eq!(
+            &world.get(&owner, &view.execution.task.id).await,
+            view,
+            "a listed assignment reads back as get returns it"
+        );
+    }
+    for (phase, name, task_id) in [
+        (Phase::Sleeping, "sleeping", &sleeping),
+        (Phase::Observing, "observing", &observing),
+        (Phase::Met, "met", &met),
+        (Phase::Stopped, "stopped", &stopped),
+        (Phase::Expired, "expired", &expired),
+    ] {
+        let page = world
+            .list(&owner, json!({"phase": name, "limit": 100}))
+            .await
+            .expect("list a phase");
+        assert_eq!(ids(&page), std::slice::from_ref(task_id), "{name}");
+        assert_eq!(page[0].phase, phase, "{name}");
+    }
+
+    let mut pages = Vec::new();
+    let mut before = None::<UserTaskId>;
+    loop {
+        let mut params = json!({"limit": 2});
+        if let Some(before) = &before {
+            params["before"] = json!(before.as_uuid());
+        }
+        let page = ids(&world.list(&owner, params).await.expect("page"));
+        if page.is_empty() {
+            break;
+        }
+        assert!(page.len() <= 2);
+        before = page.last().cloned();
+        pages.push(page);
+    }
+    assert_eq!(
+        pages,
+        [
+            vec![sleeping.clone(), observing.clone()],
+            vec![expired.clone(), stopped.clone()],
+            vec![met.clone()],
+        ]
+    );
+
+    let sessionless = ApplicationContext {
+        connection_principal: owner.connection_principal.clone(),
+        session_id: None,
+    };
+    world.close(&owner).await;
+    let later = world.list(&sessionless, json!({"limit": 100})).await;
+    assert_eq!(ids(&later.expect("list without a session")).len(), 5);
+    for limit in [0, ListAssignments::MAX_LIMIT + 1] {
+        let error = world
+            .list(&sessionless, json!({"limit": limit}))
+            .await
+            .expect_err("the page size is bounded");
+        assert!(
+            matches!(error, ProtocolError::InvalidPayload(_)),
+            "{error:?}"
+        );
+    }
+    let error = world
+        .list(&sessionless, json!({"phase": "running", "limit": 1}))
+        .await
+        .expect_err("an unknown phase is refused");
+    assert!(
+        matches!(error, ProtocolError::InvalidPayload(_)),
+        "{error:?}"
+    );
+}
+
+// ticket 2, ac-5
+#[tokio::test]
+async fn a_stranger_lists_nothing_and_reads_like_an_unknown_assignment() {
+    let _serial = serial().await;
+    let world = World::new().await;
+    let (owner, view) = world.started().await;
+    let task_id = &view.execution.task.id;
+    let stranger = world.person("list-stranger").await;
+    let borrowed = ApplicationContext {
+        connection_principal: stranger.connection_principal.clone(),
+        session_id: owner.session_id.clone(),
+    };
+
+    for context in [&stranger, &borrowed] {
+        assert_eq!(
+            world.list(context, json!({"limit": 100})).await.unwrap(),
+            []
+        );
+        let before_newer = json!({"limit": 100, "before": Uuid::now_v7()});
+        assert_eq!(world.list(context, before_newer).await.unwrap(), []);
+        let foreign = world
+            .read(context, task_id)
+            .await
+            .expect_err("a stranger cannot read the assignment");
+        let unknown = world
+            .read(context, &UserTaskId::new(Uuid::now_v7()))
+            .await
+            .expect_err("an unknown assignment cannot be read");
+        assert_eq!(stable_code(&foreign), "user_task_not_found");
+        assert_eq!(stable_code(&foreign), stable_code(&unknown));
+    }
+    assert_eq!(world.get(&owner, task_id).await, view);
 }

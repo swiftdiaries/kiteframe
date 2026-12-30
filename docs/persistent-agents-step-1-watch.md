@@ -112,7 +112,7 @@ CREATE TRIGGER observations_reject_update_delete
 
 ## Which path new-form agents use
 
-**Decision: keep the assignment on `user_tasks`, and give wakes and observations their own small path.** The assignment reuses `user_tasks`, `goal_contracts`, `goal_states`, `agent_task_events`, cancel and session close. It does not use `agent_runtime_snapshots`, `agent_transitions`, `agent_commands`, `context_artifacts` or the context-result dispatcher. These reuses hold without a snapshot row. Startup recovery only visits tasks that have commands (`src/store/agent.rs:1898`). Cancel skips an absent snapshot (`src/store/agent.rs:1704`). `get_agent_execution` returns `runtime: None` (`src/store/agent.rs:3767`). Nothing in `src/` reads `goal_criterion_assertions` or `agent_policy_decisions`, so Met can skip them.
+**Decision: keep the assignment on `user_tasks`, and give wakes and observations their own small path.** The assignment reuses `user_tasks`, `goal_contracts`, `goal_states`, `agent_task_events` and cancel. Session close skips it (product decision 3). It does not use `agent_runtime_snapshots`, `agent_transitions`, `agent_commands`, `context_artifacts` or the context-result dispatcher. These reuses hold without a snapshot row. Startup recovery only visits tasks that have commands (`src/store/agent.rs:1898`). Cancel skips an absent snapshot (`src/store/agent.rs:1704`). `get_agent_execution` returns `runtime: None` (`src/store/agent.rs:3767`). Nothing in `src/` reads `goal_criterion_assertions` or `agent_policy_decisions`, so Met can skip them.
 
 Reasons the command path does not fit:
 
@@ -138,8 +138,8 @@ stateDiagram-v2
   Observing --> Sleeping: last observation, any unsatisfied or spread too wide
   Sleeping --> Expired: deadline reached (tick)
   Observing --> Expired: deadline reached (tick)
-  Sleeping --> Stopped: assignment/stop or session close
-  Observing --> Stopped: assignment/stop or session close
+  Sleeping --> Stopped: assignment/stop or task/cancel
+  Observing --> Stopped: assignment/stop or task/cancel
   Met --> [*]
   Expired --> [*]
   Stopped --> [*]
@@ -200,7 +200,7 @@ sequenceDiagram
 
 **Stop.** Add `_kiteframe/assignment/stop`. It takes no revision, locks the task, and reuses the cancel transition, which tolerates a missing snapshot and marks the task `cancelled`. Stopping an ended assignment returns its current view. The tick only selects running tasks, and records fail on non-running tasks, so the stop is final. `task/cancel` still works, but it compares revisions and each wake bumps the revision, so it can lose a race with a tick. A stop must never lose that race.
 
-**Read surface.** `_kiteframe/assignment/get` returns `AssignmentView`: phase, generation, next wake, deadline, and for each condition its verdict, facts and `observed_at`. History is the existing cursor read `_kiteframe/task/events`, which gains the four new kinds.
+**Read surface.** `_kiteframe/assignment/get` takes the assignment id alone and returns `AssignmentView`: phase, generation, next wake, deadline, and for each condition its verdict, facts and `observed_at`. `_kiteframe/assignment/list` returns the principal's assignments newest first, takes an optional `phase` filter and a `before` id to page, and requires a `limit` from 1 to 100. Get, list and stop authorize by principal alone, so they work from any session of the principal or none, after the starting session closed or its retention passed. A stranger's get and an unknown id get the same `user_task_not_found`, and a stranger's list is empty. History is the existing cursor read `_kiteframe/task/events`, which gains the four new kinds. It is still session scoped.
 
 ## Failure cases
 
@@ -211,7 +211,8 @@ sequenceDiagram
 | No route, or two routes, at start | Start fails and names the condition. Nothing is stored |
 | Route removed during the assignment | The condition is not listed, so the generation never closes. The deadline ends it, and the view shows `no_source` |
 | Retried or foreign record | Same key and digest return the stored view. A different digest, or a second row for a condition and generation, is `IdempotencyConflict`. Another principal gets `PrincipalMismatch` and an empty list |
-| PR closed without merging, or session closed | See product decisions 1 and 3 |
+| PR closed without merging | See product decision 1 |
+| Session that started the assignment closed or expired | The assignment keeps running and waking. See product decision 3 |
 
 ## Reused and deleted
 
@@ -219,7 +220,7 @@ sequenceDiagram
 |---|---|
 | `workflow_definitions` publish, versions and hash | Storing the new form |
 | `user_tasks`, `goal_contracts`, `goal_states` | Assignment identity, principal, idempotency, lifecycle and goal phase. The contract is derived from `goal`, so no client supplies one |
-| `agent_task_events`, `task/events`, `task/cancel`, session close | History and stop |
+| `agent_task_events`, `task/events`, `task/cancel` | History and stop |
 | Connector registration, `context_definitions`, the ownership join | Routing, subject and facts schemas, byte limits |
 | The principal-scoped read pattern of `pending/list` (plan task 2) | `observation/list`. Step 1 does not need `pending/list` itself, whose two kinds serve old-form agents only |
 | Scheduler loop and process lock | Running the tick |
@@ -250,7 +251,7 @@ Each item merges alone and keeps the suite green. Database tests fail rather tha
 |---|---|---|
 | 1 | A closed or force-merged PR cannot meet the goal. End early, or watch until the deadline? | Watch until the deadline in step 1. The view shows why. Add an explicit failure condition when step 3 adds merging |
 | 2 | Expiry is stored as `failed` with code `elapsed_limit_reached`. Add an `exhausted` lifecycle? | Keep `failed` now. Add `exhausted` with the `runs` and `spend` limits in step 2 |
-| 3 | Closing the client session stops the assignment. The direction says an assignment replaces the session | Keep it for step 1. Decouple before step 4 starts follow-on assignments |
+| 3 | Does closing the client session stop the assignment? The direction says an assignment replaces the session | No. The assignment belongs to its principal and outlives the session that started it. Session close skips it and still cancels the session's old-form tasks, runs, questions and permission requests. `assignment/start` still needs an active session of the principal and records it as the origin, because the start policy revision is a session's; starts without a session arrive with triggers in step 2 |
 | 4 | The host must sign in as the assignment's owner (ownership join, `src/store/connector.rs:672`). It can then also start and stop assignments | Accept for step 1 only. Give connectors their own principal before step 2. Otherwise the host that performs an action could also approve it |
 | 5 | `elapsed` is required, and `wake every` must be 1m to 24h | Require both. A persistent agent must end |
 | 6 | The subject is the whole input, so each connector's closed subject schema must match the agent's input names | Accept for step 1. Add per-condition subjects (`reviews: "..." { repository, pull_request }`) when journey 2 needs a subset |

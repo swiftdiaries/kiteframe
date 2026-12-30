@@ -281,13 +281,12 @@ impl World {
     async fn get(
         &self,
         context: &ApplicationContext,
-        session_id: &SessionId,
         task_id: &UserTaskId,
     ) -> Result<AssignmentView, ProtocolError> {
         self.call(
             context,
             "_kiteframe/assignment/get",
-            json!({"sessionId": session_id.as_uuid(), "taskId": task_id.as_uuid()}),
+            json!({"taskId": task_id.as_uuid()}),
         )
         .await
         .map(assignment)
@@ -463,7 +462,7 @@ async fn start_sleeps_with_a_due_wake_and_a_deadline_at_start_plus_elapsed() {
     );
 
     let read = world
-        .get(&owner, session(&owner), &view.execution.task.id)
+        .get(&owner, &view.execution.task.id)
         .await
         .expect("owner reads the assignment");
     assert_eq!(read, view);
@@ -719,19 +718,20 @@ async fn a_stranger_cannot_read_an_assignment() {
     let stranger = world.person("assignment-stranger").await;
 
     let own_session = world
-        .get(&stranger, session(&stranger), task_id)
+        .get(&stranger, task_id)
         .await
-        .expect_err("the task is not in the stranger's session");
+        .expect_err("the task is not the stranger's");
     assert_eq!(stable_code(&own_session), "user_task_not_found");
 
     let borrowed_session = ApplicationContext {
         connection_principal: stranger.connection_principal.clone(),
         session_id: owner.session_id.clone(),
     };
-    world
-        .get(&borrowed_session, session(&owner), task_id)
+    let borrowed = world
+        .get(&borrowed_session, task_id)
         .await
-        .expect_err("the stranger cannot bind the owner's session");
+        .expect_err("naming the owner's session does not make the task the stranger's");
+    assert_eq!(stable_code(&borrowed), "user_task_not_found");
 
     let controller = Controller::new(
         world.store.clone(),
@@ -739,13 +739,9 @@ async fn a_stranger_cannot_read_an_assignment() {
     );
     assert!(matches!(
         controller
-            .get(
-                &stranger.connection_principal,
-                session(&owner).clone(),
-                task_id.clone()
-            )
+            .get(&stranger.connection_principal, task_id.clone())
             .await,
-        Err(StoreError::PrincipalMismatch)
+        Err(StoreError::UserTaskNotFound)
     ));
 }
 
@@ -922,7 +918,7 @@ async fn observation_rows_cannot_be_updated_or_deleted() {
     }
 
     let read = world
-        .get(&owner, session(&owner), &view.execution.task.id)
+        .get(&owner, &view.execution.task.id)
         .await
         .expect("get");
     let merged = read
@@ -971,7 +967,7 @@ async fn a_number_input_reads_back_after_postgres_normalizes_it() {
             .await
             .unwrap_or_else(|error| panic!("{raw}: {error}"));
         let read = world
-            .get(&owner, session(&owner), &started.execution.task.id)
+            .get(&owner, &started.execution.task.id)
             .await
             .unwrap_or_else(|error| panic!("{raw}: {error}"));
         assert_eq!(read, started, "{raw}");
@@ -1016,10 +1012,7 @@ async fn existing_task_methods_treat_an_assignment_safely() {
         let error = world.call(&owner, method, params).await.expect_err(method);
         assert_eq!(stable_code(&error), code, "{method}");
         assert_eq!(
-            world
-                .get(&owner, session(&owner), &task_id)
-                .await
-                .expect("get"),
+            world.get(&owner, &task_id).await.expect("get"),
             view,
             "{method} changed the assignment"
         );
@@ -1043,43 +1036,9 @@ async fn existing_task_methods_treat_an_assignment_safely() {
     };
     assert_eq!(cancelled.lifecycle, TaskLifecycle::Cancelled);
     assert_eq!(
-        world
-            .get(&owner, session(&owner), &task_id)
-            .await
-            .expect("get")
-            .phase,
+        world.get(&owner, &task_id).await.expect("get").phase,
         Phase::Stopped
     );
-}
-
-#[tokio::test]
-async fn session_close_stops_an_assignment() {
-    let world = World::new().await;
-    let (owner, agent) = routed_owner(&world).await;
-    let view = world
-        .start(&owner, &agent, pull_request(), "close")
-        .await
-        .expect("start");
-
-    world
-        .store
-        .close_session_and_cancel_work(session(&owner).clone(), &owner.connection_principal)
-        .await
-        .expect("close session");
-    let controller = Controller::new(
-        world.store.clone(),
-        Arc::new(TaskOwnerAuthorizer::new(world.store.clone())),
-    );
-    let stopped = controller
-        .get(
-            &owner.connection_principal,
-            session(&owner).clone(),
-            view.execution.task.id,
-        )
-        .await
-        .expect("the owner still reads a stopped assignment");
-    assert_eq!(stopped.phase, Phase::Stopped);
-    assert_eq!(stopped.execution.lifecycle, TaskLifecycle::Cancelled);
 }
 
 #[tokio::test]
@@ -1143,4 +1102,85 @@ async fn a_version_beyond_any_stored_one_is_not_found() {
         .expect_err("no stored version is that large");
     assert_eq!(stable_code(&error), "definition_not_found");
     assert_eq!(world.stored_rows(&owner).await, [0; 5]);
+}
+
+// Headless watch ticket 2, ac-6: a start still needs an active session of its principal, and a
+// refused start stores nothing.
+#[tokio::test]
+async fn a_start_without_an_active_session_of_the_principal_stores_nothing() {
+    let world = World::new().await;
+    let (owner, agent) = routed_owner(&world).await;
+    let stranger = world.person("assignment-start-stranger").await;
+    let request = |key: &str| {
+        json!({
+            "sessionId": session(&owner).as_uuid(),
+            "agent": {"name": agent},
+            "input": pull_request(),
+            "idempotencyKey": key,
+        })
+    };
+    let start = |context: ApplicationContext, key: &'static str| {
+        let world = &world;
+        let params = request(key);
+        async move {
+            world
+                .call(&context, "_kiteframe/assignment/start", params)
+                .await
+                .expect_err(key)
+        }
+    };
+
+    let sessionless = ApplicationContext {
+        connection_principal: owner.connection_principal.clone(),
+        session_id: None,
+    };
+    assert!(matches!(
+        start(sessionless.clone(), "no-session").await,
+        ProtocolError::MissingSession
+    ));
+    assert!(matches!(
+        start(stranger.clone(), "strangers-session").await,
+        ProtocolError::SessionMismatch
+    ));
+    let borrowed = ApplicationContext {
+        connection_principal: stranger.connection_principal.clone(),
+        session_id: owner.session_id.clone(),
+    };
+    start(borrowed, "borrowed-session").await;
+    let controller = Controller::new(
+        world.store.clone(),
+        Arc::new(TaskOwnerAuthorizer::new(world.store.clone())),
+    );
+    let error = controller
+        .start(
+            &stranger.connection_principal,
+            start_request(&owner, &agent, "stranger-store"),
+        )
+        .await
+        .expect_err("the store refuses another principal's session");
+    assert!(matches!(error, StoreError::PrincipalMismatch), "{error:?}");
+    assert_eq!(world.stored_rows(&owner).await, [0; 5]);
+
+    world
+        .store
+        .close_session_and_cancel_work(session(&owner).clone(), &owner.connection_principal)
+        .await
+        .expect("close session");
+    start(owner.clone(), "closed-session").await;
+    let error = controller
+        .start(
+            &owner.connection_principal,
+            start_request(&owner, &agent, "closed-store"),
+        )
+        .await
+        .expect_err("the store refuses a closed session");
+    assert!(matches!(error, StoreError::SessionClosed), "{error:?}");
+    assert_eq!(world.stored_rows(&owner).await, [0; 5]);
+    let principal_tasks: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM user_tasks WHERE principal = $1")
+            .bind(owner.connection_principal.as_str())
+            .fetch_one(world.pool())
+            .await
+            .unwrap();
+    assert_eq!(principal_tasks, 0);
 }
