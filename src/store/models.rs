@@ -240,6 +240,8 @@ pub enum AgentTaskEventKind {
     TaskFailed,
     TaskSucceeded,
     ControllerWoke,
+    ObservationRecorded,
+    ControllerSlept,
     AssignmentExpired,
 }
 
@@ -258,6 +260,8 @@ impl AgentTaskEventKind {
             Self::TaskFailed => "task.failed",
             Self::TaskSucceeded => "task.succeeded",
             Self::ControllerWoke => "controller.woke",
+            Self::ObservationRecorded => "observation.recorded",
+            Self::ControllerSlept => "controller.slept",
             Self::AssignmentExpired => "assignment.expired",
         }
     }
@@ -276,6 +280,8 @@ impl AgentTaskEventKind {
             "task.failed" => Ok(Self::TaskFailed),
             "task.succeeded" => Ok(Self::TaskSucceeded),
             "controller.woke" => Ok(Self::ControllerWoke),
+            "observation.recorded" => Ok(Self::ObservationRecorded),
+            "controller.slept" => Ok(Self::ControllerSlept),
             "assignment.expired" => Ok(Self::AssignmentExpired),
             _ => Err(StoreError::InvalidData(
                 "agent task event kind is malformed".to_owned(),
@@ -558,6 +564,10 @@ pub enum StoreError {
     ConditionRouteMissing(String),
     #[error("goal condition `{0}` has more than one current context route for this input")]
     ConditionRouteAmbiguous(String),
+    #[error("observation names generation {recorded}, but the open generation is {current}")]
+    StaleGeneration { recorded: u64, current: u64 },
+    #[error("assignment is not observing: it is sleeping, ended, or past its deadline")]
+    ObservationClosed,
     #[error("agent transition is invalid: {0}")]
     AgentTransitionInvalid(String),
     #[error("user task revision conflict")]

@@ -244,6 +244,44 @@ impl World {
         .map(assignment)
     }
 
+    /// Records a satisfied verdict for every open condition, which meets the goal.
+    async fn meet(&self, owner: &ApplicationContext, task_id: &UserTaskId) {
+        let ApplicationResult::ObservationRequests(requests) = self
+            .call(owner, "_kiteframe/observation/list", json!({}))
+            .await
+            .expect("observation list")
+        else {
+            panic!("expected observation requests");
+        };
+        let mut view = None;
+        for request in requests
+            .iter()
+            .filter(|request| &request.task_id == task_id)
+        {
+            view = Some(assignment(
+                self.call(
+                    owner,
+                    "_kiteframe/observation/record",
+                    json!({
+                        "taskId": task_id.as_uuid(),
+                        "generation": request.generation,
+                        "condition": request.condition,
+                        "connectorId": request.connector_id.as_str(),
+                        "configurationVersion": request.configuration_version,
+                        "contextRoleId": request.context_role_id,
+                        "verdict": "satisfied",
+                        "facts": {"state": "merged"},
+                        "sourceDigest": "sha256:source",
+                        "idempotencyKey": request.condition,
+                    }),
+                )
+                .await
+                .expect("record"),
+            ));
+        }
+        assert_eq!(view.map(|view| view.phase), Some(Phase::Met));
+    }
+
     /// Runs `sql` against one assignment's wake row with the database clock.
     async fn set_wake(&self, task_id: &UserTaskId, sql: &str) {
         sqlx::query(&format!(
@@ -744,23 +782,9 @@ async fn later_ticks_leave_stopped_expired_and_met_assignments_unchanged() {
         .set_wake(&expired.execution.task.id, "deadline_at = now()")
         .await;
     world.tick_until_idle().await;
-    let (_, met) = world.started().await;
-    // Judging belongs to a later ticket; write Met as it will be stored.
-    sqlx::query(
-        "UPDATE user_tasks SET state = 'succeeded', operational_status = 'finished', \
-         revision = revision + 1, finished_at = now() WHERE id = $1",
-    )
-    .bind(met.execution.task.id.as_uuid())
-    .execute(world.pool())
-    .await
-    .unwrap();
-    sqlx::query(
-        "UPDATE goal_states SET phase = 'complete', revision = revision + 1 WHERE task_id = $1",
-    )
-    .bind(met.execution.task.id.as_uuid())
-    .execute(world.pool())
-    .await
-    .unwrap();
+    let (met_owner, met) = world.started().await;
+    world.tick_until_idle().await;
+    world.meet(&met_owner, &met.execution.task.id).await;
 
     let ended = [
         (Phase::Stopped, stopped.execution.task.id),

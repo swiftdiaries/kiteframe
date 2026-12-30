@@ -493,9 +493,9 @@ impl PostgresStore {
     }
 }
 
-struct ContextLimits {
+pub(super) struct ContextLimits {
     max_context_request_bytes: u64,
-    max_artifact_metadata_bytes: u64,
+    pub(super) max_artifact_metadata_bytes: u64,
 }
 
 struct ContextReceiptCommand {
@@ -506,10 +506,10 @@ struct ContextReceiptCommand {
     session_state: String,
 }
 
-struct ContextDefinitionRecord {
+pub(super) struct ContextDefinitionRecord {
     definition_digest: String,
     subject_schema: ClosedSchema,
-    artifact_schema: ClosedSchema,
+    pub(super) artifact_schema: ClosedSchema,
 }
 
 struct ContextCommandReservation {
@@ -642,10 +642,10 @@ fn ensure_definition_matches_reservation(
 }
 
 pub(super) struct CurrentContextDefinition {
-    connector_id: String,
-    configuration_version: u64,
+    pub(super) connector_id: String,
+    pub(super) configuration_version: u64,
     configuration_digest: String,
-    context_role_id: String,
+    pub(super) context_role_id: String,
     definition_digest: String,
     subject_schema_digest: String,
     artifact_schema_digest: String,
@@ -731,7 +731,7 @@ pub(super) async fn current_context_routes(
     Ok(matches)
 }
 
-async fn load_context_limits(
+pub(super) async fn load_context_limits(
     tx: &mut Transaction<'_, Postgres>,
     principal: &PrincipalId,
     connector_id: &crate::ConnectorId,
@@ -861,7 +861,7 @@ async fn load_context_command_for_receipt(
     })
 }
 
-async fn load_context_definition(
+pub(super) async fn load_context_definition(
     tx: &mut Transaction<'_, Postgres>,
     connector_id: &crate::ConnectorId,
     configuration_version: u64,

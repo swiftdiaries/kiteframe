@@ -36,6 +36,12 @@ pub(super) fn decode_extension(
         "_kiteframe/assignment/start" => decode(params).map(ApplicationCommand::StartAssignment),
         "_kiteframe/assignment/get" => decode(params).map(GetAssignmentDto::into_command),
         "_kiteframe/assignment/stop" => decode(params).map(StopAssignmentDto::into_command),
+        "_kiteframe/observation/list" => {
+            decode(params).map(|_: ListObservationsDto| ApplicationCommand::ListObservations)
+        }
+        "_kiteframe/observation/record" => {
+            decode(params).map(ApplicationCommand::RecordObservation)
+        }
         "_kiteframe/run/start" => decode(params).map(StartDto::into_command),
         "_kiteframe/run/get" => decode(params).map(GetDto::into_command),
         "_kiteframe/run/answer" => decode(params).map(AnswerDto::into_command),
@@ -108,6 +114,14 @@ impl StopAssignmentDto {
             task_id: self.task_id,
         })
     }
+}
+
+/// Takes no session: the list is every open request of the connection's principal.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ListObservationsDto {
+    #[serde(default, rename = "_meta")]
+    _meta: Meta,
 }
 
 #[derive(Deserialize)]

@@ -7,21 +7,38 @@ use time::OffsetDateTime;
 use crate::dsl::{CompiledAgent, CompiledType};
 use crate::task::valid_agent_name;
 use crate::{
-    AgentExecutionView, AgentLifecycleAuthorizer, AgentSelector, GoalContract, IdempotencyKey,
-    OperationalStatus, PostgresStore, PrincipalId, SessionId, StoreError, SuccessCriterion,
-    TaskLifecycle, UserTaskError, UserTaskId, canonical_sha256,
+    AgentExecutionView, AgentLifecycleAuthorizer, AgentSelector, ConnectorId, GoalContract,
+    IdempotencyKey, OperationalStatus, PostgresStore, PrincipalId, SessionId, StoreError,
+    SuccessCriterion, TaskLifecycle, UserTaskError, UserTaskId, canonical_sha256,
 };
 
 /// Owns the outer loop of assignments: agents declared without `->`.
 pub struct Controller {
     store: Arc<PostgresStore>,
     authorizer: Arc<dyn AgentLifecycleAuthorizer>,
+    max_observation_spread: time::Duration,
 }
+
+/// The widest gap between the first and last observation that one judgement accepts.
+pub const DEFAULT_MAX_OBSERVATION_SPREAD: time::Duration = time::Duration::seconds(60);
 
 impl Controller {
     #[must_use]
     pub fn new(store: Arc<PostgresStore>, authorizer: Arc<dyn AgentLifecycleAuthorizer>) -> Self {
-        Self { store, authorizer }
+        Self {
+            store,
+            authorizer,
+            max_observation_spread: DEFAULT_MAX_OBSERVATION_SPREAD,
+        }
+    }
+
+    /// Replaces the default 60 s spread. Verdicts recorded further apart than this are not
+    /// judged together as Met. A zero spread meets only a one-condition goal; a negative one
+    /// never meets.
+    #[must_use]
+    pub fn with_max_observation_spread(mut self, spread: time::Duration) -> Self {
+        self.max_observation_spread = spread;
+        self
     }
 
     pub async fn start(
@@ -69,6 +86,96 @@ impl Controller {
         task_id: UserTaskId,
     ) -> Result<AssignmentView, StoreError> {
         self.store.stop_assignment(principal, &task_id).await
+    }
+
+    /// The principal's open observation requests, ordered by task id then condition: one per
+    /// condition of each Observing assignment's open generation that has no observation yet
+    /// and exactly one current route. Another principal's assignments are never listed.
+    pub async fn observation_requests(
+        &self,
+        principal: &PrincipalId,
+    ) -> Result<Vec<ObservationRequest>, StoreError> {
+        self.store.list_observation_requests(principal).await
+    }
+
+    /// Records one verdict. The observation that completes its generation is judged with the
+    /// others in the same transaction: Met when every verdict is satisfied and they were
+    /// recorded within the maximum spread, otherwise Sleeping until the next wake.
+    ///
+    /// A stale generation is `StaleGeneration`; a task that is not observing, or a record at or
+    /// after the deadline, is `ObservationClosed`; neither changes a row. Another principal's
+    /// assignment is `PrincipalMismatch`. A retry with the same key and request returns the
+    /// current view; a changed request or a second row for the condition is
+    /// `IdempotencyConflict`.
+    pub async fn record(
+        &self,
+        principal: &PrincipalId,
+        request: RecordObservation,
+    ) -> Result<AssignmentView, StoreError> {
+        request.validate().map_err(StoreError::InvalidUserTask)?;
+        self.store
+            .record_observation(principal, &request, self.max_observation_spread)
+            .await
+    }
+}
+
+/// One condition a connector should observe now. The subject is the assignment's whole input.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ObservationRequest {
+    pub task_id: UserTaskId,
+    pub generation: u64,
+    pub condition: String,
+    pub evidence_type: String,
+    pub subject: Value,
+    pub connector_id: ConnectorId,
+    pub configuration_version: u64,
+    pub context_role_id: String,
+}
+
+/// A connector's verdict on one condition of one generation, with the facts behind it.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct RecordObservation {
+    pub task_id: UserTaskId,
+    pub generation: u64,
+    pub condition: String,
+    pub connector_id: ConnectorId,
+    pub configuration_version: u64,
+    pub context_role_id: String,
+    pub verdict: Verdict,
+    pub facts: Value,
+    pub source_digest: String,
+    pub idempotency_key: IdempotencyKey,
+}
+
+impl RecordObservation {
+    /// Checks what needs no stored state. The facts schema and byte limit belong to the
+    /// connector's context definition and are checked by the store.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.generation == 0 {
+            return Err("observation generation must be at least 1".to_owned());
+        }
+        if self.condition.is_empty() || self.context_role_id.is_empty() {
+            return Err("observation condition and context role must not be empty".to_owned());
+        }
+        if self.source_digest.trim().is_empty() || self.source_digest.len() > 256 {
+            return Err("observation source digest must hold 1 to 256 bytes".to_owned());
+        }
+        if self.idempotency_key.as_str().trim().is_empty() {
+            return Err("observation idempotency key must not be blank".to_owned());
+        }
+        crate::ingress::forbid_sensitive_metadata_keys(&self.facts)
+            .map_err(|_| "observation facts cannot contain credentials or secrets".to_owned())
+    }
+
+    /// Digest of the request without its idempotency key.
+    pub fn request_digest(&self) -> Result<String, StoreError> {
+        let mut value = serde_json::to_value(self)
+            .map_err(|error| StoreError::InvalidUserTask(error.to_string()))?;
+        if let Some(fields) = value.as_object_mut() {
+            fields.remove("idempotencyKey");
+        }
+        canonical_sha256(&value).map_err(|error| StoreError::InvalidUserTask(error.to_string()))
     }
 }
 
@@ -156,6 +263,26 @@ impl Phase {
 pub enum Verdict {
     Satisfied,
     Unsatisfied,
+}
+
+impl Verdict {
+    /// The string stored in `observations.verdict`.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Satisfied => "satisfied",
+            Self::Unsatisfied => "unsatisfied",
+        }
+    }
+
+    pub(crate) fn parse(value: &str) -> Result<Self, StoreError> {
+        match value {
+            "satisfied" => Ok(Self::Satisfied),
+            "unsatisfied" => Ok(Self::Unsatisfied),
+            _ => Err(StoreError::InvalidData(
+                "observation verdict is malformed".to_owned(),
+            )),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]

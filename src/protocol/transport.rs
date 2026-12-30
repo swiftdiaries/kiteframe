@@ -1163,6 +1163,8 @@ fn logged_method(method: &str) -> &'static str {
         "_kiteframe/assignment/start" => "_kiteframe/assignment/start",
         "_kiteframe/assignment/get" => "_kiteframe/assignment/get",
         "_kiteframe/assignment/stop" => "_kiteframe/assignment/stop",
+        "_kiteframe/observation/list" => "_kiteframe/observation/list",
+        "_kiteframe/observation/record" => "_kiteframe/observation/record",
         _ => "unknown",
     }
 }
