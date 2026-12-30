@@ -651,8 +651,6 @@ enum SchedulerError {
     #[error(transparent)]
     Engine(#[from] kiteframe::EngineError),
     #[error(transparent)]
-    Assignment(#[from] kiteframe::StoreError),
-    #[error(transparent)]
     Harness(#[from] kiteframe::HarnessDispatcherError),
 }
 
@@ -680,14 +678,21 @@ async fn run_scheduler(
                 continue;
             }
             result = async {
+                // Runs apart from the other ticks, so their failures never keep an assignment
+                // from waking or reaching its deadline, and a malformed assignment never
+                // stalls them.
+                let assignments = match controller.tick(engine.config.scheduler_batch_size).await {
+                    Ok(report) => report.woke + report.expired,
+                    Err(error) => {
+                        tracing::warn!(error = %error, "assignment tick failed; retaining service availability");
+                        0
+                    }
+                };
                 let legacy = engine.tick_until_idle().await?;
                 let agents = agent_dispatcher
                     .tick_agent_commands(engine.config.scheduler_batch_size)
                     .await?;
-                let assignments = controller
-                    .tick(engine.config.scheduler_batch_size)
-                    .await?;
-                Ok::<usize, SchedulerError>(legacy + agents + assignments.woke + assignments.expired)
+                Ok::<usize, SchedulerError>(legacy + agents + assignments)
             } => match result {
                 Ok(applied) => applied,
                 Err(error) if error.is_fatal() => return Err(error),

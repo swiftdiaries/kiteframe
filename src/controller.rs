@@ -52,6 +52,10 @@ impl Controller {
     /// clock. A due deadline expires the assignment; otherwise it starts one new generation,
     /// however late the wake is. Locked assignments are skipped, so concurrent ticks and a
     /// concurrent stop never claim the same assignment twice. A `limit` below 1 claims nothing.
+    ///
+    /// Each claim commits on its own. A malformed assignment fails only its own claim, and the
+    /// first such failure is returned after the others commit, so an `Err` does not mean that
+    /// nothing changed. A malformed assignment stays due and fails again on every tick.
     pub async fn tick(&self, limit: i64) -> Result<TickReport, StoreError> {
         self.store.tick_assignments(limit).await
     }

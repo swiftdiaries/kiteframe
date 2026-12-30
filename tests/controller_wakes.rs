@@ -710,6 +710,17 @@ async fn a_stop_racing_a_tick_always_ends_stopped_and_takes_no_revision() {
     assert_eq!(stopped.phase, Phase::Stopped);
     assert_eq!(stopped.execution.lifecycle, TaskLifecycle::Cancelled);
     let state = world.durable_state(task_id).await;
+    // The reason is stored, so its literal value is a contract.
+    assert_eq!(
+        state["task"]["cancellation_reason"],
+        json!("assignment stopped")
+    );
+    let events = world.events(task_id).await;
+    assert_eq!(events.last().unwrap().kind, "task.cancelled");
+    assert_eq!(
+        events.last().unwrap().metadata,
+        json!({"reason": "assignment stopped"})
+    );
     let again = world.stop(&owner, task_id).await.expect("stop again");
     assert_eq!(
         again, stopped,
@@ -781,6 +792,48 @@ async fn later_ticks_leave_stopped_expired_and_met_assignments_unchanged() {
         };
         assert_eq!(lifecycle, json!(expected), "{phase:?}");
     }
+}
+
+// A malformed running assignment fails its own claim, not the claims of the others in its batch.
+#[tokio::test]
+async fn a_malformed_assignment_does_not_stop_others_from_waking() {
+    let _serial = serial().await;
+    let world = World::new().await;
+    let (_, malformed) = world.started().await;
+    let (owner, healthy) = world.started().await;
+    let malformed_id = malformed.execution.task.id.clone();
+    sqlx::query("UPDATE user_tasks SET operational_status = 'paused' WHERE id = $1")
+        .bind(malformed_id.as_uuid())
+        .execute(world.pool())
+        .await
+        .unwrap();
+
+    // Earlier runs may leave due assignments behind, so tick until the healthy one is claimed.
+    let mut results = Vec::new();
+    for _ in 0..100 {
+        results.push(world.controller().tick(256).await);
+        if world.generation(&healthy.execution.task.id).await > 0 {
+            break;
+        }
+    }
+    // Leave nothing that would fail the ticks of later tests.
+    sqlx::query(
+        "UPDATE user_tasks SET state = 'cancelled', operational_status = 'finished' WHERE id = $1",
+    )
+    .bind(malformed_id.as_uuid())
+    .execute(world.pool())
+    .await
+    .unwrap();
+
+    assert!(
+        results
+            .iter()
+            .all(|result| matches!(result, Err(kiteframe::StoreError::InvalidData(_)))),
+        "every tick reports the malformed assignment: {results:?}"
+    );
+    let read = world.get(&owner, &healthy.execution.task.id).await;
+    assert_eq!((read.phase, read.generation), (Phase::Observing, 1));
+    assert_eq!(world.generation(&malformed_id).await, 0);
 }
 
 // ac-7

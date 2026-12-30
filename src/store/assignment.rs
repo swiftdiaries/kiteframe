@@ -233,7 +233,7 @@ impl PostgresStore {
                         WHERE o.task_id = w.task_id AND o.generation = w.generation) AS missing \
              FROM assignment_wakes w \
              JOIN user_tasks t ON t.id = w.task_id \
-             JOIN goal_states g ON g.task_id = w.task_id \
+             LEFT JOIN goal_states g ON g.task_id = w.task_id \
              WHERE w.task_id = ANY($1) AND t.state = 'running' \
                AND least(w.next_wake_at, w.deadline_at) <= now() \
              ORDER BY w.task_id FOR UPDATE OF w",
@@ -242,96 +242,33 @@ impl PostgresStore {
         .fetch_all(&mut *tx)
         .await?;
 
+        // Each claim runs in its own savepoint. A malformed assignment rolls back only its own
+        // claim and is reported after the others commit, so it cannot keep every assignment
+        // in its batch from waking or expiring.
         let mut report = TickReport::default();
+        let mut first_error = None;
         for row in &due {
-            let task_id = UserTaskId::new(row.get("task_id"));
-            let generation: i64 = row.get("generation");
-            let task_revision = nonnegative(row.get("revision"), "user task revision")?
-                .checked_add(1)
-                .ok_or_else(|| StoreError::InvalidData("user task revision is malformed".into()))?;
-            let goal_revision = nonnegative(row.get("goal_revision"), "goal revision")?;
-            // Only an Observing assignment has an open generation whose requests a wake or an
-            // expiry abandons; a Sleeping one has judged or never opened its generation.
-            let abandoned = match operational_status(&row.get::<String, _>("operational_status"))? {
-                OperationalStatus::WaitingForContext => {
-                    nonnegative(row.get::<i64, _>("missing"), "missing observation count")?
+            let mut claim = sqlx::Acquire::begin(&mut *tx).await?;
+            match claim_due_assignment(&mut claim, row).await {
+                Ok(Claimed::Woke) => {
+                    claim.commit().await?;
+                    report.woke += 1;
                 }
-                OperationalStatus::WaitingForEvent => 0,
-                OperationalStatus::NotStarted
-                | OperationalStatus::Runnable
-                | OperationalStatus::WaitingForHarness
-                | OperationalStatus::WaitingForApproval
-                | OperationalStatus::Paused
-                | OperationalStatus::Blocked
-                | OperationalStatus::Finished => {
-                    return Err(StoreError::InvalidData(
-                        "a running assignment is neither sleeping nor observing".to_owned(),
-                    ));
+                Ok(Claimed::Expired) => {
+                    claim.commit().await?;
+                    report.expired += 1;
                 }
-            };
-            if row.get::<bool, _>("expired") {
-                sqlx::query(
-                    "UPDATE user_tasks SET state = 'failed', operational_status = 'finished', \
-                     revision = $1, failure = $2, finished_at = CURRENT_TIMESTAMP, \
-                     updated_at = CURRENT_TIMESTAMP WHERE id = $3",
-                )
-                .bind(to_i64(task_revision, "user task revision")?)
-                .bind(json!({"code": ELAPSED_LIMIT_REACHED}))
-                .bind(task_id.as_uuid())
-                .execute(&mut *tx)
-                .await?;
-                append_agent_task_event(
-                    &mut tx,
-                    &task_id,
-                    AgentTaskEventKind::AssignmentExpired,
-                    json!({
-                        "code": ELAPSED_LIMIT_REACHED,
-                        "generation": generation,
-                        "abandoned": abandoned,
-                    }),
-                    task_revision,
-                    goal_revision,
-                )
-                .await?;
-                report.expired += 1;
-                continue;
+                Err(error) => {
+                    claim.rollback().await?;
+                    first_error.get_or_insert(error);
+                }
             }
-            let advanced: Option<i64> = sqlx::query_scalar(
-                "UPDATE assignment_wakes SET generation = generation + 1, \
-                 next_wake_at = least(now() + every_seconds * interval '1 second', deadline_at) \
-                 WHERE task_id = $1 AND generation = $2 RETURNING generation",
-            )
-            .bind(task_id.as_uuid())
-            .bind(generation)
-            .fetch_optional(&mut *tx)
-            .await?;
-            // The wake row is locked and was just read, so a miss means the lock order broke.
-            let Some(next_generation) = advanced else {
-                return Err(StoreError::InvalidData(
-                    "assignment generation changed under its row lock".to_owned(),
-                ));
-            };
-            sqlx::query(
-                "UPDATE user_tasks SET operational_status = 'waiting_for_context', \
-                 revision = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2",
-            )
-            .bind(to_i64(task_revision, "user task revision")?)
-            .bind(task_id.as_uuid())
-            .execute(&mut *tx)
-            .await?;
-            append_agent_task_event(
-                &mut tx,
-                &task_id,
-                AgentTaskEventKind::ControllerWoke,
-                json!({"generation": next_generation, "abandoned": abandoned}),
-                task_revision,
-                goal_revision,
-            )
-            .await?;
-            report.woke += 1;
         }
         tx.commit().await?;
-        Ok(report)
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(report),
+        }
     }
 
     /// Stops an assignment by id alone. The task row is locked without its session, so a stop
@@ -399,6 +336,109 @@ impl PostgresStore {
         tx.commit().await?;
         self.get_assignment(principal, &session_id, task_id).await
     }
+}
+
+enum Claimed {
+    Woke,
+    Expired,
+}
+
+/// Wakes or expires one due assignment whose task, goal state and wake row this transaction
+/// holds. A due deadline wins over a due wake.
+async fn claim_due_assignment(
+    tx: &mut Transaction<'_, Postgres>,
+    row: &sqlx::postgres::PgRow,
+) -> Result<Claimed, StoreError> {
+    let task_id = UserTaskId::new(row.get("task_id"));
+    let generation: i64 = row.get("generation");
+    let task_revision = nonnegative(row.get("revision"), "user task revision")?
+        .checked_add(1)
+        .ok_or_else(|| StoreError::InvalidData("user task revision is malformed".into()))?;
+    let goal_revision = nonnegative(
+        row.get::<Option<i64>, _>("goal_revision")
+            .ok_or_else(|| StoreError::InvalidData("goal state is absent".to_owned()))?,
+        "goal revision",
+    )?;
+    // Only an Observing assignment has an open generation whose requests a wake or an
+    // expiry abandons; a Sleeping one has judged or never opened its generation.
+    let abandoned = match operational_status(&row.get::<String, _>("operational_status"))? {
+        OperationalStatus::WaitingForContext => nonnegative(
+            row.get::<Option<i64>, _>("missing")
+                .ok_or_else(|| StoreError::InvalidData("goal contract is absent".to_owned()))?,
+            "missing observation count",
+        )?,
+        OperationalStatus::WaitingForEvent => 0,
+        OperationalStatus::NotStarted
+        | OperationalStatus::Runnable
+        | OperationalStatus::WaitingForHarness
+        | OperationalStatus::WaitingForApproval
+        | OperationalStatus::Paused
+        | OperationalStatus::Blocked
+        | OperationalStatus::Finished => {
+            return Err(StoreError::InvalidData(
+                "a running assignment is neither sleeping nor observing".to_owned(),
+            ));
+        }
+    };
+    if row.get::<bool, _>("expired") {
+        sqlx::query(
+            "UPDATE user_tasks SET state = 'failed', operational_status = 'finished', \
+             revision = $1, failure = $2, finished_at = CURRENT_TIMESTAMP, \
+             updated_at = CURRENT_TIMESTAMP WHERE id = $3",
+        )
+        .bind(to_i64(task_revision, "user task revision")?)
+        .bind(json!({"code": ELAPSED_LIMIT_REACHED}))
+        .bind(task_id.as_uuid())
+        .execute(&mut **tx)
+        .await?;
+        append_agent_task_event(
+            tx,
+            &task_id,
+            AgentTaskEventKind::AssignmentExpired,
+            json!({
+                "code": ELAPSED_LIMIT_REACHED,
+                "generation": generation,
+                "abandoned": abandoned,
+            }),
+            task_revision,
+            goal_revision,
+        )
+        .await?;
+        return Ok(Claimed::Expired);
+    }
+    let advanced: Option<i64> = sqlx::query_scalar(
+        "UPDATE assignment_wakes SET generation = generation + 1, \
+         next_wake_at = least(now() + every_seconds * interval '1 second', deadline_at) \
+         WHERE task_id = $1 AND generation = $2 RETURNING generation",
+    )
+    .bind(task_id.as_uuid())
+    .bind(generation)
+    .fetch_optional(&mut **tx)
+    .await?;
+    // The wake row is locked and was just read, so a miss means the lock order broke.
+    let Some(next_generation) = advanced else {
+        return Err(StoreError::InvalidData(
+            "assignment generation changed under its row lock".to_owned(),
+        ));
+    };
+    sqlx::query(
+        "UPDATE user_tasks SET operational_status = 'waiting_for_context', \
+         revision = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2",
+    )
+    .bind(to_i64(task_revision, "user task revision")?)
+    .bind(task_id.as_uuid())
+    .execute(&mut **tx)
+    .await?;
+    append_agent_task_event(
+        tx,
+        &task_id,
+        AgentTaskEventKind::ControllerWoke,
+        json!({"generation": next_generation, "abandoned": abandoned}),
+        task_revision,
+        goal_revision,
+    )
+    .await?;
+    Ok(Claimed::Woke)
 }
 
 /// Stored in `user_tasks.failure` and the `assignment.expired` event when the deadline passes.
