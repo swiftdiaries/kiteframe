@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, Self
 from uuid import UUID, uuid4
 
 from .binary import package_version, resolve_harness, validate_harness_version
 from .models import (
+    Assignment,
     EventPage,
     HarnessConfig,
     PermissionChoice,
@@ -245,6 +247,31 @@ class Kiteframe:
             "_kiteframe/run/get", {"runId": str(run_id)}
         )
         return Run.from_json(result)
+
+    async def start_assignment(
+        self, agent: str, input: Mapping[str, object], *, idempotency_key: str
+    ) -> Assignment:
+        """Starts an agent declared without ``->``. It sleeps until its first wake.
+
+        Raises ``IdempotencyConflictError`` when the key was used for a different request,
+        and ``ApplicationError`` with a stable ``kiteframe_code`` for other refusals."""
+        result = await self._transport.request(
+            "_kiteframe/assignment/start",
+            {
+                "sessionId": str(self.session_id),
+                "agent": {"name": agent},
+                "input": dict(input),
+                "idempotencyKey": idempotency_key,
+            },
+        )
+        return Assignment.from_json(result)
+
+    async def get_assignment(self, assignment_id: UUID) -> Assignment:
+        result = await self._transport.request(
+            "_kiteframe/assignment/get",
+            {"sessionId": str(self.session_id), "taskId": str(assignment_id)},
+        )
+        return Assignment.from_json(result)
 
     async def events(self, run_id: UUID, *, after: int = 0, limit: int = 64) -> EventPage:
         if after < 0:

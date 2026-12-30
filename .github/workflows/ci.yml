@@ -225,8 +225,9 @@ jobs:
       - name: Install Python client dependencies
         run: uv sync --project clients/python --no-install-project
 
+      # The rust job runs the live tests against the compiled harness.
       - name: Test Python client
-        run: uv run --project clients/python pytest -q clients/python/tests
+        run: uv run --project clients/python pytest -q -m "not live" clients/python/tests
 
       - name: Lint Python client
         run: uv run ruff check src tests scripts
@@ -235,6 +236,33 @@ jobs:
       - name: Type-check Python client
         working-directory: clients/python
         run: uv run pyright
+
+  connectors:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v6
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.11"
+
+      - name: Install connector dependencies
+        run: uv sync --locked
+        working-directory: connectors
+
+      - name: Lint connectors
+        run: uv run ruff check .
+        working-directory: connectors
+
+      - name: Type-check connectors
+        run: uv run pyright
+        working-directory: connectors
+
+      - name: Test connectors
+        run: uv run pytest -q
+        working-directory: connectors
 
   typescript:
     runs-on: ubuntu-latest

@@ -1,12 +1,18 @@
 from .binary import CLIENT_VERSION as __version__
 from .client import Kiteframe
 from .models import (
+    ApplicationError,
+    Assignment,
+    AssignmentCondition,
+    AssignmentPhase,
     AuthenticationError,
     BinaryError,
     CapabilityTarget,
     EventPage,
     HarnessConfig,
+    IdempotencyConflictError,
     KiteframeError,
+    Observation,
     OneOfPrimitive,
     PermissionChoice,
     PermissionOption,
@@ -19,18 +25,25 @@ from .models import (
     SessionPolicy,
     ToolTarget,
     TransportError,
+    Verdict,
     VersionMismatchError,
 )
 from .transport import PermissionHandler
 
 __all__ = [
+    "ApplicationError",
+    "Assignment",
+    "AssignmentCondition",
+    "AssignmentPhase",
     "AuthenticationError",
     "BinaryError",
     "CapabilityTarget",
     "EventPage",
     "HarnessConfig",
+    "IdempotencyConflictError",
     "Kiteframe",
     "KiteframeError",
+    "Observation",
     "OneOfPrimitive",
     "PermissionChoice",
     "PermissionHandler",
@@ -44,6 +57,7 @@ __all__ = [
     "SessionPolicy",
     "ToolTarget",
     "TransportError",
+    "Verdict",
     "VersionMismatchError",
     "__version__",
 ]
