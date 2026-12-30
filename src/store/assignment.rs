@@ -145,7 +145,13 @@ impl PostgresStore {
         session_id: &SessionId,
         task_id: &UserTaskId,
     ) -> Result<AssignmentView, StoreError> {
-        let row = self.agent_row(session_id, task_id).await?;
+        // One snapshot for every read: a tick that commits between two of them would otherwise
+        // pair the task's phase with another generation's wake row.
+        let mut tx = self.pool().begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        let row = self.agent_row(&mut *tx, session_id, task_id).await?;
         let execution = agent_execution_from_row(&row, self.agent_runtime_ceilings())?;
         if &execution.task.principal != principal {
             return Err(StoreError::PrincipalMismatch);
@@ -154,7 +160,7 @@ impl PostgresStore {
             "SELECT deadline_at, next_wake_at, generation FROM assignment_wakes WHERE task_id = $1",
         )
         .bind(task_id.as_uuid())
-        .fetch_optional(self.pool())
+        .fetch_optional(&mut *tx)
         .await?
         .ok_or(StoreError::UserTaskNotFound)?;
         let agent: CompiledAgent = serde_json::from_value(row.get("compiled_definition"))
@@ -165,7 +171,7 @@ impl PostgresStore {
              ORDER BY condition, generation DESC, observed_at DESC",
         )
         .bind(task_id.as_uuid())
-        .fetch_all(self.pool())
+        .fetch_all(&mut *tx)
         .await?
         .into_iter()
         .map(|row| {
@@ -175,6 +181,7 @@ impl PostgresStore {
             ))
         })
         .collect::<Result<std::collections::BTreeMap<_, _>, StoreError>>()?;
+        tx.commit().await?;
         let conditions = agent
             .goal
             .into_iter()
