@@ -3893,7 +3893,7 @@ fn goal_phase(value: &str) -> Result<GoalPhase, StoreError> {
     }
 }
 
-fn task_lifecycle(value: &str) -> Result<TaskLifecycle, StoreError> {
+pub(super) fn task_lifecycle(value: &str) -> Result<TaskLifecycle, StoreError> {
     match value {
         "accepted" => Ok(TaskLifecycle::Accepted),
         "running" => Ok(TaskLifecycle::Running),
@@ -3906,7 +3906,7 @@ fn task_lifecycle(value: &str) -> Result<TaskLifecycle, StoreError> {
     }
 }
 
-fn operational_status(value: &str) -> Result<OperationalStatus, StoreError> {
+pub(super) fn operational_status(value: &str) -> Result<OperationalStatus, StoreError> {
     match value {
         "not_started" => Ok(OperationalStatus::NotStarted),
         "runnable" => Ok(OperationalStatus::Runnable),

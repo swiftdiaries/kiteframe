@@ -68,6 +68,11 @@ impl Application {
         self.agent_kernel.clone()
     }
 
+    #[must_use]
+    pub fn controller(&self) -> Arc<Controller> {
+        self.controller.clone()
+    }
+
     pub async fn dispatch(
         &self,
         context: &ApplicationContext,
@@ -191,6 +196,16 @@ impl Application {
                     .await
                     .map(ApplicationResult::ContextPluginWait)
                     .map_err(ProtocolError::from_connector_store);
+            }
+            // Authorized by principal alone, so an assignment stays stoppable without an
+            // active session.
+            ApplicationCommand::StopAssignment(request) => {
+                return self
+                    .controller
+                    .stop(&context.connection_principal, request.task_id.clone())
+                    .await
+                    .map(ApplicationResult::Assignment)
+                    .map_err(ProtocolError::from_task_store);
             }
             _ => {}
         }
@@ -417,7 +432,8 @@ impl Application {
             | ApplicationCommand::RegisterConnector(_)
             | ApplicationCommand::ReceiveConnectorEvent(_)
             | ApplicationCommand::ResolveContext(_)
-            | ApplicationCommand::ContextPluginUnavailable(_) => {
+            | ApplicationCommand::ContextPluginUnavailable(_)
+            | ApplicationCommand::StopAssignment(_) => {
                 unreachable!("session lifecycle commands are handled before session binding")
             }
         }

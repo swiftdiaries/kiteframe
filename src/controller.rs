@@ -47,6 +47,38 @@ impl Controller {
             .get_assignment(principal, &session_id, &task_id)
             .await
     }
+
+    /// Claims up to `limit` running assignments whose wake or deadline is due by the database
+    /// clock. A due deadline expires the assignment; otherwise it starts one new generation,
+    /// however late the wake is. Locked assignments are skipped, so concurrent ticks and a
+    /// concurrent stop never claim the same assignment twice. A `limit` below 1 claims nothing.
+    ///
+    /// Each claim commits on its own. A malformed assignment fails only its own claim, and the
+    /// first such failure is returned after the others commit, so an `Err` does not mean that
+    /// nothing changed. A malformed assignment stays due and fails again on every tick.
+    pub async fn tick(&self, limit: i64) -> Result<TickReport, StoreError> {
+        self.store.tick_assignments(limit).await
+    }
+
+    /// Stops the principal's assignment for good. It needs no session and no revision, so it
+    /// cannot lose a race with a tick. An ended assignment is returned unchanged. Another
+    /// principal's assignment is reported as `UserTaskNotFound`, like an unknown one.
+    pub async fn stop(
+        &self,
+        principal: &PrincipalId,
+        task_id: UserTaskId,
+    ) -> Result<AssignmentView, StoreError> {
+        self.store.stop_assignment(principal, &task_id).await
+    }
+}
+
+/// What one tick changed. Both counts are zero when nothing was due.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct TickReport {
+    /// Assignments that started a new generation.
+    pub woke: usize,
+    /// Assignments that reached their deadline and failed with `elapsed_limit_reached`.
+    pub expired: usize,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]

@@ -239,6 +239,8 @@ pub enum AgentTaskEventKind {
     TaskCancelled,
     TaskFailed,
     TaskSucceeded,
+    ControllerWoke,
+    AssignmentExpired,
 }
 
 impl AgentTaskEventKind {
@@ -255,6 +257,8 @@ impl AgentTaskEventKind {
             Self::TaskCancelled => "task.cancelled",
             Self::TaskFailed => "task.failed",
             Self::TaskSucceeded => "task.succeeded",
+            Self::ControllerWoke => "controller.woke",
+            Self::AssignmentExpired => "assignment.expired",
         }
     }
 
@@ -271,6 +275,8 @@ impl AgentTaskEventKind {
             "task.cancelled" => Ok(Self::TaskCancelled),
             "task.failed" => Ok(Self::TaskFailed),
             "task.succeeded" => Ok(Self::TaskSucceeded),
+            "controller.woke" => Ok(Self::ControllerWoke),
+            "assignment.expired" => Ok(Self::AssignmentExpired),
             _ => Err(StoreError::InvalidData(
                 "agent task event kind is malformed".to_owned(),
             )),

@@ -57,6 +57,7 @@ _kiteframe/task/cancel
 _kiteframe/task/events
 _kiteframe/assignment/start
 _kiteframe/assignment/get
+_kiteframe/assignment/stop
 _kiteframe/connector/register
 _kiteframe/connector/event
 _kiteframe/context/resolve
