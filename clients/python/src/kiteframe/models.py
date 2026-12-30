@@ -387,9 +387,11 @@ def _parse_timestamp(value: object) -> datetime:
         raise TransportError(f"timestamp is malformed: {value!r}")
     year, month, day, hour, minute, second = (int(part) for part in match.group(1, 2, 3, 4, 5, 6))
     sign = -1 if match.group(8) == "-" else 1
-    offset = timedelta(
-        hours=int(match.group(9)), minutes=int(match.group(10)), seconds=int(match.group(11))
-    )
+    offset_hours, offset_minutes, offset_seconds = (int(part) for part in match.group(9, 10, 11))
+    if offset_minutes > 59 or offset_seconds > 59:
+        # timedelta would carry them into the next unit instead of failing.
+        raise TransportError(f"timestamp offset is out of range: {value!r}")
+    offset = timedelta(hours=offset_hours, minutes=offset_minutes, seconds=offset_seconds)
     microsecond = int(match.group(7)[:6].ljust(6, "0"))
     try:
         return datetime(

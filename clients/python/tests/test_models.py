@@ -187,6 +187,8 @@ def _assignment_json(**changes: object) -> dict[str, object]:
         {"nextWakeAt": "2026-02-30 9:05:03.5 +00:00:00"},
         {"nextWakeAt": "2026-12-29 24:05:03.5 +00:00:00"},
         {"nextWakeAt": "2026-12-29 9:05:03.5 +25:00:00"},
+        {"nextWakeAt": "2026-12-29 9:05:03.5 +00:99:00"},
+        {"nextWakeAt": "2026-12-29 9:05:03.5 +00:00:60"},
     ],
 )
 def test_assignment_rejects_what_the_harness_never_sends(changes: dict[str, object]) -> None:
