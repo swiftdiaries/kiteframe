@@ -192,9 +192,14 @@ export KITEFRAME_SOURCE_REVISION="$(git rev-parse HEAD)"
 cargo fmt --all -- --check
 cargo clippy --all-targets --all-features -- -D warnings
 cargo test --all-features
-cd clients/python && uv run ruff check . && uv run pyright && uv run pytest
-cd ../typescript && bun run typecheck && bun test && bun run build
+cd clients/python && uv run ruff check . && uv run pyright && uv run pytest -m "not live"
+cd ../../connectors && uv sync --locked && uv run ruff check . && uv run pyright && uv run pytest
+cd ../clients/typescript && bun run typecheck && bun test && bun run build
 ```
+
+The Python client's live tests (`-m live`) run against the compiled harness and
+fail rather than skip without `KITEFRAME_INTEGRATION_DATABASE_URL` and
+`KITEFRAME_HARNESS_PATH`; CI's rust job sets both.
 
 ## License
 

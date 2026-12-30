@@ -19,8 +19,8 @@ from .models import (
     AuthenticationError,
     PermissionChoice,
     PermissionRequest,
-    RpcError,
     TransportError,
+    rpc_error,
 )
 
 PermissionHandler = Callable[
@@ -125,7 +125,7 @@ class _JsonRpcTransport:
         error = message.get("error")
         if isinstance(error, Mapping):
             future.set_exception(
-                RpcError(
+                rpc_error(
                     int(error.get("code", -32603)),
                     str(error.get("message", "JSON-RPC request failed")),
                     error.get("data"),
