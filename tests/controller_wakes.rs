@@ -898,6 +898,49 @@ async fn a_malformed_assignment_does_not_stop_others_from_waking() {
     assert_eq!(world.generation(&malformed_id).await, 0);
 }
 
+// A view is one snapshot: every tick bumps the task revision and the generation together, so a
+// read that pairs the task row and the wake row from different ticks breaks the invariant.
+#[tokio::test]
+async fn a_view_read_during_ticks_is_one_snapshot() {
+    let _serial = serial().await;
+    let world = World::new().await;
+    let ticker = World::new().await;
+    let (owner, view) = world.started().await;
+    let task_id = view.execution.task.id.clone();
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let writer = {
+        let done = done.clone();
+        let task_id = task_id.clone();
+        tokio::spawn(async move {
+            let controller = ticker.controller();
+            while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                ticker.set_wake(&task_id, "next_wake_at = now()").await;
+                controller.tick(256).await.expect("tick");
+            }
+        })
+    };
+
+    let mut checked = 0;
+    while checked < 1_000 {
+        let read = world.get(&owner, &task_id).await;
+        assert_eq!(
+            read.execution.task_revision,
+            read.generation + 1,
+            "the task row and the wake row come from different ticks: {:?} at generation {}",
+            read.phase,
+            read.generation
+        );
+        assert_eq!(read.phase == Phase::Observing, read.generation > 0);
+        checked += 1;
+    }
+    done.store(true, std::sync::atomic::Ordering::Relaxed);
+    writer.await.unwrap();
+    assert!(
+        world.generation(&task_id).await > 10,
+        "the writer must tick while the reads run"
+    );
+}
+
 // ac-7
 #[tokio::test]
 async fn a_strangers_stop_is_refused_like_an_unknown_assignment() {

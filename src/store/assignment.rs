@@ -141,9 +141,15 @@ impl PostgresStore {
         principal: &PrincipalId,
         task_id: &UserTaskId,
     ) -> Result<AssignmentView, StoreError> {
-        let mut connection = self.pool().acquire().await?;
-        self.read_assignment(&mut connection, principal, task_id)
-            .await
+        // One snapshot for every read: a tick that commits between two of them would otherwise
+        // pair the task's phase with another generation's wake row.
+        let mut tx = self.pool().begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            .execute(&mut *tx)
+            .await?;
+        let view = self.read_assignment(&mut tx, principal, task_id).await?;
+        tx.commit().await?;
+        Ok(view)
     }
 
     /// One page of the principal's assignments, newest first. Every read runs in one
