@@ -3,6 +3,8 @@
 ## Status
 
 Accepted 2026-12-16. Amends ADR 0001, which deferred connector actions.
+[ADR 0006](0006-low-reach-actions-need-no-approval.md) amends the approval
+rule: low-reach actions need no approval.
 
 ## Decision
 
