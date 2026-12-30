@@ -1,6 +1,8 @@
 # Kiteframe persistent agents: proposed direction
 
-> **Status: direction agreed 2026-12-16 (decisions 1 to 4, and the name "controller"). The rest is proposed.** This page proposes what Kiteframe is for and which words to use. Once the words are approved, they move to a root `CONTEXT.md`; until then, keep using the names in the code. The `.kite` files below are targets: they do not compile today. [Where we are](#where-we-are) lists what the code does at `7fa0af3`. Accepted ADRs win over this page until they are replaced.
+> **Status: direction agreed 2026-12-16 (decisions 1 to 4, and the name "controller"), and decision 8 agreed 2026-12-28. The rest is proposed.** This page proposes what Kiteframe is for and which words to use. Once the words are approved, they move to a root `CONTEXT.md`; until then, keep using the names in the code. The `.kite` files below are targets: they do not compile today. [Where we are](#where-we-are) lists what the code does at `7fa0af3`. Accepted ADRs win over this page until they are replaced.
+
+The [headless pivot](headless-pivot.md) extends this direction with triggers, an operator surface and a sandbox port.
 
 ## What it is
 
@@ -201,3 +203,4 @@ From the 2026-12-02 plan, task 1 is merged. Keep neutral input (task 8) and, for
 | 5 | Who owns notes? | The controller: versioned, readable, and removable by a person | Proposed |
 | 6 | Is the built-in Responses harness a product feature? | No. Keep it for tests, and use ACP for agents | Proposed |
 | 7 | Do workflows remain a public feature? | Not for new work. Decide on deletion after step 3 | Proposed |
+| 8 | May an agent act without a person? | Yes, for exactly four low-reach action types listed under `allow`: a review that does not approve, a comment, a draft pull request, and a workflow the definition names. Everything else still asks, including merge, approval and deploy. See [ADR 0006](adr/0006-low-reach-actions-need-no-approval.md) | Agreed |
