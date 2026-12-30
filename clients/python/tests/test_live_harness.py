@@ -142,7 +142,7 @@ async def test_a_started_watch_pr_sleeps_and_reads_back_typed(client: Kiteframe)
     assert started.agent_name == agent
     assert started.agent_version == 1
     assert dict(started.input) == PULL_REQUEST
-    assert [(c.name, c.evidence_type) for c in started.conditions] == list(CONDITIONS)
+    assert [(c.condition, c.evidence_type) for c in started.conditions] == list(CONDITIONS)
     assert all(c.last_observation is None for c in started.conditions)
     # The first wake is due at start, and `limits { elapsed: 7d }` sets the deadline.
     assert started.next_wake_at.utcoffset() == timedelta(0)

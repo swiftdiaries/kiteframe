@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Literal, TypeAlias, cast
+from typing import Any, Literal, TypeAlias, cast, get_args
 from uuid import UUID
 
 Primitive: TypeAlias = str | int | float | bool | None
@@ -275,11 +275,12 @@ class Observation:
     observed_at: datetime
 
     @classmethod
-    def from_json(cls, value: Mapping[str, Any]) -> Observation:
+    def from_json(cls, value: object) -> Observation:
+        value = _object(value, "observation")
         return cls(
-            id=UUID(str(value["id"])),
-            generation=int(value["generation"]),
-            verdict=cast(Verdict, value["verdict"]),
+            id=UUID(_string(value["id"], "observation id")),
+            generation=_integer(value["generation"], "observation generation"),
+            verdict=cast(Verdict, _member(value["verdict"], get_args(Verdict), "verdict")),
             facts=value["facts"],
             observed_at=_parse_timestamp(value["observedAt"]),
         )
@@ -289,16 +290,17 @@ class Observation:
 class AssignmentCondition:
     """One line of the agent's goal block, such as ``merged``."""
 
-    name: str
+    condition: str
     evidence_type: str
     last_observation: Observation | None
 
     @classmethod
-    def from_json(cls, value: Mapping[str, Any]) -> AssignmentCondition:
+    def from_json(cls, value: object) -> AssignmentCondition:
+        value = _object(value, "condition")
         observation = value["lastObservation"]
         return cls(
-            name=str(value["condition"]),
-            evidence_type=str(value["evidenceType"]),
+            condition=_string(value["condition"], "condition name"),
+            evidence_type=_string(value["evidenceType"], "evidence type"),
             last_observation=None if observation is None else Observation.from_json(observation),
         )
 
@@ -321,38 +323,66 @@ class Assignment:
 
     @classmethod
     def from_json(cls, value: Mapping[str, Any]) -> Assignment:
-        execution = value["execution"]
-        agent = execution["agent"]
-        target = execution["target"]
+        execution = _object(value["execution"], "assignment execution")
+        agent = _object(execution["agent"], "assignment agent")
+        target = _object(execution["target"], "assignment target")
         if target.get("type") != "agent_input":
             raise TransportError("assignment target must be the agent input")
+        conditions = value["conditions"]
+        if not isinstance(conditions, list):
+            raise TransportError("assignment conditions must be a list")
         return cls(
-            id=UUID(str(execution["id"])),
-            agent_name=str(agent["name"]),
-            agent_version=int(agent["version"]),
-            input=MappingProxyType(dict(target["input"])),
-            phase=cast(AssignmentPhase, value["phase"]),
-            generation=int(value["generation"]),
+            id=UUID(_string(execution["id"], "assignment id")),
+            agent_name=_string(agent["name"], "agent name"),
+            agent_version=_integer(agent["version"], "agent version"),
+            input=MappingProxyType(dict(_object(target["input"], "assignment input"))),
+            phase=cast(
+                AssignmentPhase,
+                _member(value["phase"], get_args(AssignmentPhase), "assignment phase"),
+            ),
+            generation=_integer(value["generation"], "assignment generation"),
             next_wake_at=_parse_timestamp(value["nextWakeAt"]),
             deadline_at=_parse_timestamp(value["deadlineAt"]),
-            conditions=tuple(
-                AssignmentCondition.from_json(condition) for condition in value["conditions"]
-            ),
+            conditions=tuple(AssignmentCondition.from_json(item) for item in conditions),
             created_at=_parse_timestamp(execution["createdAt"]),
         )
+
+
+def _object(value: object, what: str) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping):
+        raise TransportError(f"{what} must be an object")
+    return cast(Mapping[str, Any], value)
+
+
+def _string(value: object, what: str) -> str:
+    if not isinstance(value, str):
+        raise TransportError(f"{what} must be a string")
+    return value
+
+
+def _integer(value: object, what: str) -> int:
+    if type(value) is not int:
+        raise TransportError(f"{what} must be an integer")
+    return value
+
+
+def _member(value: object, allowed: tuple[str, ...], what: str) -> str:
+    if value not in allowed:
+        raise TransportError(f"{what} is unknown: {value!r}")
+    return cast(str, value)
 
 
 # The harness writes timestamps with Rust's `time` Display, such as
 # `2026-12-29 9:05:03.5 +05:30:00`: the hour is not padded, the fraction has 1 to 9 digits,
 # and the offset has seconds.
 _TIMESTAMP = re.compile(
-    r"^(\d{4})-(\d{2})-(\d{2}) (\d{1,2}):(\d{2}):(\d{2})\.(\d{1,9}) "
-    r"([+-])(\d{2}):(\d{2}):(\d{2})$"
+    r"(\d{4})-(\d{2})-(\d{2}) (\d{1,2}):(\d{2}):(\d{2})\.(\d{1,9}) ([+-])(\d{2}):(\d{2}):(\d{2})",
+    re.ASCII,
 )
 
 
 def _parse_timestamp(value: object) -> datetime:
-    match = _TIMESTAMP.match(str(value))
+    match = _TIMESTAMP.fullmatch(value) if isinstance(value, str) else None
     if match is None:
         raise TransportError(f"timestamp is malformed: {value!r}")
     year, month, day, hour, minute, second = (int(part) for part in match.group(1, 2, 3, 4, 5, 6))
@@ -360,16 +390,13 @@ def _parse_timestamp(value: object) -> datetime:
     offset = timedelta(
         hours=int(match.group(9)), minutes=int(match.group(10)), seconds=int(match.group(11))
     )
-    return datetime(
-        year,
-        month,
-        day,
-        hour,
-        minute,
-        second,
-        int(match.group(7)[:6].ljust(6, "0")),
-        tzinfo=timezone(sign * offset),
-    )
+    microsecond = int(match.group(7)[:6].ljust(6, "0"))
+    try:
+        return datetime(
+            year, month, day, hour, minute, second, microsecond, tzinfo=timezone(sign * offset)
+        )
+    except ValueError as error:
+        raise TransportError(f"timestamp is out of range: {value!r}") from error
 
 
 @dataclass(frozen=True)
