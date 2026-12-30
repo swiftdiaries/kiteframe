@@ -92,13 +92,19 @@ Before considering a feature ready:
    cargo fmt --all -- --check
    cargo clippy --all-targets --all-features -- -D warnings
    cargo test --all-features
-   cd clients/python && uv run ruff check . && uv run pyright && uv run pytest
-   cd ../typescript && bun run typecheck && bun test && bun run build
+   cd clients/python && uv run ruff check . && uv run pyright && uv run pytest -m "not live"
+   cd ../../connectors && uv sync --locked && uv run ruff check . && uv run pyright && uv run pytest
+   cd ../clients/typescript && bun run typecheck && bun test && bun run build
    ```
 
 Tests that start the harness binary fail without `KITEFRAME_SOURCE_REVISION`
 at build time. The README's [Local stdio](../../README.md#local-stdio) section
 explains why.
+
+The Python client's live tests (marked `live`) start the compiled harness
+against PostgreSQL. They fail rather than skip without
+`KITEFRAME_INTEGRATION_DATABASE_URL` and `KITEFRAME_HARNESS_PATH`, so the gate
+above deselects them; CI's rust job and the ship verification script run them.
 
 `DATABASE_URL` must target disposable PostgreSQL whenever a change needs
 durable integration evidence. A skipped or unconfigured database test is not
